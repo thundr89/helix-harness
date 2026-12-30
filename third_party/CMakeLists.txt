@@ -1,0 +1,55 @@
+# All upstream checkouts are pinned by the parent repository's gitlinks.
+function(require_submodule path file)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${path}/${file}")
+        message(FATAL_ERROR "Missing third_party/${path}. From TOOL run: git submodule update --init --recursive")
+    endif()
+endfunction()
+
+require_submodule(basalt CMakeLists.txt)
+add_subdirectory(basalt)
+
+if(NOT HELIX_BUILD_UI)
+    return()
+endif()
+
+require_submodule(imgui imgui.cpp)
+require_submodule(ImGuiColorTextEdit TextEditor.cpp)
+if(NOT DEFINED ENV{VULKAN_SDK} AND NOT DEFINED Vulkan_ROOT)
+    file(GLOB _vk_sdks "C:/VulkanSDK/*")
+    list(SORT _vk_sdks COMPARE NATURAL ORDER DESCENDING)
+    foreach(sdk IN LISTS _vk_sdks)
+        if(EXISTS "${sdk}/Include/vulkan/vulkan.h" AND EXISTS "${sdk}/Lib/vulkan-1.lib")
+            set(Vulkan_ROOT "${sdk}")
+            break()
+        endif()
+    endforeach()
+endif()
+find_package(Vulkan REQUIRED)
+
+add_library(helix_imgui STATIC
+    imgui/imgui.cpp
+    imgui/imgui_draw.cpp
+    imgui/imgui_tables.cpp
+    imgui/imgui_widgets.cpp
+    imgui/misc/cpp/imgui_stdlib.cpp
+)
+target_include_directories(helix_imgui SYSTEM PUBLIC imgui imgui/misc/cpp)
+
+add_library(helix_editor STATIC ImGuiColorTextEdit/TextEditor.cpp)
+target_include_directories(helix_editor SYSTEM PUBLIC ImGuiColorTextEdit)
+target_link_libraries(helix_editor PUBLIC helix_imgui)
+
+add_library(helix_imgui_platform STATIC
+    imgui/backends/imgui_impl_win32.cpp
+    imgui/backends/imgui_impl_vulkan.cpp
+    imgui_win32_vulkan/imgui_window.cpp
+)
+target_include_directories(helix_imgui_platform PUBLIC imgui_win32_vulkan PRIVATE imgui/backends)
+target_link_libraries(helix_imgui_platform PUBLIC helix_imgui PRIVATE Vulkan::Vulkan dwmapi)
+target_compile_definitions(helix_imgui_platform PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+
+if(MSVC)
+    foreach(dep IN ITEMS helix_imgui helix_editor helix_imgui_platform)
+        target_compile_options(${dep} PRIVATE /MP /utf-8)
+    endforeach()
+endif()

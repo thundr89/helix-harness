@@ -4,10 +4,10 @@ A natív Windows x64 felület C++20, Dear ImGui, Win32 és Vulkan használatáva
 
 ## Indítás
 
-A TOOL\ui könyvtárban futtasd a következő parancsot.
+A TOOL könyvtárban futtasd a következő parancsot.
 
 ~~~powershell
-.\build\Release\Helix.exe
+.\build\ui\Release\Helix.exe
 ~~~
 
 A --ide kapcsoló a szerkesztőt nyitja meg, a --dark a sötét témát választja. A felület angol nyelvű. Az előnézetek a futó Vulkan alkalmazásból készültek.
@@ -29,22 +29,24 @@ A --ide kapcsoló a szerkesztőt nyitja meg, a --dark a sötét témát választ
 
 A jobb felső nap vagy hold ikon váltja a témát. A fogaskerékkel választhatsz Gemma 4 csomagot és felszabadíthatod a modell memóriáját. A modell az első kéréskor töltődik be, 32k kontextussal, FP8 KV-val és 7-es spekulatív ablakkal.
 
-A chat közvetlenül a helix_backend_basalt könyvtárat használja. Az AgentCore autonóm műveletei nincsenek bekötve. A modell a kézzel csatolt szöveget és a beszélgetést látja. Az IDE Attach editor gombja a kijelölést vagy annak hiányában az aktív fájl teljes aktuális szövegét csatolja. A csatolási limit 48 000 bájt, az IDE UTF-8 szövegfájlokat nyit meg 1 MiB-ig. Ha a fájl időközben változott a lemezen, a mentés leáll. Másold ki a módosításaidat, majd nyisd újra a fájlt az összevetéshez.
+A fogaskerék menüben az Agent mode (Tools) bekapcsolásával az AgentCore a kiválasztott projektprofil eszközeit és jóváhagyási szabályait használja. Kikapcsolt állapotban a Chat only mód a beszélgetéssel és a kézzel csatolt szöveggel dolgozik. Az IDE Attach editor gombja a kijelölést vagy annak hiányában az aktív fájl teljes aktuális szövegét csatolja. A csatolási limit 48 000 bájt, az IDE UTF-8 szövegfájlokat nyit meg 1 MiB-ig. Ha a fájl időközben változott a lemezen, a mentés leáll. Másold ki a módosításaidat, majd nyisd újra a fájlt az összevetéshez.
 
 A helyi beállítások és a beszélgetések a csatolt szöveggel együtt a %LOCALAPPDATA%\HelixUI mappába kerülnek, titkosítás nélkül. Az előzményeket a bal oldalsávban törölheted. Egyszerre egy példány használata javasolt.
 
 ## Fordítás
 
-A különálló projekt a meglévő TOOL\build Visual Studio 2022 x64 Release build helix_0b_cli.vcxproj függőséglistáját és a kész statikus könyvtárakat használja. A backend fejléceinek és a könyvtáraknak egyezniük kell. A CUDA_PATH és a VULKAN_SDK legyen beállítva. Friss konfigurációnál a CMake Git segítségével tölti le a rögzített ImGui és ImGuiColorTextEdit verziókat.
+A közös CMake-projektet a TOOL könyvtárból konfiguráld. A Visual Studio 2022 x64 C++ eszközei mellett CUDA Toolkit 13 és Vulkan SDK szükséges. A HELIX az ImGui és az ImGuiColorTextEdit forrásait a [third_party](../third_party/README.md) almodulokból fordítja.
 
 ~~~powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+git submodule update --init --recursive
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DHELIX_BUILD_UI=ON
 cmake --build build --config Release --target Helix --parallel 6
 ~~~
 
-A frontend nem módosítja a közös CMake projektet. Ha a későbbiekben a szülőprojekt felveszi az ui könyvtárat, a már létező helix_backend_basalt targethez közvetlenül tud kapcsolódni.
+A build a Helix.exe mellé teszi a HelixOverlay.exe segédprogramot és a [THIRD_PARTY.txt](../third_party/THIRD_PARTY.txt) fájlt. A régi ui/build könyvtár a különálló projekt korábbi kimeneteit tartalmazhatja. Az összevont projekt a build/ui/Release könyvtárat használja.
 
-Az ImGui és a szerkesztő licencei a [THIRD_PARTY.txt](THIRD_PARTY.txt) fájlban találhatók.
+A parancssori változathoz elég a Basalt almodul. A -DHELIX_BUILD_UI=OFF kapcsolóval a CMake kihagyja az ImGui, a szerkesztő és a Vulkan beállítását.
+
 ## RivaTuner Statistics Server
 
 A jobb felső fogaskerék menüjében a RivaTuner overlay alatt külön állítható a Hide in Helix és a Hide in OpenCode Desktop. A pipa elrejti a számlálót. Az RTSS saját profilja tárolja az EnableOSD beállítást a Helix.exe és az opencode-desktop.exe fájlnévhez. Az azonos nevű más programokra is vonatkozhat. Az alkalmazásfelismerés és a globális kijelzés változatlan marad.

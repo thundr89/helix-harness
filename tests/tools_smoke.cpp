@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include "../ui/local_process.hpp"
+#include <basalt/vision/ffmpeg_api.hpp>
 #include <iostream>
 #include <fstream>
 #include <chrono>
@@ -25,7 +26,29 @@ int main() {
             cerr << "FAIL " << name << "\n";
         }
     };
-    cout << mediaStatus() << "\n";
+    const auto mstat = mediaStatus();
+    cout << mstat << "\n";
+    {
+        wchar_t exeBuf[32768]{};
+        GetModuleFileNameW(nullptr, exeBuf, 32768);
+        const auto exeDir = fs::path(exeBuf).parent_path();
+        const auto sz = sevenZip();
+        check(!sz.empty() && sz.parent_path() == exeDir / L"7zip",
+              "bundled 7-Zip used (" + utf8(sz) + ")");
+        std::string ffWhy;
+        const auto *ff = basalt::vision::ffmpeg(ffWhy);
+        check(ff != nullptr && ff->abi.avformat == 62 && ff->abi.avcodec == 62 && ff->abi.avutil == 60 && ff->abi.swscale == 9,
+              "bundled FFmpeg 8 ABI loaded (" + mstat + " | " + ffWhy + ")");
+        if (ff) {
+            auto badVid = scratch / "not_a_video.mp4";
+            ofstream(badVid, ios::binary) << "not valid mp4 bytes";
+            basalt::vision::ff::AVFormatContext *ctx = nullptr;
+            const int rc = ff->open_video_input(&ctx, utf8(badVid));
+            const std::string ferr = rc < 0 ? ff->error_text(rc) : std::string{};
+            check(rc < 0 && !ferr.empty(), "FFmpeg rejects corrupt video with error: " + ferr);
+            if (ctx) ff->avformat_close_input(&ctx);
+        }
+    }
     try {
         fs::create_directory(scratch / "folder");
         const string name = "folder/árvíz test.md";

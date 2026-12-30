@@ -50,8 +50,20 @@ struct Handle {
         value = nullptr;
     }
 };
+fs::path bundledExe(const wchar_t *rel) {
+    wchar_t buf[32768]{};
+    DWORD n = GetModuleFileNameW(nullptr, buf, 32768);
+    if (!n || n >= 32768)
+        return {};
+    fs::path file = fs::path(buf).parent_path() / rel;
+    error_code ec;
+    return fs::is_regular_file(file, ec) ? file : fs::path{};
+}
 } // namespace
-fs::path sevenZip() { return installed(L"7-Zip\\7z.exe"); }
+fs::path sevenZip() {
+    auto bundled = bundledExe(L"7zip\\7z.exe");
+    return !bundled.empty() ? bundled : installed(L"7-Zip\\7z.exe");
+}
 fs::path gitExe() { return installed(L"Git\\cmd\\git.exe"); }
 
 // No shell. Only the two fixed installations are eligible, never a workspace executable.

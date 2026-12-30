@@ -188,6 +188,9 @@ std::string Gemma4Dialect::render_prompt(const std::vector<Message>& messages,
         if (m.role == Role::User) {
             out += kTurnOpen;
             out += "user\n";
+            for (size_t img_i = 0; img_i < m.images.size(); ++img_i) {
+                out += "<|image|>";
+            }
             out += m.content;
             out += kTurnClose;
             out += "\n";

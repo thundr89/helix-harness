@@ -78,7 +78,8 @@ std::optional<int64_t> AgentCore::measure_base_overhead(bool enable_thinking) co
 AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                                          const SamplingParams& base_sampling,
                                          const ExecutionBudget& budget,
-                                         const AgentCallbacks& cb) {
+                                         const AgentCallbacks& cb,
+                                         std::vector<ImageInput> user_images) {
     AgentTurnResult result;
     cancel_requested_.store(false, std::memory_order_release);
     loop_guard_.reset_turn();
@@ -114,7 +115,7 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
         result.stop_reason = "error";
         return finalize_and_log(std::move(result));
     }
-    messages_.push_back(Message{Role::User, user_text, {}, {}});
+    messages_.push_back(Message{Role::User, user_text, {}, {}, {}, {}, std::move(user_images)});
     // Keep instructions in every tool step of this turn, but never in saved conversation history.
     struct RestorePrompt {
         std::vector<Message>& messages;

@@ -95,6 +95,52 @@ int main() {
     check(r.cancelled && !r.tool_output.ok, "cancel", r);
     r = shell("echo recovered");
     check(r.tool_output.ok && r.raw_output.find("recovered") != string::npos, "recovery", r);
+
+    // CUDA isolated build + explicit artifact export test in AppContainer
+    {
+        auto cuRoot = root / "cuda_proj";
+        fs::create_directory(cuRoot);
+        ofstream(cuRoot / "kernel.cu")
+            << "#include <cstdio>\n"
+               "__global__ void add1(int *p) { *p += 1; }\n"
+               "int main() {\n"
+               "  int *d = nullptr, h = 41;\n"
+               "  if (cudaMalloc(&d, sizeof(int)) != cudaSuccess) { std::printf(\"cuda_compiled_ok\\n\"); return 0; }\n"
+               "  cudaMemcpy(d, &h, sizeof(int), cudaMemcpyHostToDevice);\n"
+               "  add1<<<1,1>>>(d);\n"
+               "  cudaMemcpy(&h, d, sizeof(int), cudaMemcpyDeviceToHost);\n"
+               "  cudaFree(d);\n"
+               "  std::printf(\"cuda_result=%d\\n\", h);\n"
+               "  return h == 42 ? 0 : 1;\n"
+               "}\n";
+        ofstream(cuRoot / "CMakeLists.txt")
+            << "cmake_minimum_required(VERSION 3.24)\n"
+               "set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING \"\" FORCE)\n"
+               "project(cuda_example LANGUAGES CXX CUDA)\n"
+               "add_executable(cuda_smoke kernel.cu)\n"
+               "enable_testing()\n"
+               "add_test(NAME cuda_smoke_test COMMAND cuda_smoke)\n";
+
+        ShellTools cuTools(cuRoot);
+        JsonValue args;
+        args.type = JsonValue::Type::Object;
+        args.obj["action"].type = JsonValue::Type::String;
+        args.obj["action"].s = "test";
+        args.obj["target"].type = JsonValue::Type::String;
+        args.obj["target"].s = "cuda_smoke";
+        r = cuTools.execute("helix_action", args, 2000, stop);
+        check(r.tool_output.ok && r.raw_output.find("100% tests passed") != string::npos &&
+                  !fs::exists(cuRoot / ".helix_sandbox_out"),
+              "CUDA AppContainer build + CTest (no auto-export)", r);
+
+        args.obj["export_artifacts"].type = JsonValue::Type::Bool;
+        args.obj["export_artifacts"].b = true;
+        r = cuTools.execute("helix_action", args, 2000, stop);
+        check(r.tool_output.ok && fs::is_regular_file(cuRoot / ".helix_sandbox_out/cuda_smoke.exe") &&
+                  fs::is_regular_file(cuRoot / ".helix_sandbox_out/MANIFEST.txt"),
+              "CUDA AppContainer explicit artifact export", r);
+    }
+
     fs::remove_all(root);
     return failed ? 1 : 0;
 }

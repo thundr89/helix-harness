@@ -425,11 +425,12 @@ std::vector<ToolSpec> builtin_helix_tools() {
         },
         ToolSpec{
             "helix_action",
-            "Configure and build a temporary CMake Release copy. test also runs CTest. Requires approval.",
+            "Configure and build a temporary CMake Release copy (supports C++ and CUDA). test also runs CTest. Set export_artifacts=true to copy built binaries to .helix_sandbox_out. Requires approval.",
             2000,
             {
                 {"action", ParamType::String, true, true, std::nullopt, std::nullopt, {"build", "test", "check"}, "Action name"},
                 {"target", ParamType::String, false, false, std::nullopt, std::nullopt, {}, "Optional build/test target"},
+                {"export_artifacts", ParamType::Boolean, false, false, std::nullopt, std::nullopt, {}, "Copy built .exe/.dll/.lib outputs to .helix_sandbox_out on success (default false)"},
             },
         },
     };

@@ -4,6 +4,8 @@
 /out/
 /.vs/
 /.worktrees/
+third_party/runtime/**/*.dll
+third_party/runtime/**/*.exe
 
 # Python virtual environments
 /.venv/

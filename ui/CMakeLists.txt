@@ -26,6 +26,18 @@ function(configure_ui target)
         ole32
         shell32
     )
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/runtime/ffmpeg")
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/runtime/ffmpeg"
+                "$<TARGET_FILE_DIR:${target}>/ffmpeg")
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/runtime/7zip")
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/runtime/7zip"
+                "$<TARGET_FILE_DIR:${target}>/7zip")
+    endif()
 endfunction()
 
 add_executable(Helix WIN32 main.cpp)

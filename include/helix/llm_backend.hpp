@@ -23,6 +23,11 @@ struct ParsedToolCall {
     std::string arguments_json;
 };
 
+struct ImageInput {
+    std::string name;
+    std::vector<uint8_t> bytes;
+};
+
 struct Message {
     Role role = Role::User;
     std::string content;
@@ -30,6 +35,7 @@ struct Message {
     std::string tool_name;                 // optional, for Role::Tool
     std::vector<ParsedToolCall> tool_calls; // optional, for Role::Assistant
     std::string reasoning;                 // optional, for Role::Assistant (multi-step thinking)
+    std::vector<ImageInput> images;        // optional, for Role::User multimodal input
 };
 
 struct ToolSchema {
@@ -46,6 +52,7 @@ struct ModelConfig {
     int spec = 0;                  // 0 = no drafter, >0 = draft window (e.g. 7)
     int vram_reserve_mib = 1024;
     int gpu_device = 0;
+    bool enable_vision = true;
 };
 
 struct SamplingParams {
@@ -68,6 +75,7 @@ struct BackendCapabilities {
     bool supports_cancel_before_first_token = false;
     bool supports_thinking_channel = false;
     bool supports_vram_metrics = false;
+    bool supports_vision = false;
 };
 
 enum class StreamEventKind {

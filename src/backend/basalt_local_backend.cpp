@@ -83,6 +83,8 @@ struct BasaltLocalBackend::Impl {
     std::vector<int32_t> session_tokens;
     std::vector<PrefixCheckpoint> checkpoints;
     int32_t im_end_id = -1;
+    int32_t image_pad_id = -1;
+    bool vision_enabled = false;
     std::optional<RequestMetrics> last_m;
 
     mutable std::mutex telem_mu;
@@ -238,6 +240,14 @@ struct BasaltLocalBackend::Impl {
                 im_end_id = ids[0];
             }
         }
+        image_pad_id = -1;
+        if (!tn.image_pad.empty()) {
+            std::vector<int32_t> ids;
+            std::string e;
+            if (tokenizer.encode(tn.image_pad, /*parse_special=*/true, {}, {}, ids, e) && ids.size() == 1) {
+                image_pad_id = ids[0];
+            }
+        }
 
         // Build PackVocab for Basalt grammar::Guard
         n_vocab = tokenizer.vocab_size();
@@ -330,6 +340,9 @@ BackendStatus BasaltLocalBackend::load_model(const ModelConfig& cfg) {
     lreq.paths = {cfg.model_path};
     lreq.max_context = cfg.max_context;
     lreq.sessions = 1;
+    const bool has_mmproj = !impl_->model_file.range("vision/mmproj").empty();
+    lreq.vision = cfg.enable_vision && has_mmproj && impl_->image_pad_id >= 0;
+    impl_->vision_enabled = lreq.vision;
     // Qwen 3.5 supports int8/fp16/nvfp4 KV (not fp8); map default fp8 -> int8 automatically.
     lreq.kv = (is_qwen35 && (cfg.kv_format.empty() || cfg.kv_format == "fp8"))
                   ? std::string("int8")
@@ -397,6 +410,7 @@ void BasaltLocalBackend::unload_model() {
     impl_->adapter = nullptr;
     impl_->session_tokens.clear();
     impl_->checkpoints.clear();
+    impl_->vision_enabled = false;
     impl_->loaded = false;
     {
         std::lock_guard<std::mutex> tlk(impl_->telem_mu);
@@ -421,12 +435,14 @@ void BasaltLocalBackend::reset_session() {
 }
 
 BackendCapabilities BasaltLocalBackend::get_capabilities() const {
+    std::lock_guard<std::mutex> lk(impl_->op_mu);
     BackendCapabilities c;
     c.supports_prefix_cache = true;
     c.supports_grammar = true;
     c.supports_cancel_before_first_token = true;
     c.supports_thinking_channel = true;
     c.supports_vram_metrics = true;
+    c.supports_vision = impl_->vision_enabled;
     return c;
 }
 
@@ -518,7 +534,14 @@ BackendStatus BasaltLocalBackend::generate_stream(RequestId request_id,
         if (on_event) on_event(ev);
     };
 
-    // 1. Render and tokenize prompt
+    // 1. Render and tokenize prompt (+ optional multimodal image encoding)
+    std::vector<const ImageInput*> raw_images;
+    for (const Message& msg : messages) {
+        for (const ImageInput& img : msg.images) {
+            if (!img.bytes.empty()) raw_images.push_back(&img);
+        }
+    }
+
     const std::string rendered = impl_->dialect->render_prompt(messages, tools, sampling.enable_thinking);
     std::vector<int32_t> prompt_tokens;
     std::string err;
@@ -530,6 +553,49 @@ BackendStatus BasaltLocalBackend::generate_stream(RequestId request_id,
         emit_terminal(StreamEventKind::Error, "error", "empty prompt");
         return BackendStatus::fail("empty prompt");
     }
+
+    basalt::model::ModelSession& sess = *impl_->started.sessions[0];
+
+    struct EncodedImageBlock {
+        size_t start_pos = 0;
+        basalt::model::ImageEncoding enc;
+    };
+    std::vector<EncodedImageBlock> image_blocks;
+    if (!raw_images.empty()) {
+        if (!impl_->vision_enabled || impl_->image_pad_id < 0) {
+            emit_terminal(StreamEventKind::Error, "error", "Loaded model pack does not support image input");
+            return BackendStatus::fail("Loaded model pack does not support image input");
+        }
+        sess.images_begin({{0, true}});
+        for (const ImageInput* img : raw_images) {
+            EncodedImageBlock blk;
+            const basalt::model::Result er = sess.encode_image(
+                img->bytes.data(), img->bytes.size(), blk.enc.rows, blk.enc.n_rows, blk.enc.grid);
+            if (!er.ok() || blk.enc.n_rows <= 0) {
+                sess.images_done();
+                emit_terminal(StreamEventKind::Error, "error", "encode_image failed: " + er.message);
+                return BackendStatus::fail("encode_image failed: " + er.message);
+            }
+            image_blocks.push_back(std::move(blk));
+        }
+        sess.images_done();
+
+        // Expand each single image_pad_id marker into enc.n_rows image_pad_id positions
+        std::vector<int32_t> expanded;
+        expanded.reserve(prompt_tokens.size() + image_blocks.size() * 256);
+        size_t img_idx = 0;
+        for (int32_t tok : prompt_tokens) {
+            if (tok == impl_->image_pad_id && img_idx < image_blocks.size()) {
+                image_blocks[img_idx].start_pos = expanded.size();
+                expanded.insert(expanded.end(), static_cast<size_t>(image_blocks[img_idx].enc.n_rows), impl_->image_pad_id);
+                ++img_idx;
+            } else {
+                expanded.push_back(tok);
+            }
+        }
+        prompt_tokens = std::move(expanded);
+    }
+
     if (static_cast<int64_t>(prompt_tokens.size()) + 1 >= impl_->context_capacity) {
         emit_terminal(StreamEventKind::Error, "error", "prompt exceeds context capacity");
         return BackendStatus::fail("prompt exceeds context capacity");
@@ -538,11 +604,13 @@ BackendStatus BasaltLocalBackend::generate_stream(RequestId request_id,
     m.prompt_tokens = static_cast<int64_t>(prompt_tokens.size());
 
     // 2. Prefix reuse calculation (keep at least 1 token for the final decode_window that draws token 0)
-    basalt::model::ModelSession& sess = *impl_->started.sessions[0];
     const bool has_running_state = sess.running_bytes() > 0;
     size_t reuse = 0;
     const size_t max_reuse = std::min(impl_->session_tokens.size(), prompt_tokens.size() - 1);
-    if (has_running_state) {
+    if (!image_blocks.empty()) {
+        // Multimodal turns prefill cleanly from 0 so image embeddings always land in exact positions
+        reuse = 0;
+    } else if (has_running_state) {
         // Hybrid recurrent/GDN models cannot rewind recurrent state arbitrarily; restore the longest saved checkpoint.
         reuse = impl_->try_restore_checkpoint(sess, prompt_tokens, prompt_tokens.size() - 1);
     } else {
@@ -552,7 +620,7 @@ BackendStatus BasaltLocalBackend::generate_stream(RequestId request_id,
     }
     m.reused_prompt_tokens = static_cast<int64_t>(reuse);
 
-    sess.prefill_from(static_cast<int64_t>(reuse), false);
+    sess.prefill_from(static_cast<int64_t>(reuse), !image_blocks.empty());
 
     // 3. Prefill chunks (supports cancel before first token via PrefillRequest::stop)
     int64_t pos = static_cast<int64_t>(reuse);
@@ -578,15 +646,46 @@ BackendStatus BasaltLocalBackend::generate_stream(RequestId request_id,
             impl_->telem.is_prefilling = true;
             impl_->telem.is_decoding = false;
         }
-        // Chunk prefill into ~512-token slices so cancel() is responsive between chunks
+        // Chunk prefill into ~512-token slices (interleaving encoded image blocks at their exact positions)
         constexpr size_t kSlice = 512;
         size_t done = reuse;
+        size_t next_img = 0;
         while (done < n_pre) {
             if (impl_->is_cancelled(request_id)) {
                 cancelled = true;
                 break;
             }
+            if (next_img < image_blocks.size() && done == image_blocks[next_img].start_pos) {
+                const auto& blk = image_blocks[next_img];
+                basalt::model::PrefillCallbacks pcb;
+                pcb.stop = [this, request_id]() { return impl_->is_cancelled(request_id); };
+                const basalt::model::Result r =
+                    sess.prefill_embeddings(blk.enc.rows.data(), blk.enc.n_rows, pos, blk.enc.grid, pcb);
+                sample_vram(m.vram_used_mib, m.vram_free_min_mib);
+                if (impl_->is_cancelled(request_id)) {
+                    cancelled = true;
+                    break;
+                }
+                if (!r.ok()) {
+                    sess.end_prompt();
+                    sess.between_requests();
+                    impl_->session_tokens.clear();
+                    {
+                        std::lock_guard<std::mutex> tlk(impl_->telem_mu);
+                        impl_->telem.is_prefilling = false;
+                    }
+                    emit_terminal(StreamEventKind::Error, "error", "prefill_embeddings failed: " + r.message);
+                    return BackendStatus::fail("prefill_embeddings failed: " + r.message);
+                }
+                done += static_cast<size_t>(blk.enc.n_rows);
+                pos += static_cast<int64_t>(blk.enc.n_rows);
+                ++next_img;
+                continue;
+            }
             size_t slice_n = std::min(kSlice, n_pre - done);
+            if (next_img < image_blocks.size() && done + slice_n > image_blocks[next_img].start_pos) {
+                slice_n = image_blocks[next_img].start_pos - done;
+            }
             if (target_cp_pos > done && done + slice_n > target_cp_pos) {
                 slice_n = target_cp_pos - done;
             }

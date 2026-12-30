@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -306,6 +307,7 @@ int run_self_test(const std::string& model_path, int spec) {
 
 int main(int argc, char** argv) {
     std::string model_path;
+    std::string image_path;
     bool self_test = false;
     bool dump_tokens = false;
     int spec = 0;
@@ -313,14 +315,63 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) model_path = argv[++i];
+        else if (a == "--image" && i + 1 < argc) image_path = argv[++i];
         else if (a == "--self-test") self_test = true;
         else if (a == "--dump-tokens") dump_tokens = true;
         else if (a == "--spec" && i + 1 < argc) spec = std::atoi(argv[++i]);
     }
 
     if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: helix_0b_cli --model <path.basalt> [--spec 0|7] [--self-test | --dump-tokens]\n");
+        std::fprintf(stderr, "Usage: helix_0b_cli --model <path.basalt> [--spec 0|7] [--self-test | --dump-tokens | --image <img.png>]\n");
         return 2;
+    }
+
+    if (!image_path.empty()) {
+        std::ifstream in(image_path, std::ios::binary);
+        if (!in) {
+            std::fprintf(stderr, "Cannot open image: %s\n", image_path.c_str());
+            return 1;
+        }
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        helix::BasaltLocalBackend backend;
+        helix::ModelConfig cfg;
+        cfg.model_path = model_path;
+        cfg.max_context = 16384;
+        cfg.kv_format = "fp8";
+        cfg.kv_pool_full = true;
+        cfg.spec = spec;
+        cfg.enable_vision = true;
+        auto st = backend.load_model(cfg);
+        if (!st.ok) {
+            std::fprintf(stderr, "load_model failed: %s\n", st.error.c_str());
+            return 1;
+        }
+        std::printf("supports_vision=%d\n", backend.get_capabilities().supports_vision ? 1 : 0);
+        helix::Message um;
+        um.role = helix::Role::User;
+        um.content = "Describe what you see in this image in one short sentence.";
+        um.images.push_back({"input", std::move(bytes)});
+        std::vector<helix::Message> msgs = {
+            {helix::Role::System, "Be concise and accurate."},
+            std::move(um),
+        };
+        helix::SamplingParams sp;
+        sp.max_tokens = 128;
+        sp.temperature = 0.0f;
+        sp.enable_thinking = false;
+        std::string reply;
+        helix::RequestMetrics met;
+        auto r = backend.generate_stream(
+            901, msgs, {}, sp,
+            [&](const helix::StreamEvent& ev) {
+                if (ev.kind == helix::StreamEventKind::ContentDelta) reply += ev.text;
+                return true;
+            },
+            &met);
+        print_metrics("Multimodal", met);
+        std::printf("REPLY: %s\n", reply.c_str());
+        backend.unload_model();
+        return (r.ok && !reply.empty()) ? 0 : 1;
     }
 
     if (dump_tokens) {

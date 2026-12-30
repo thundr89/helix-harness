@@ -104,6 +104,8 @@ struct Tools {
              ctest = pf / "CMake/bin/ctest.exe";
     fs::path sdk = known(FOLDERID_ProgramFilesX86) / "Windows Kits/10";
     fs::path sdkVersion = newest(sdk / "Include", "um/Windows.h").filename();
+    fs::path cuda = newest(pf / "NVIDIA GPU Computing Toolkit/CUDA", "bin/nvcc.exe");
+    fs::path vulkan = newest(fs::path(L"C:\\VulkanSDK"), "Include/vulkan/vulkan.h");
     fs::path nmake, vc;
     Tools() {
         for (auto year : {"18", "2022"})
@@ -160,6 +162,16 @@ vector<wchar_t> environment(const fs::path &box) {
         vars[L"INCLUDE"] = paths({t.vc / "include", inc / "ucrt", inc / "shared", inc / "um", inc / "winrt"});
         vars[L"LIB"] = paths({t.vc / "lib/x64", lib / "ucrt/x64", lib / "um/x64"});
         vars[L"CC"] = vars[L"CXX"] = L"cl.exe";
+        if (!t.cuda.empty()) {
+            vars[L"CUDA_PATH"] = t.cuda.native();
+            vars[L"CUDAToolkit_ROOT"] = t.cuda.native();
+            vars[L"PATH"] += L";" + (t.cuda / "bin").native();
+            vars[L"INCLUDE"] += L";" + (t.cuda / "include").native();
+            vars[L"LIB"] += L";" + (t.cuda / "lib/x64").native();
+        }
+        if (!t.vulkan.empty()) {
+            vars[L"VULKAN_SDK"] = t.vulkan.native();
+        }
     }
     vector<wchar_t> block;
     for (auto &[key, value] : vars) {
@@ -257,6 +269,7 @@ void snapshot(const fs::path &root, const fs::path &dst, const atomic<bool> &can
                                          L"out",
                                          L".helix_tool_logs",
                                          L".helix_traces",
+                                         L".helix_sandbox_out",
                                          L".ssh",
                                          L".aws",
                                          L".azure",
@@ -356,8 +369,8 @@ void run(const Box &box, const fs::path &exe, const wstring &arguments, const at
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION policy{};
     policy.BasicLimitInformation.LimitFlags =
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_JOB_MEMORY;
-    policy.BasicLimitInformation.ActiveProcessLimit = 32;
-    policy.JobMemoryLimit = 4ull << 30;
+    policy.BasicLimitInformation.ActiveProcessLimit = 64;
+    policy.JobMemoryLimit = 8ull << 30;
     check(SetInformationJobObject(job.h.value, JobObjectExtendedLimitInformation, &policy, sizeof(policy)),
           "Limit job");
     Handle reader, writer, input;
@@ -489,8 +502,64 @@ string ShellTools::invalid(const string &tool, const JsonValue &args) {
           target.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") !=
               string::npos)))
         return "Invalid CMake target.";
+    if (auto ex = args.get("export_artifacts"); ex && !ex->is_bool())
+        return "export_artifacts must be a boolean.";
     return {};
 }
+
+namespace {
+#ifdef _WIN32
+string exportArtifacts(const fs::path &buildDir, const fs::path &workspaceRoot) {
+    if (!fs::is_directory(buildDir))
+        return {};
+    const fs::path outDir = workspaceRoot / ".helix_sandbox_out";
+    if (!guardrails::within(workspaceRoot, outDir) || !guardrails::writable(workspaceRoot, outDir))
+        throw runtime_error("Guardrails: cannot export artifacts to workspace.");
+    fs::create_directories(outDir);
+    vector<string> exported;
+    uint64_t totalBytes = 0;
+    constexpr uint64_t kMaxExportBytes = 256ull * 1024 * 1024;
+    error_code ec;
+    for (fs::recursive_directory_iterator it(buildDir, ec), endIt; !ec && it != endIt; it.increment(ec)) {
+        auto p = it->path();
+        wstring fn = p.filename().wstring();
+        CharLowerBuffW(fn.data(), DWORD(fn.size()));
+        if (fn == L"cmakefiles" || guardrails::link(p)) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        if (!it->is_regular_file(ec))
+            continue;
+        auto ext = p.extension().wstring();
+        CharLowerBuffW(ext.data(), DWORD(ext.size()));
+        if (ext != L".exe" && ext != L".dll" && ext != L".lib")
+            continue;
+        const auto sz = it->file_size(ec);
+        if (ec || sz == 0 || totalBytes + sz > kMaxExportBytes)
+            continue;
+        auto rel = p.lexically_relative(buildDir);
+        auto dst = outDir / rel;
+        if (!guardrails::within(outDir, dst))
+            continue;
+        fs::create_directories(dst.parent_path(), ec);
+        if (fs::copy_file(p, dst, fs::copy_options::overwrite_existing, ec)) {
+            totalBytes += sz;
+            auto u = rel.u8string();
+            exported.push_back(string(u.begin(), u.end()) + " (" + to_string(sz) + " B)");
+        }
+    }
+    ofstream man(outDir / "MANIFEST.txt", ios::binary | ios::trunc);
+    for (const auto &line : exported)
+        man << line << "\n";
+    if (exported.empty())
+        return "\n[Export: no .exe/.dll/.lib artifacts found in sandbox build.]\n";
+    string summary = "\n[Exported " + to_string(exported.size()) + " artifact(s) to .helix_sandbox_out:]\n";
+    for (const auto &line : exported)
+        summary += "  - " + line + "\n";
+    return summary;
+}
+#endif
+} // namespace
 ShellExecResult ShellTools::execute(const string &tool, const JsonValue &args, int token_limit,
                                     const atomic<bool> &cancel, Clock::time_point deadline) const {
     ShellExecResult result;
@@ -503,7 +572,7 @@ ShellExecResult ShellTools::execute(const string &tool, const JsonValue &args, i
         if (!available(root_, build))
             throw runtime_error("Guardrails: protected workspace or isolated toolchain unavailable.");
 #ifdef _WIN32
-        int seconds = build ? 180 : 60;
+        int seconds = build ? 600 : 60;
         if (!build && args.get("timeout_s"))
             seconds = int(args.get("timeout_s")->i);
         auto end = min(deadline, Clock::now() + chrono::seconds(seconds));
@@ -523,6 +592,8 @@ ShellExecResult ShellTools::execute(const string &tool, const JsonValue &args, i
             run(box, t.cmd, L"/d /s /c \"" + text + L"\"", cancel, end, result);
         } else {
             auto action = field(args, "action"), target = field(args, "target");
+            const bool wantExport = args.get("export_artifacts") && args.get("export_artifacts")->is_bool() &&
+                                    args.get("export_artifacts")->b;
             if (!fs::is_regular_file(box.path / "src/CMakeLists.txt"))
                 throw runtime_error("Missing CMakeLists.txt at workspace root.");
             run(box, t.cmake,
@@ -539,6 +610,8 @@ ShellExecResult ShellTools::execute(const string &tool, const JsonValue &args, i
             if (result.exit_code == 0 && action == "test")
                 run(box, t.ctest, L"--test-dir ../build -C Release --output-on-failure --no-tests=error",
                     cancel, end, result);
+            if (result.exit_code == 0 && wantExport)
+                result.raw_output += exportArtifacts(box.path / "build", root_);
         }
 #endif
     } catch (const exception &e) {

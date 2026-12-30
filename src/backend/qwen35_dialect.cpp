@@ -202,6 +202,9 @@ std::string Qwen35Dialect::render_prompt(const std::vector<Message>& messages,
         if (m.role == Role::User) {
             out += kImStart;
             out += "user\n";
+            for (size_t img_i = 0; img_i < m.images.size(); ++img_i) {
+                out += "<|vision_start|><|image_pad|><|vision_end|>";
+            }
             out.append(content);
             out += kImEnd;
             out += "\n";

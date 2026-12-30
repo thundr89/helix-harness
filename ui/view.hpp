@@ -529,15 +529,32 @@ struct View : State {
         rect(x, y, w, h, card, 16);
         rect(x, y, w, h, dark ? rgb(0x42444f) : rgb(0xd5d7df), 16, true);
         float inset = 10;
-        if (!c.filename.empty()) {
-            float fw = min(w - 30, width(caption, c.filename) + 42);
-            rect(x + 13, y + 10, fw, 27, tint, 6);
-            text(x + 21, y + 15, c.filename, accent, caption, fw - 33);
-            if (hit("detach", x + fw - 12, y + 10, 25, 27)) {
-                c.filename.clear();
-                c.attachment.clear();
+        if (!c.filename.empty() || !c.pendingImages.empty()) {
+            float cx = x + 13;
+            if (!c.filename.empty()) {
+                float fw = min(w - 30, width(caption, c.filename) + 42);
+                rect(cx, y + 10, fw, 27, tint, 6);
+                text(cx + 8, y + 15, c.filename, accent, caption, fw - 33);
+                if (hit("detach", cx + fw - 25, y + 10, 25, 27)) {
+                    c.filename.clear();
+                    c.attachment.clear();
+                }
+                text(cx + fw - 19, y + 17, "\uE711", accent, icon);
+                cx += fw + 6;
             }
-            text(x + fw - 6, y + 17, "\uE711", accent, icon);
+            int removeImg = -1;
+            for (int ii = 0; ii < int(c.pendingImages.size()) && cx < x + w - 40; ++ii) {
+                string lbl = "[img] " + c.pendingImages[ii].name;
+                float fw = min(x + w - 13 - cx, width(caption, lbl) + 38);
+                rect(cx, y + 10, fw, 27, tint, 6);
+                text(cx + 8, y + 15, lbl, accent, caption, fw - 30);
+                if (hit("detachImg" + to_string(ii), cx + fw - 25, y + 10, 25, 27))
+                    removeImg = ii;
+                text(cx + fw - 19, y + 17, "\uE711", accent, icon);
+                cx += fw + 6;
+            }
+            if (removeImg >= 0)
+                c.pendingImages.erase(c.pendingImages.begin() + removeImg);
             inset = 41;
         }
         ui::PushStyleColor(ImGuiCol_FrameBg, 0u);
@@ -552,14 +569,20 @@ struct View : State {
         if (c.draft.empty())
             text(x + 18, y + inset + 6, w < 480 ? "Ask Helix..." : "Ask Helix about your code...", muted);
         float row = y + h - 43;
-        if (button("attach", x + 9, row, 33, "\uE710", "", false, "Attach a text file")) {
-            auto p = pick(win);
+        if (button("attach", x + 9, row, 33, "\uE710", "", false, "Attach a text file or image")) {
+            auto p = pick(win, L"Text & Images\0*.cpp;*.hpp;*.c;*.h;*.md;*.txt;*.json;*.py;*.glsl;*.gsc;*.png;*.jpg;*.jpeg;*.webp;*.bmp\0Images\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0All files\0*.*\0");
             if (!p.empty()) {
-                error_code ec;
-                if (fs::file_size(p, ec) > 48000)
-                    MessageBoxW(win, L"Choose a file up to 48 KB.", L"Helix", MB_OK);
-                else
-                    attach(p, readFile(p));
+                auto ext = p.extension().wstring();
+                CharLowerBuffW(ext.data(), DWORD(ext.size()));
+                if (ext == L".png" || ext == L".jpg" || ext == L".jpeg" || ext == L".webp" || ext == L".bmp") {
+                    attachImage(p);
+                } else {
+                    error_code ec;
+                    if (fs::file_size(p, ec) > 48000)
+                        MessageBoxW(win, L"Choose a text file up to 48 KB.", L"Helix", MB_OK);
+                    else
+                        attach(p, readFile(p));
+                }
             }
         }
         if (ide && button("active", x + 43, row, 33, "\uE8A5", "", false, "Attach selection or active file"))

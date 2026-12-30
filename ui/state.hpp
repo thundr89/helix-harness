@@ -134,6 +134,7 @@ struct Document {
 struct Chat {
     vector<Message> messages;
     string draft, attachment, filename;
+    vector<ImageInput> pendingImages;
 };
 struct Runtime {
     unique_ptr<ILlmBackend> engine;
@@ -342,7 +343,8 @@ struct Runtime {
         }
     }
 
-    void startAgent(const string &userPrompt, const fs::path &ws, const string &profileName, bool thinking) {
+    void startAgent(const string &userPrompt, const fs::path &ws, const string &profileName, bool thinking,
+                    vector<ImageInput> userImages = {}) {
         if (busy)
             return;
         busy = true;
@@ -353,7 +355,7 @@ struct Runtime {
         error.clear();
         metrics = {};
         ++id;
-        worker = thread([this, userPrompt, ws, profileName, thinking] {
+        worker = thread([this, userPrompt, ws, profileName, thinking, userImages = move(userImages)]() mutable {
             try {
                 ensureLoaded(ws, profileName);
                 if (!stop) {
@@ -412,7 +414,7 @@ struct Runtime {
                         return !stop.load() && approvalResult;
                     };
 
-                    auto res = agent->run_user_turn(userPrompt, sp, budget, cb);
+                    auto res = agent->run_user_turn(userPrompt, sp, budget, cb, move(userImages));
                     {
                         lock_guard lock(gate);
                         metrics = res.last_metrics;
@@ -698,9 +700,25 @@ struct State : Preferences {
         c.attachment = move(text);
         c.filename = shortName(p);
     }
+    void attachImage(const fs::path &p) {
+        error_code ec;
+        auto sz = fs::file_size(p, ec);
+        if (ec || sz == 0 || sz > 16ull * 1024 * 1024) {
+            MessageBoxW(win, L"Choose an image up to 16 MB.", L"Helix", MB_OK);
+            return;
+        }
+        auto raw = readFile(p);
+        if (raw.empty())
+            return;
+        ImageInput img;
+        img.name = shortName(p);
+        img.bytes.assign(reinterpret_cast<const uint8_t *>(raw.data()),
+                         reinterpret_cast<const uint8_t *>(raw.data()) + raw.size());
+        chats[chat].pendingImages.push_back(move(img));
+    }
     void submit() {
         auto &c = chats[chat];
-        if (c.draft.find_first_not_of(" \n\t\r") == string::npos || llm.busy)
+        if ((c.draft.find_first_not_of(" \n\t\r") == string::npos && c.pendingImages.empty()) || llm.busy)
             return;
         error_code ec;
         if (provider().fileFilter && !fs::is_regular_file(fromUtf(model().model), ec)) {
@@ -712,20 +730,26 @@ struct State : Preferences {
         }
         llm.request = *this;
         auto prompt = c.draft;
+        if (prompt.empty() && !c.pendingImages.empty())
+            prompt = "Describe this image.";
         if (!c.filename.empty())
             prompt += "\n\n--- " + c.filename + " ---\n" + c.attachment;
+        auto imgs = move(c.pendingImages);
+        c.pendingImages.clear();
         c.draft.clear();
         c.filename.clear();
         c.attachment.clear();
-        c.messages.push_back({Role::User, prompt});
+        Message userMsg{Role::User, prompt};
+        userMsg.images = imgs;
+        c.messages.push_back(move(userMsg));
         c.messages.push_back({Role::Assistant, {}});
         if (agentMode) {
-            llm.startAgent(prompt, root, profile, thinking);
+            llm.startAgent(prompt, root, profile, thinking, move(imgs));
         } else {
             vector<Message> input{
                 {Role::System,
                  "You are Helix, a local programming assistant. Answer in the user's language. You can only see "
-                 "text explicitly provided in this chat. You cannot run commands or change files."}};
+                 "text and images explicitly provided in this chat. You cannot run commands or change files."}};
             input.insert(input.end(), c.messages.begin(), c.messages.end() - 1);
             llm.startChatOnly(move(input), root, profile, thinking);
         }

@@ -64,7 +64,8 @@ public:
     AgentTurnResult run_user_turn(const std::string& user_text,
                                   const SamplingParams& base_sampling,
                                   const ExecutionBudget& budget,
-                                  const AgentCallbacks& cb);
+                                  const AgentCallbacks& cb,
+                                  std::vector<ImageInput> user_images = {});
 
     /// Thread-safe cancellation of any in-flight generation.
     void cancel_active();

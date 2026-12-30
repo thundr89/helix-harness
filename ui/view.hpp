@@ -1,9 +1,8 @@
+#pragma once
 #include <set>
 #include <shlwapi.h>
-#pragma comment(lib, "shlwapi.lib")
-#pragma once
 #include "state.hpp"
-#include "imgui_stdlib.h"
+#include <imgui_stdlib.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 namespace ui = ImGui;
@@ -166,8 +165,64 @@ struct View : State {
             chats.insert(chats.begin(), Chat{});
         chat = 0;
         search.clear();
+        llm.resetSession();
         focus = true;
         ide = false;
+    }
+    void runUndo() {
+        RollbackReport rep;
+        string uerr;
+        if (!llm.undoLast(rep, uerr)) {
+            MessageBoxA(win, uerr.c_str(), "Helix Undo", MB_ICONINFORMATION);
+            return;
+        }
+        reloadCleanDocs();
+        if (!rep.conflicts.empty()) {
+            string msg = "Restored " + to_string(rep.restored_files) + " file(s).\nPreserved " +
+                         to_string(rep.conflicts.size()) + " externally modified file(s):\n";
+            for (const auto &c : rep.conflicts)
+                msg += " - " + utf(c.path) + ": " + c.reason + "\n";
+            MessageBoxA(win, msg.c_str(), "Helix Undo Conflict", MB_ICONWARNING);
+        }
+    }
+    void approvalModal() {
+        if (llm.hasApprovalPending() && !ui::IsPopupOpen("Approve Tool Call"))
+            ui::OpenPopup("Approve Tool Call");
+        ui::PushStyleVar(ImGuiStyleVar_WindowPadding, {18, 16});
+        if (ui::BeginPopupModal("Approve Tool Call", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            string tool, args, reason;
+            {
+                lock_guard lk(llm.approvalMu);
+                tool = llm.approvalTool;
+                args = llm.approvalArgs;
+                reason = llm.approvalReason;
+            }
+            ui::PushFont(bold);
+            ui::Text("Tool approval required: %s", tool.c_str());
+            ui::PopFont();
+            ui::Spacing();
+            ui::TextDisabled("%s", reason.c_str());
+            ui::Spacing();
+            ui::PushFont(mono);
+            ui::PushTextWrapPos(520.f);
+            ui::TextUnformatted(args.c_str());
+            ui::PopTextWrapPos();
+            ui::PopFont();
+            ui::Spacing();
+            ui::Separator();
+            ui::Spacing();
+            if (ui::Button("Approve", {110, 32})) {
+                llm.respondApproval(true);
+                ui::CloseCurrentPopup();
+            }
+            ui::SameLine();
+            if (ui::Button("Deny", {110, 32})) {
+                llm.respondApproval(false);
+                ui::CloseCurrentPopup();
+            }
+            ui::EndPopup();
+        }
+        ui::PopStyleVar();
     }
     // The profile API lives in a separate process. Only an explicit change may
     // require UAC, never opening the settings panel or starting the renderer.
@@ -236,6 +291,19 @@ struct View : State {
             }
             if (ui::MenuItem("Unload model", nullptr, false, llm.loaded))
                 llm.unload();
+            ui::Separator();
+            ui::Checkbox("Agent mode (Tools)", &agentMode);
+            if (ui::BeginMenu(("Profile: " + profile).c_str())) {
+                for (const char *p : {"HELIX-Engine", "CoD1-GSC", "General"}) {
+                    if (ui::MenuItem(p, nullptr, profile == p)) {
+                        profile = p;
+                        llm.setProfile(profile);
+                    }
+                }
+                ui::EndMenu();
+            }
+            if (ui::MenuItem("Undo last agent edit", nullptr, false, llm.hasUndo()))
+                runUndo();
             ui::EndDisabled();
             ui::Checkbox("Thinking", &thinking);
             ui::TextDisabled("32k context   /   FP8 KV   /   Spec 7");
@@ -259,6 +327,9 @@ struct View : State {
             ide = false;
         if (button("ide", x + 105, 11, 96, "\uE943", "IDE"))
             ide = true;
+        if (llm.hasUndo() && button("undo", W - (ide ? 164 : 124), 11, 34, "\uE7A7", "", false,
+                                    "Undo last agent edit"))
+            runUndo();
         if (ide && button("sideChat", W - 124, 11, 34, "\uE8BD", "", sideChat, "Agent panel"))
             sideChat = !sideChat;
         if (button("theme", W - 84, 11, 34, dark ? "\uE706" : "\uE708", "", false,
@@ -617,8 +688,13 @@ struct View : State {
         H = io.DisplaySize.y;
         if (W < 100 || H < 100)
             return;
-        if (llm.busy && llm.poll(chats[chat].messages.back().content))
+        if (llm.busy && llm.poll(chats[chat].messages.back().content)) {
+            if (llm.filesChanged.exchange(false))
+                reloadCleanDocs();
             persist();
+        }
+        if (llm.filesChanged.exchange(false))
+            reloadCleanDocs();
         if (ui::IsKeyPressed(ImGuiKey_Escape)) {
             if (findOpen)
                 findOpen = false;
@@ -678,6 +754,7 @@ struct View : State {
         } else
             agent(left, W - left, false);
         modelMenu();
+        approvalModal();
         rect(0, H - 30, W, 30, panel);
         rect(0, H - 30, W, 1, line);
         dl->AddCircleFilled({18, H - 15}, 4, llm.loaded ? green : muted);
@@ -686,7 +763,9 @@ struct View : State {
              : llm.loaded ? "Local model ready"
                           : "Local model idle",
              muted, caption);
-        text(173, H - 24, "Basalt   /   32k context", muted, caption);
+        text(173, H - 24,
+             (agentMode ? "Agent (" + profile + ")" : string("Chat only")) + "   /   Basalt 32k",
+             muted, caption);
         string stats = "Vulkan";
         if (!llm.busy && llm.metrics.prompt_tokens) {
             auto &m = llm.metrics;
@@ -708,4 +787,3 @@ struct View : State {
         ui::End();
     }
 };
-

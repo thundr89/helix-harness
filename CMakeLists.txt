@@ -13,8 +13,8 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 find_package(CUDAToolkit REQUIRED)
 
-# In-process Basalt libraries (models, core, tokenizer, grammar, platform)
-add_subdirectory(third_party/basalt)
+option(HELIX_BUILD_UI "Build native Dear ImGui + Vulkan UI" ON)
+add_subdirectory(third_party)
 
 # ---- helix_core (pure C++20, no CUDA / UI dependency) ----------------
 add_library(helix_core STATIC
@@ -97,3 +97,9 @@ if(MSVC)
     target_compile_options(helix_agent_cli PRIVATE /W4 /utf-8 /Zc:__cplusplus)
 endif()
 basalt_embed_manifest(helix_agent_cli)
+
+# ---- Native Dear ImGui + Vulkan UI (Helix.exe) -------------------------
+
+if(HELIX_BUILD_UI)
+    add_subdirectory(ui)
+endif()

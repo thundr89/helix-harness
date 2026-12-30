@@ -1,6 +1,8 @@
 #pragma once
+#include <helix/agent_core.hpp>
 #include <helix/basalt_local_backend.hpp>
-#include "TextEditor.h"
+#include <TextEditor.h>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -53,6 +55,18 @@ struct Document {
             editor.SetLanguageDefinition(plain);
         }
         editor.SetText(bytes);
+    }
+    void reloadIfClean() {
+        if (dirty || !fs::exists(path))
+            return;
+        auto bytes = readFile(path);
+        if (bytes == original)
+            return;
+        original = bytes;
+        if (bytes.starts_with("\xef\xbb\xbf"))
+            bytes.erase(0, 3);
+        editor.SetText(bytes);
+        dirty = false;
     }
     string contents() {
         string out;
@@ -111,7 +125,8 @@ struct Chat {
 };
 struct Local {
     unique_ptr<BasaltLocalBackend> engine;
-    atomic_bool stop = false, done = false, loaded = false;
+    unique_ptr<AgentCore> agent;
+    atomic_bool stop = false, done = false, loaded = false, filesChanged = false;
     mutex gate;
     string pending, error;
     thread worker;
@@ -119,10 +134,68 @@ struct Local {
     RequestId id = 0;
     RequestMetrics metrics{};
     fs::path pack = LR"(E:\basalt-v0.11.0-windows-x64\bin\models\Gemma-4-12B-it-NVFP4-F8.basalt)";
+    fs::path workspace;
+    string activeProfile = "HELIX-Engine";
+
+    // Thread-safe tool approval handshake between worker thread and ImGui UI thread
+    mutex approvalMu;
+    condition_variable approvalCv;
+    bool approvalPending = false;
+    bool approvalAnswered = false;
+    bool approvalResult = false;
+    string approvalTool;
+    string approvalArgs;
+    string approvalReason;
+
+    void respondApproval(bool approve) {
+        {
+            lock_guard lk(approvalMu);
+            approvalResult = approve;
+            approvalAnswered = true;
+            approvalPending = false;
+        }
+        approvalCv.notify_all();
+    }
+
+    bool hasApprovalPending() {
+        lock_guard lk(approvalMu);
+        return approvalPending;
+    }
+
+    bool hasUndo() const {
+        return !busy && agent && agent->snapshots().has_transactions();
+    }
+
+    bool undoLast(RollbackReport &rep, string &err) {
+        if (busy || !agent) {
+            err = "Agent is busy or not initialized";
+            return false;
+        }
+        return agent->undo_last_turn(rep, err);
+    }
+
+    void resetSession() {
+        if (busy)
+            return;
+        if (agent)
+            agent->reset();
+        else if (engine)
+            engine->reset_session();
+    }
+
+    void setProfile(const string &name) {
+        activeProfile = name;
+        if (!busy && agent)
+            agent->set_profile(get_builtin_profile(name));
+    }
+
     void cancel() {
         if (busy) {
             stop = true;
-            if (loaded)
+            respondApproval(false);
+            if (agent)
+                agent->cancel_active();
+            else if (loaded && engine)
                 engine->cancel(id);
         }
     }
@@ -135,31 +208,122 @@ struct Local {
         if (busy)
             return;
         loaded = false;
+        agent.reset();
         engine.reset();
         metrics = {};
     }
-    void start(vector<Message> input, bool thinking) {
+
+    void ensureLoaded(const fs::path &ws, const string &profileName) {
+        if (!loaded) {
+            engine = make_unique<BasaltLocalBackend>();
+            ModelConfig cfg;
+            cfg.model_path = utf(pack);
+            cfg.spec = 7;
+            auto r = engine->load_model(cfg);
+            if (!r.ok)
+                throw runtime_error(r.error);
+            workspace = ws;
+            activeProfile = profileName;
+            agent = make_unique<AgentCore>(*engine, ws, get_builtin_profile(profileName));
+            loaded = true;
+        } else if (!agent) {
+            workspace = ws;
+            activeProfile = profileName;
+            agent = make_unique<AgentCore>(*engine, ws, get_builtin_profile(profileName));
+        }
+    }
+
+    void startAgent(const string &userPrompt, const fs::path &ws, const string &profileName, bool thinking) {
         if (busy)
             return;
         busy = true;
         done = false;
         stop = false;
+        filesChanged = false;
         pending.clear();
         error.clear();
         metrics = {};
         ++id;
-        worker = thread([this, input = move(input), thinking] {
+        worker = thread([this, userPrompt, ws, profileName, thinking] {
             try {
-                if (!loaded) {
-                    engine = make_unique<BasaltLocalBackend>();
-                    ModelConfig cfg;
-                    cfg.model_path = utf(pack);
-                    cfg.spec = 7;
-                    auto r = engine->load_model(cfg);
-                    if (!r.ok)
-                        throw runtime_error(r.error);
-                    loaded = true;
+                ensureLoaded(ws, profileName);
+                if (!stop) {
+                    SamplingParams sp;
+                    sp.enable_thinking = thinking;
+                    sp.max_tokens = 2048;
+                    sp.temperature = 0.2f;
+                    sp.max_thinking_tokens = 1200;
+
+                    ExecutionBudget budget;
+                    budget.max_steps = 8;
+                    budget.max_wall_seconds = 180.0;
+
+                    AgentCallbacks cb;
+                    cb.on_content_delta = [this](const string &s) {
+                        lock_guard lock(gate);
+                        pending += s;
+                    };
+                    cb.on_tool_call = [this](const ParsedToolCall &tc) {
+                        lock_guard lock(gate);
+                        pending += "\n> " + tc.name + " " + tc.arguments_json + "\n";
+                    };
+                    cb.on_tool_result = [this](const ParsedToolCall &tc, const ToolOutput &out) {
+                        if (tc.name == "edit_block" && out.ok)
+                            filesChanged = true;
+                        lock_guard lock(gate);
+                        pending += "< " + tc.name + (out.ok ? " [ok, " : " [err, ") +
+                                   to_string(out.content.size()) + "B" +
+                                   (out.truncated ? ", trunc" : "") + "]\n";
+                    };
+                    cb.on_loop_detected = [this](const string &reason) {
+                        lock_guard lock(gate);
+                        pending += "\n[LoopGuard stopped: " + reason + "]\n";
+                    };
+                    cb.on_step_metrics = [this](int /*step*/, const RequestMetrics &m) {
+                        lock_guard lock(gate);
+                        metrics = m;
+                    };
+                    cb.on_approval_request = [this](const ParsedToolCall &tc, const PermissionResult &pr) -> bool {
+                        unique_lock lk(approvalMu);
+                        approvalTool = tc.name;
+                        approvalArgs = tc.arguments_json;
+                        approvalReason = pr.reason;
+                        approvalAnswered = false;
+                        approvalResult = false;
+                        approvalPending = true;
+                        approvalCv.wait(lk, [&] { return approvalAnswered || stop.load(); });
+                        return !stop.load() && approvalResult;
+                    };
+
+                    auto res = agent->run_user_turn(userPrompt, sp, budget, cb);
+                    {
+                        lock_guard lock(gate);
+                        metrics = res.last_metrics;
+                    }
+                    if (!res.ok && !res.error.empty())
+                        error = res.error;
                 }
+            } catch (const exception &e) {
+                error = e.what();
+            }
+            done = true;
+        });
+    }
+
+    void startChatOnly(vector<Message> input, const fs::path &ws, const string &profileName, bool thinking) {
+        if (busy)
+            return;
+        busy = true;
+        done = false;
+        stop = false;
+        filesChanged = false;
+        pending.clear();
+        error.clear();
+        metrics = {};
+        ++id;
+        worker = thread([this, input = move(input), ws, profileName, thinking] {
+            try {
+                ensureLoaded(ws, profileName);
                 if (!stop) {
                     SamplingParams p;
                     p.enable_thinking = thinking;
@@ -185,6 +349,7 @@ struct Local {
             done = true;
         });
     }
+
     bool poll(string &output) {
         if (!busy)
             return false;
@@ -216,6 +381,8 @@ struct State {
     vector<Chat> chats{Chat{}};
     Local llm;
     bool dark = false, ide = false, sidebar = true, sideChat = true, thinking = false, preview = false;
+    bool agentMode = true;
+    string profile = "HELIX-Engine";
     string search;
     void init(HWND hwnd, bool test) {
         win = hwnd;
@@ -279,6 +446,10 @@ struct State {
             MoveFileExW((storage / "history.tmp").c_str(), (storage / "history").c_str(),
                         MOVEFILE_REPLACE_EXISTING);
     }
+    void reloadCleanDocs() {
+        for (auto &d : docs)
+            d->reloadIfClean();
+    }
     void open(fs::path path) {
         if (path.empty())
             return;
@@ -331,13 +502,17 @@ struct State {
         c.filename.clear();
         c.attachment.clear();
         c.messages.push_back({Role::User, prompt});
-        vector<Message> input{
-            {Role::System,
-             "You are Helix, a local programming assistant. Answer in the user's language. You can only see "
-             "text explicitly provided in this chat. You cannot run commands or change files."}};
-        input.insert(input.end(), c.messages.begin(), c.messages.end());
         c.messages.push_back({Role::Assistant, {}});
-        llm.start(move(input), thinking);
+        if (agentMode) {
+            llm.startAgent(prompt, root, profile, thinking);
+        } else {
+            vector<Message> input{
+                {Role::System,
+                 "You are Helix, a local programming assistant. Answer in the user's language. You can only see "
+                 "text explicitly provided in this chat. You cannot run commands or change files."}};
+            input.insert(input.end(), c.messages.begin(), c.messages.end() - 1);
+            llm.startChatOnly(move(input), root, profile, thinking);
+        }
     }
     bool close() {
         for (auto &d : docs)

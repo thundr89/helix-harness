@@ -1,3 +1,9 @@
 [submodule "third_party/basalt"]
 	path = third_party/basalt
 	url = https://github.com/jesdga95/basalt.git
+[submodule "third_party/imgui"]
+	path = third_party/imgui
+	url = https://github.com/ocornut/imgui.git
+[submodule "third_party/ImGuiColorTextEdit"]
+	path = third_party/ImGuiColorTextEdit
+	url = https://github.com/BalazsJako/ImGuiColorTextEdit.git

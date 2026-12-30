@@ -3,6 +3,7 @@
 #include <shlwapi.h>
 #include "state.hpp"
 #include "artifact.hpp"
+#include "workspace_tools.hpp"
 #include <imgui_stdlib.h>
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -18,6 +19,12 @@ struct View : State {
     bool focus = false, scroll = false;
     string filter;
     Artifact artifact;
+    local::Tools tools;
+    void openLocal(fs::path p);
+    void archiveRows(const fs::path&, const wstring&, int, int&);
+    void pollTools();
+    void showGit();
+    void gitPanel();
     ImFont *heading;
     void artifactPanel(float x, float w);
     void artifactText(const string &s, float w);
@@ -346,9 +353,14 @@ struct View : State {
     fs::path workspaceParent;
     string workspaceName;
     bool changeWorkspace(const fs::path &path, bool create) {
+        if (tools.job.valid() || tools.listing.valid() || tools.reading.valid()) {
+            MessageBoxW(win,L"Wait for the current Git or archive operation.",L"Helix",MB_ICONINFORMATION);
+            return false;
+        }
         if (!switchWorkspace(path, create))
             return false;
         artifact.clear();
+        tools = {};
         selectedFolder = root;
         expanded = {root / "src", root / "include", root / "include/helix"};
         filter.clear();
@@ -671,11 +683,21 @@ struct View : State {
         for (auto &[file, f] : entries) {
             float y = 158.f + row++ * 29 - ui::GetScrollY(), x = 21.f + level * 14.f;
             bool openDir = expanded.contains(f);
+            bool archive = file && local::archiveType(f);
+            if (archive && tools.reveal == f) {
+                ui::SetScrollFromPosY(7.f + (row - 1) * 29.f, .2f);
+                tools.reveal.clear();
+            }
             if (y > 126 && y < H - 28) {
                 bool selected = file ? !docs.empty() && docs[active]->path == f : selectedFolder == f;
                 if (hit(utf(f), 7, y, left - 21, 28, "", !selected)) {
                     selectedFolder = file ? f.parent_path() : f;
-                    if (file)
+                    if (archive) {
+                        if (openDir) {
+                            expanded.erase(f);
+                            tools.archives.erase(f);
+                        } else openLocal(f);
+                    } else if (file)
                         open(f);
                     else if (openDir)
                         expanded.erase(f);
@@ -685,10 +707,11 @@ struct View : State {
                 if (selected)
                     rect(7, y, left - 21, 28, tint, 6);
                 text(x, y + 7,
-                     file ? (f.extension() == ".md" ? "\uE8A5" : "\uE943") : (openDir ? "\uE70D" : "\uE76C"),
+                     archive ? (openDir ? "\uE70D" : "\uE76C") : file ? (f.extension() == ".md" ? "\uE8A5" : "\uE943") : (openDir ? "\uE70D" : "\uE76C"),
                      file ? accent : muted, icon);
                 text(x + 23, y + 5, shortName(f), selected ? accent : ink, body, left - x - 40);
             }
+            if (openDir && archive) archiveRows(f,L"",level+1,row);
             if (openDir && !file)
                 files(f, level + 1, row);
         }
@@ -717,12 +740,14 @@ struct View : State {
             workspaceParent = selectedFolder.empty() ? root : selectedFolder;
             ui::OpenPopup(newFile ? "New file" : "New folder");
         }
-        if (hit("rootFolder", 8, 108, left - 16, 32, "Select workspace root"))
+        if (hit("rootFolder", 8, 108, left - 90, 32, "Select workspace root"))
             selectedFolder = root;
         if (button("openFile", left - 46, 64, 32, "\uE8E5", "", false, "Open file   Ctrl+O"))
-            open(pick(win));
+            openLocal(pick(win));
         text(20, 119, "\uE8DA", muted, icon);
-        text(45, 116, shortName(root), ink, bold, left - 56);
+        text(45, 116, shortName(root), ink, bold, left - 122);
+        if (button("git",left-79,108,68,"\uE8F1","Git",tools.gitOpen,"Source control   Ctrl+Shift+G"))
+            showGit();
         ui::SetCursorScreenPos({0, 151});
         ui::PushID(utf(root).c_str());
         ui::BeginChild("tree", {left - 1, H - 181});
@@ -739,7 +764,7 @@ struct View : State {
         float w = right - left;
         if (docs.empty()) {
             if (button("open", left + w / 2 - 70, H * .48f, 140, "\uE8E5", "Open file", true))
-                open(pick(win));
+                openLocal(pick(win));
             return;
         }
         rect(left, 54, w, 42, panel);
@@ -821,7 +846,7 @@ struct View : State {
         ui::PushFont(editorFonts[fontSize - 14]);
         e.Render(("##editor" + utf(d.path)).c_str(), {w - 15, H - (findOpen ? 215 : 176)}, false);
         ui::PopFont();
-        if (e.IsTextChanged())
+        if (!d.archived && e.IsTextChanged())
             d.dirty = true;
     }
     void draw() {
@@ -830,6 +855,7 @@ struct View : State {
         H = io.DisplaySize.y;
         if (W < 100 || H < 100)
             return;
+        pollTools();
         if (llm.busy && llm.poll(chats[chat].messages.back().content)) {
             if (llm.filesChanged.exchange(false))
                 reloadCleanDocs();
@@ -844,6 +870,7 @@ struct View : State {
                 llm.cancel();
         }
         if (io.KeyCtrl && !ui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+            if (io.KeyShift && ui::IsKeyPressed(ImGuiKey_G, false)) showGit();
             if (!ide && io.KeyShift && ui::IsKeyPressed(ImGuiKey_A, false))
                 toggleArtifact();
             if (ui::IsKeyPressed(ImGuiKey_Comma, false))
@@ -857,7 +884,7 @@ struct View : State {
             if (ui::IsKeyPressed(ImGuiKey_N, false))
                 newChat();
             if (ui::IsKeyPressed(ImGuiKey_O, false))
-                open(pick(win));
+                openLocal(pick(win));
             if (ui::IsKeyPressed(ImGuiKey_S, false) && ide && !docs.empty())
                 docs[active]->save(win);
             if (ui::IsKeyPressed(ImGuiKey_1, false))
@@ -913,6 +940,7 @@ struct View : State {
             artifactPanel(W - pane, pane);
         } else
             agent(left, W - left, false);
+        gitPanel();
         settingsPanel();
         approvalModal();
         rect(0, H - 30, W, 30, panel);

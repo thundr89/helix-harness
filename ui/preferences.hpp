@@ -8,6 +8,7 @@
 struct Preferences {
     bool dark = false, sidebar = true, sideChat = true, showMetrics = true;
     bool agentMode = true, thinking = false, whitespace = false, syntax = true;
+    bool externalGit = false;
     int fontSize = 18, tabSize = 4;
     int steps = 8, timeout = 180, agentTokens = 2048, chatTokens = 4096;
     float temperature = 0.2f;
@@ -28,7 +29,7 @@ struct Preferences {
         out << "ui-v1 " << sidebar << ' ' << sideChat << ' ' << showMetrics << ' ' << agentMode << ' '
             << whitespace << ' ' << syntax << ' ' << fontSize << ' ' << tabSize << ' ' << steps << ' '
             << timeout << ' ' << agentTokens << ' ' << chatTokens << ' ' << temperature << ' ' << profile
-            << ' ' << provider().id << '\n';
+            << ' ' << provider().id << ' ' << externalGit << '\n';
         for (const auto &[id, m] : models) {
             out << id << ' ' << std::quoted(m.model) << ' ' << m.context;
             for (const auto &[key, val] : m.values)
@@ -47,6 +48,7 @@ struct Preferences {
               p.temperature >> p.profile >> id) ||
             version != "ui-v1" || !std::isfinite(p.temperature))
             return;
+        ui >> p.externalGit;
         if (p.profile != "HELIX-Engine" && p.profile != "CoD1-GSC" && p.profile != "General")
             p.profile = "HELIX-Engine";
         p.fontSize = std::clamp(p.fontSize, 14, 24);

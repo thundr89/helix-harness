@@ -47,6 +47,11 @@ int main() {
         check(a.standalone()&&id&&frame(id),"standalone dark preview");
         a.zoom=2;
         check(frame(id),"image zoom");
+        a.archived("image.png",readFile(app.root/"ui/agent.png"),true);
+        id=imageId();
+        check(a.standalone()&&id&&frame(id),"archive image");
+        a.archived("readme.md","# Document\n![blocked](ui/agent.png)",false);
+        check(a.pictures.size()==1&&!imageId(),"archive document isolation");
         a.reply(app.root,"# Test\n![external](https://example.invalid/x.png)\n![outside](../x.png)\n![missing](missing.png)");
         check(a.pictures.size()==3&&all_of(a.pictures.begin(),a.pictures.end(),[](auto& p){return !p.texture&&!p.error.empty();}),"blocked and missing images");
         a.open(app.root,app.root.parent_path()/"outside.md");

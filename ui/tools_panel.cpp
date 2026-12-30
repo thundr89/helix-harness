@@ -1,0 +1,252 @@
+#include <windows.h>
+#include "view.hpp"
+
+void View::openLocal(fs::path p) {
+    if (p.empty())
+        return;
+    if (!local::archiveType(p)) {
+        open(p);
+        return;
+    }
+    if (tools.listing.valid())
+        return;
+    if (!guardrails::within(root, p)) {
+        tools.notice = "Choose an archive in this workspace.";
+        return;
+    }
+    ide = true;
+    sidebar = true;
+    for (auto at = p; !at.empty() && at != root && at != at.root_path(); at = at.parent_path())
+        expanded.insert(at);
+    selectedFolder = p.parent_path();
+    tools.pending = p;
+    tools.reveal = p;
+    tools.listing = async(launch::async, local::list, root, p);
+}
+
+void View::archiveRows(const fs::path &archive, const wstring &parent, int level, int &row) {
+    auto tree = tools.archives.find(archive);
+    float x = min(left - 66, 21.f + 14.f * level);
+    if (tree == tools.archives.end() || !tree->second.error.empty()) {
+        const auto info = tree == tools.archives.end() ? string("Reading archive...") : tree->second.error;
+        float y = 158.f + row++ * 29 - ui::GetScrollY();
+        text(x, y + 5, info, muted, caption, left - x - 18);
+        if (hit("archiveError" + utf(archive), x, y, left - x - 16, 26, info.c_str(), false))
+            tools.notice = info;
+        return;
+    }
+    auto it = tree->second.children.find(parent);
+    if (it == tree->second.children.end())
+        return;
+    for (auto &entry : it->second) {
+        auto path = fs::path(parent) / entry.name;
+        auto key = make_pair(archive, path.native());
+        const bool open = tools.expanded.contains(key);
+        float y = 158.f + row++ * 29 - ui::GetScrollY();
+        if (y > 126 && y < H - 28) {
+            auto label = utf(path);
+            if (hit("member" + utf(archive) + "|" + label, 7, y, left - 21, 28, label.c_str())) {
+                if (entry.folder) {
+                    if (open)
+                        tools.expanded.erase(key);
+                    else
+                        tools.expanded.insert(key);
+                } else if (!tools.reading.valid()) {
+                    tools.memberPath = archive / path;
+                    tools.reading =
+                        async(launch::async, local::member, root, archive, path.native(), entry.size);
+                }
+            }
+            text(x, y + 7, entry.folder ? (open ? "\uE70D" : "\uE76C") : "\uE943", muted, icon);
+            text(x + 22, y + 5, utf(entry.name), entry.folder ? ink : accent, body, left - x - 38);
+        }
+        if (entry.folder && open)
+            archiveRows(archive, path.native(), level + 1, row);
+    }
+}
+void View::pollTools() {
+    auto ready = [](auto &f) { return f.valid() && f.wait_for(chrono::seconds(0)) == future_status::ready; };
+    if (ready(tools.listing)) {
+        auto result = tools.listing.get();
+        if (expanded.contains(tools.pending))
+            tools.archives[tools.pending] = move(result);
+    }
+    if (ready(tools.reading)) {
+        try {
+            auto bytes = tools.reading.get();
+            auto path = tools.memberPath;
+            auto ext = path.extension().wstring();
+            CharLowerBuffW(ext.data(), DWORD(ext.size()));
+            bool image =
+                ext == L".png" || ext == L".jpg" || ext == L".jpeg" || ext == L".bmp" || ext == L".gif";
+            if (!image &&
+                (bytes.size() > 1024 * 1024 || bytes.find('\0') != string::npos ||
+                 (!bytes.empty() && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
+                                                         int(bytes.size()), nullptr, 0))))
+                throw runtime_error("Preview supports UTF-8 files up to 1 MiB and images up to 32 MiB.");
+            if (image || ext == L".md" || ext == L".markdown") {
+                artifact.archived(path, bytes, image);
+                ide = false;
+            } else {
+                auto doc = make_unique<Document>(path, bytes);
+                doc->archived = true;
+                doc->editor.SetReadOnly(true);
+                auto it = find_if(docs.begin(), docs.end(),
+                                  [&](auto &d) { return d->archived && d->path == path; });
+                active = int(it - docs.begin());
+                if (it == docs.end())
+                    docs.push_back(move(doc));
+                else
+                    *it = move(doc);
+                ide = true;
+            }
+        } catch (const exception &e) {
+            tools.notice = e.what();
+        }
+    }
+    if (!tools.notice.empty()) {
+        MessageBoxW(win, fromUtf(tools.notice).c_str(), L"Archive preview", MB_ICONINFORMATION);
+        tools.notice.clear();
+    }
+    if (ready(tools.job)) {
+        auto r = tools.job.get();
+        if (r.task == local::Task::Diff || r.task == local::Task::Cached) {
+            tools.result.detail = move(r.detail);
+            tools.result.error = move(r.error);
+        } else if (!r.error.empty()) {
+            tools.result.error = move(r.error);
+        } else {
+            if (r.task == local::Task::Commit)
+                tools.commitMessage.clear();
+            tools.result = move(r);
+            tools.selected.clear();
+        }
+    }
+}
+void View::showGit() {
+    if (tools.job.valid())
+        return;
+    tools.external = externalGit;
+    tools.gitOpen = true;
+    tools.result = {};
+    tools.selected.clear();
+    tools.start(root, local::Task::Refresh);
+}
+void View::gitPanel() {
+    using local::Task;
+    constexpr auto popup = "Source control###gitPanel";
+    if (tools.gitOpen) {
+        ui::OpenPopup(popup);
+        tools.gitOpen = false;
+    }
+    if (!ui::IsPopupOpen(popup))
+        return;
+    ui::SetNextWindowSize({min(W - 40, 1080.f), min(H - 40, 740.f)});
+    ui::SetNextWindowPos({W / 2, H / 2}, ImGuiCond_Always, {.5f, .5f});
+    ui::PushStyleColor(ImGuiCol_TitleBgActive, panel);
+    ui::PushStyleColor(ImGuiCol_TitleBg, panel);
+    ui::PushStyleVar(ImGuiStyleVar_WindowPadding, {18, 16});
+    ui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.f);
+    ui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {8, 8});
+    bool opened = true;
+    if (ui::BeginPopupModal(popup, &opened, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove)) {
+        auto &r = tools.result;
+        bool busy = tools.job.valid();
+        ui::AlignTextToFramePadding();
+        ui::TextColored(ui::ColorConvertU32ToFloat4(accent), "%s",
+                        tools.external ? "External Git" : "Internal Git");
+        ui::SameLine();
+        if (ui::Button("Refresh") && !busy)
+            tools.start(root, Task::Refresh);
+        ui::SameLine();
+        if (busy)
+            ui::TextDisabled("Working...");
+        else
+            ui::TextUnformatted(r.repo.branch.c_str());
+        if (!r.error.empty())
+            ui::TextWrapped("%s", r.error.c_str());
+        else if (!busy && !r.repo.writable)
+            ui::TextDisabled("Read-only: linked worktree or protected Git metadata.");
+        ui::Separator();
+        const float h = max(140.f, ui::GetContentRegionAvail().y - 76);
+        ui::BeginChild("changes", {315, h}, ImGuiChildFlags_Borders);
+        if (!busy && r.error.empty() && r.repo.changes.empty())
+            ui::TextDisabled("No local changes");
+        bool staged = false;
+        for (int group = 0; group < 2; ++group) {
+            bool headingShown = false;
+            for (auto &change : r.repo.changes) {
+                char status = group ? change.index : change.work;
+                if (status == ' ')
+                    continue;
+                if (group)
+                    staged = true;
+                if (!headingShown) {
+                    ui::SeparatorText(group ? "Staged" : "Changes");
+                    headingShown = true;
+                }
+                string key = to_string(group) + change.path;
+                ui::PushID(key.c_str());
+                ui::BeginDisabled(busy || !r.repo.writable || llm.busy || status == 'U');
+                if (ui::SmallButton(group ? "-" : "+"))
+                    tools.start(root, group ? Task::Unstage : Task::Stage, change.path);
+                if (ui::IsItemHovered())
+                    ui::SetTooltip("%s", group ? "Unstage" : "Stage");
+                ui::EndDisabled();
+                ui::SameLine();
+                auto label = string(1, status) + "   " + change.path;
+                if (ui::Selectable(label.c_str(), tools.selected == key,
+                                   ImGuiSelectableFlags_NoAutoClosePopups) &&
+                    !busy) {
+                    tools.selected = key;
+                    r.detail.clear();
+                    tools.start(root, group ? Task::Cached : Task::Diff, change.path);
+                }
+                if (ui::IsItemHovered())
+                    ui::SetTooltip("%s", change.path.c_str());
+                ui::PopID();
+            }
+        }
+        ui::EndChild();
+        ui::SameLine();
+        ui::BeginChild("diff", {0, h}, ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
+        bool showLog = tools.selected.empty();
+        ui::SeparatorText(showLog ? "Recent commits" : "Diff");
+        if (!showLog && ui::SmallButton("Show history"))
+            tools.selected.clear();
+        ui::PushFont(mono);
+        auto &data = showLog ? r.repo.log : r.detail;
+        if (!busy && data.empty())
+            ui::TextDisabled("No preview available.");
+        istringstream input(data);
+        string s;
+        while (getline(input, s)) {
+            auto c = showLog               ? ink
+                     : s.starts_with('+')  ? green
+                     : s.starts_with('-')  ? rgb(0xde6069)
+                     : s.starts_with("@@") ? accent
+                                           : ink;
+            ui::PushStyleColor(ImGuiCol_Text, c);
+            ui::TextUnformatted(s.c_str());
+            ui::PopStyleColor();
+        }
+        ui::PopFont();
+        ui::EndChild();
+        ui::SetNextItemWidth(-170);
+        ui::InputTextWithHint("##commitMessage", "Commit message", &tools.commitMessage);
+        ui::SameLine();
+        ui::BeginDisabled(!staged || !r.repo.writable || busy || llm.busy || tools.commitMessage.empty());
+        if (ui::Button("Commit staged", {-1, 29})) {
+            if (MessageBoxW(win, L"Create a local commit from all staged changes?", L"Source control",
+                            MB_YESNO | MB_DEFBUTTON2) == IDYES)
+                tools.start(root, Task::Commit, tools.commitMessage);
+        }
+        ui::EndDisabled();
+        ui::TextDisabled("Switch engine in Settings > IDE. Changes on disk only.");
+        if (ui::IsKeyPressed(ImGuiKey_Escape) || llm.hasApprovalPending())
+            ui::CloseCurrentPopup();
+        ui::EndPopup();
+    }
+    ui::PopStyleVar(3);
+    ui::PopStyleColor(2);
+}

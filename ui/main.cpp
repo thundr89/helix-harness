@@ -56,6 +56,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
         return 1;
     }
 
+    local::mediaStatus();
     app.init(hwnd, wcsstr(args, L"--preview") != nullptr);
     if (wcsstr(args, L"--dark"))
         app.dark = true;
@@ -71,6 +72,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
     }
     app.fonts();
     if (app.preview) {
+        if (wcsstr(args, L"--git")) app.showGit();
+        if (auto archive=wcsstr(args,L"--archive=")) {
+            std::wstring name(archive+10);
+            app.openLocal(app.root/name.substr(0,name.find(L' ')));
+        }
         const wchar_t *arg = wcsstr(args, L"--artifact=");
         if (arg) {
             std::wstring name(arg + 11);

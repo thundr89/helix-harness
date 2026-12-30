@@ -17,6 +17,7 @@ struct Artifact {
         int level = 0;
         std::vector<std::vector<std::string>> rows;
     };
+    bool memoryImage = false;
     bool visible = false, source = false, resetScroll = false;
     float width = 0, zoom = 0;
     std::filesystem::path file;
@@ -25,8 +26,11 @@ struct Artifact {
     std::vector<Picture> pictures;
     void clear();
     void open(const std::filesystem::path &root, const std::filesystem::path &path);
+    void archived(const std::filesystem::path &name, const std::string &data, bool image);
     void reply(const std::filesystem::path &root, const std::string &text);
-    bool standalone() const { return !file.empty() && markdown.empty() && !pictures.empty(); }
+    bool standalone() const {
+        return (memoryImage || !file.empty()) && markdown.empty() && !pictures.empty();
+    }
 
   private:
     size_t pixelBudget = 0;

@@ -23,6 +23,35 @@ cmake --build build --config Release --target Helix helix_artifact_test --parall
 .\build\ui\Release\helix_artifact_test.exe
 ~~~
 
+## Archívumok az Explorerben
+
+A HELIX a Program Files alatt telepített 7-Zip konzolos programját használja. Az IDE fájlfájában kattints egy archívumra, vagy nyisd meg a **Ctrl+O** párbeszédablak **Archives** szűrőjével. A ZIP, 7z és TAR formátumot automatikus teszt ellenőrzi. Az Explorer felismeri többek között a RAR, CAB, ISO, JAR, APK, GZ, XZ és BZ2 kiterjesztést is. A konkrét tartalom olvashatósága a telepített 7-Zip verziójától függ.
+
+A fájlfa virtuális, a kibontás közvetlenül memóriába történik. Az UTF-8 szöveg csak olvasható szerkesztőfülön, a Markdown és a kép az Agent Artifact paneljén jelenik meg. Az archívum bezárása és újbóli kinyitása frissíti a listát. A rendszer egy archívumszintet kezel. Titkosított bejegyzéseket és hivatkozásokat kihagy. Nincs visszaírás vagy tömeges kicsomagolás. A határok 10 000 bejegyzés, 24 szint, 1 MiB szöveg, 32 MiB kép és műveletenként 20 másodperc.
+
+## Git
+
+Nyisd meg a repó gyökerét, majd használd az **Explorer → Git** gombot vagy a **Ctrl+Shift+G** billentyűkombinációt. A **Settings → IDE → Git engine** választása a következő panelnyitásnál lép életbe.
+
+- Az **Internal** a beépített libgit2 könyvtárat használja. Ez az alapértelmezés. A commit helyi és aláíratlan, Git-hookokat nem futtat.
+- Az **External** a Program Files alatti Git for Windows git.exe programját indítja. Csak megbízható repóban használd, ahol a Git beállításait, szűrőit és hookjait is ismered.
+
+A **Refresh** a lemezre mentett állapotot olvassa be. Kattints egy fájlra a diff megtekintéséhez, a **+** vagy **−** gombra a teljes fájl stage vagy unstage műveletéhez. A **Commit staged** jóváhagyás után az index összes előkészített módosítását rögzíti. A panel a legutóbbi 30 commitot mutatja. Kapcsolt worktree és védett Git-metaadatok esetén csak olvasás érhető el. A műveleteket a felhasználó indítja, a modell nem kap új eszközt. Távoli szinkronizálás nincs.
+
+## Basalt és FFmpeg
+
+A **Settings → Backends → Basalt media runtime** a Basalt saját betöltőjének eredményét mutatja. Az állóképekhez a Basalt stb_image-et, az Artifact a Windows képdekóderét használja. Videóhoz az avformat, avcodec, avutil és swscale egymással kompatibilis DLL-jei szükségesek. Az ffmpeg.exe önmagában nem elég. A HELIX chat továbbra is szöveges.
+
+A betöltő a program könyvtárában és a PATH-on keres. Opcionálisan állítsd be a HELIX_FFMPEG_DIR CMake-változót egy megbízható DLL-könyvtárra. Ezt a HELIX csak az induláskori betöltéshez adja hozzá a folyamat keresési útvonalához. A rendszerbeállítások nem változnak.
+
+~~~powershell
+git submodule update --init third_party/libgit2
+cmake -S . -B build "-DHELIX_FFMPEG_DIR=C:/Program Files/Blender Foundation/Blender 5.2/blender.shared"
+cmake --build build --config Release --target Helix helix_tools_test helix_artifact_test --parallel 6
+.\build\ui\Release\helix_tools_test.exe
+.\build\ui\Release\helix_artifact_test.exe
+~~~
+
 ## Munkaterületek
 
 Az Agent oldalsávjában a **New workspace** gombbal új mappát hozhatsz létre. Írd be a nevét, a **Browse...** gombbal válaszd ki a szülőmappát, majd kattints a **Create workspace** gombra. Az **Open workspace** egy meglévő könyvtárat nyit meg.

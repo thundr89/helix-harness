@@ -51,6 +51,14 @@ void agentPage(Preferences &p) {
 void idePage(Preferences &p, ImFont *font) {
     slider("Editor font size", p.fontSize, 14, 24, "%d px");
     slider("Tab width", p.tabSize, 1, 8, "%d spaces");
+    field("Git engine");
+    int engine = p.externalGit ? 1 : 0;
+    if (ui::Combo("##gitEngine", &engine, "Internal (libgit2)\0External (git.exe)\0"))
+        p.externalGit = engine == 1;
+    ui::PopID();
+    if (p.externalGit)
+        ui::TextWrapped("%s", local::gitExe().empty() ? "Git for Windows not found" : utf(local::gitExe()).c_str());
+    ui::TextDisabled("7-Zip: %s", local::sevenZip().empty() ? "Not installed" : "Available");
     ui::Checkbox("Syntax highlighting", &p.syntax);
     ui::Checkbox("Show whitespace", &p.whitespace);
     ui::Checkbox("Show Agent panel in the IDE", &p.sideChat);
@@ -220,6 +228,11 @@ void View::settingsPanel() {
             break;
         case Page::Backend:
             backendPage(p, win);
+            if (p.provider().id == "basalt") {
+                ui::SeparatorText("Basalt media runtime");
+                ui::TextWrapped("%s", local::mediaStatus().c_str());
+                ui::TextDisabled("Library check only. Chat input is text-only.");
+            }
             if (llm.loaded && ui::Button("Unload model now") && confirmUnload())
                 llm.unload();
             break;

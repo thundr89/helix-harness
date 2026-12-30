@@ -3,8 +3,12 @@ project(HelixUI LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
 
+set(HELIX_FFMPEG_DIR "" CACHE PATH "Optional trusted directory with FFmpeg shared libraries for Basalt video")
 function(configure_ui target)
-    target_sources(${target} PRIVATE artifact.cpp artifact.hpp settings.cpp workspace.hpp preferences.hpp backend_registry.cpp backend_registry.hpp)
+    if(HELIX_FFMPEG_DIR)
+        target_compile_definitions(${target} PRIVATE HELIX_FFMPEG_DIR=L\"${HELIX_FFMPEG_DIR}\")
+    endif()
+    target_sources(${target} PRIVATE tools_panel.cpp local_process.cpp archive.cpp git.cpp media_runtime.cpp artifact.cpp artifact.hpp settings.cpp workspace.hpp preferences.hpp backend_registry.cpp backend_registry.hpp)
     target_compile_definitions(${target} PRIVATE NOMINMAX UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
     target_compile_options(${target} PRIVATE /utf-8 /W4 /Zc:__cplusplus)
     target_include_directories(${target} PRIVATE ../include)
@@ -14,6 +18,8 @@ function(configure_ui target)
         helix_imgui_platform
         helix_backend_basalt
         helix_core
+        libgit2package
+        vision_core
         windowscodecs
         dwmapi
         shlwapi
@@ -24,8 +30,14 @@ endfunction()
 
 add_executable(Helix WIN32 main.cpp)
 configure_ui(Helix)
+add_custom_command(TARGET Helix POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/THIRD_PARTY.txt" "$<TARGET_FILE_DIR:Helix>/"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libgit2/COPYING" "$<TARGET_FILE_DIR:Helix>/libgit2-COPYING.txt")
 add_executable(helix_artifact_test EXCLUDE_FROM_ALL ../tests/artifact_smoke.cpp)
 configure_ui(helix_artifact_test)
+
+add_executable(helix_tools_test EXCLUDE_FROM_ALL ../tests/tools_smoke.cpp)
+configure_ui(helix_tools_test)
 
 add_executable(HelixOverlay rtss_profile.cpp)
 target_link_libraries(HelixOverlay PRIVATE advapi32)

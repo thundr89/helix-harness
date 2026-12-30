@@ -11,16 +11,24 @@ bool validUtf8(const string &s) {
            (s.empty() ||
             MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), int(s.size()), nullptr, 0) > 0);
 }
-bool decode(Artifact::Picture &pic, const fs::path &path, size_t &budget) {
+bool decode(Artifact::Picture &pic, const fs::path &path, size_t &budget, const string *data = nullptr) {
     ComPtr<IWICImagingFactory> factory;
     ComPtr<IWICBitmapDecoder> decoder;
     ComPtr<IWICBitmapFrameDecode> frame;
     ComPtr<IWICFormatConverter> convert;
     GUID format{};
+    ComPtr<IStream> memory;
+    if (data) {
+        memory.Attach(SHCreateMemStream(reinterpret_cast<const BYTE *>(data->data()), UINT(data->size())));
+        if (!memory)
+            return false;
+    }
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(&factory))) ||
-        FAILED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-                                                  WICDecodeMetadataCacheOnDemand, &decoder)) ||
+        FAILED(memory ? factory->CreateDecoderFromStream(memory.Get(), nullptr,
+                                                         WICDecodeMetadataCacheOnDemand, &decoder)
+                      : factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                           WICDecodeMetadataCacheOnDemand, &decoder)) ||
         FAILED(decoder->GetContainerFormat(&format)) ||
         !(format == GUID_ContainerFormatPng || format == GUID_ContainerFormatJpeg ||
           format == GUID_ContainerFormatBmp || format == GUID_ContainerFormatGif) ||
@@ -130,6 +138,19 @@ void Artifact::open(const fs::path &root, const fs::path &path) {
         markdown.erase(0, 3);
     parse(root);
 }
+void Artifact::archived(const fs::path &name, const string &data, bool image) {
+    if (!image) {
+        reply({}, data);
+    } else {
+        clear();
+        visible = memoryImage = true;
+        blocks.push_back({Image, {}, 0});
+        auto &pic = pictures.emplace_back();
+        if (!decode(pic, {}, pixelBudget, &data) && pic.error.empty())
+            pic.error = "Unable to decode archived image.";
+    }
+    title = shortName(name) + " (archive)";
+}
 void Artifact::reply(const fs::path &root, const string &text) {
     clear();
     visible = true;
@@ -192,7 +213,7 @@ void Artifact::parse(const fs::path &root) {
             if (name.size() > 1 && name.front() == '<' && name.back() == '>')
                 name = name.substr(1, name.size() - 2);
             fs::path rel = fromUtf(name), path;
-            if (!rel.has_root_path() && name.find(':') == name.npos && name.find('\\') != 0)
+            if (!root.empty() && !rel.has_root_path() && name.find(':') == name.npos && name.find('\\') != 0)
                 path = ((file.empty() ? root : file.parent_path()) / rel).lexically_normal();
             picture(root, path, s.substr(2, end - 2));
             continue;
@@ -305,7 +326,7 @@ void View::artifactPanel(float x, float w) {
     if (a.standalone() && a.pictures[0].texture) {
         auto &pic = a.pictures[0];
         text(x + 18, 118, to_string(pic.width) + " × " + to_string(pic.height), muted, caption, w - 182);
-        const float current = a.zoom > 0 ? a.zoom : min({1.f, (w-48)/pic.width, (H-203)/pic.height});
+        const float current = a.zoom > 0 ? a.zoom : min({1.f, (w - 48) / pic.width, (H - 203) / pic.height});
         ui::SetCursorScreenPos({W - 158, 112});
         ui::PushFont(caption);
         if (ui::SmallButton("Fit")) {

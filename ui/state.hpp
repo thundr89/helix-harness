@@ -36,7 +36,7 @@ inline fs::path pick(HWND window, const wchar_t *filter = nullptr) {
     dialog.nMaxFile = 32768;
     dialog.lpstrFilter =
         filter ? filter
-              : L"Text files\0*.cpp;*.hpp;*.c;*.h;*.md;*.txt;*.json;*.py;*.glsl;*.gsc\0All files\0*.*\0";
+              : L"Text files\0*.cpp;*.hpp;*.c;*.h;*.md;*.txt;*.json;*.py;*.glsl;*.gsc\0Archives\0*.7z;*.zip;*.rar;*.tar;*.gz;*.xz;*.bz2;*.zst;*.cab;*.iso;*.jar;*.apk;*.nupkg\0All files\0*.*\0";
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
     return GetOpenFileNameW(&dialog) ? fs::path(name) : fs::path{};
 }
@@ -45,7 +45,7 @@ struct Document {
     string original;
     TextEditor editor;
     fs::path workspaceRoot;
-    bool dirty = false;
+    bool dirty = false, archived = false;
     Document(fs::path p, string bytes) : path(p), original(bytes) {
         if (bytes.starts_with("\xef\xbb\xbf"))
             bytes.erase(0, 3);
@@ -61,7 +61,7 @@ struct Document {
         editor.SetText(bytes);
     }
     void reloadIfClean() {
-        if (dirty || !fs::exists(path))
+        if (archived || dirty || !fs::exists(path))
             return;
         auto bytes = readFile(path);
         if (bytes == original)
@@ -86,6 +86,7 @@ struct Document {
     bool save(HWND win) {
         if (!dirty)
             return true;
+        if (archived) return false;
         if (!guardrails::writable(workspaceRoot, path)) {
             MessageBoxW(win, L"This file is read-only.", L"Guardrails", MB_ICONWARNING);
             return false;

@@ -1,0 +1,356 @@
+#pragma once
+#include <helix/basalt_local_backend.hpp>
+#include "TextEditor.h"
+#include <filesystem>
+#include <fstream>
+#include <thread>
+#include <algorithm>
+#include <sstream>
+#include <commdlg.h>
+#include <shlobj.h>
+namespace fs = std::filesystem;
+using namespace helix;
+using namespace std;
+fs::path fromUtf(const string &s) {
+    return fs::path(u8string(reinterpret_cast<const char8_t *>(s.data()), s.size()));
+}
+string utf(const fs::path &p) {
+    auto u = p.u8string();
+    return string((char *)u.data(), u.size());
+}
+string readFile(const fs::path &p) {
+    ifstream in(p, ios::binary);
+    return {istreambuf_iterator<char>(in), {}};
+}
+string shortName(const fs::path &p) { return utf(p.filename()); }
+fs::path pick(HWND window, bool model) {
+    wchar_t name[32768] = {};
+    OPENFILENAMEW dialog{sizeof(OPENFILENAMEW)};
+    dialog.hwndOwner = window;
+    dialog.lpstrFile = name;
+    dialog.nMaxFile = 32768;
+    dialog.lpstrFilter =
+        model ? L"Basalt models\0*.basalt\0"
+              : L"Text files\0*.cpp;*.hpp;*.c;*.h;*.md;*.txt;*.json;*.py;*.glsl;*.gsc\0All files\0*.*\0";
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+    return GetOpenFileNameW(&dialog) ? fs::path(name) : fs::path{};
+}
+struct Document {
+    fs::path path;
+    string original;
+    TextEditor editor;
+    bool dirty = false;
+    Document(fs::path p, string bytes) : path(p), original(bytes) {
+        if (bytes.starts_with("\xef\xbb\xbf"))
+            bytes.erase(0, 3);
+        editor.SetShowWhitespaces(false);
+        editor.SetTabSize(4);
+        if (p.extension() == ".glsl")
+            editor.SetLanguageDefinition(TextEditor::LanguageDefinition::GLSL());
+        else if (p.extension() == ".md" || p.extension() == ".txt") {
+            TextEditor::LanguageDefinition plain;
+            plain.mName = "Text";
+            editor.SetLanguageDefinition(plain);
+        }
+        editor.SetText(bytes);
+    }
+    string contents() {
+        string out;
+        auto lines = editor.GetTextLines();
+        string eol = original.find("\r\n") != string::npos ? "\r\n" : "\n";
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (i)
+                out += eol;
+            out += lines[i];
+        }
+        return out;
+    }
+    bool save(HWND win) {
+        if (!dirty)
+            return true;
+        if (!fs::exists(path) || readFile(path) != original) {
+            MessageBoxW(win, L"The file changed on disk. Save cancelled to protect external edits.", L"Helix",
+                        MB_ICONWARNING);
+            return false;
+        }
+        string bytes = (original.starts_with("\xef\xbb\xbf") ? "\xef\xbb\xbf" : "") + contents();
+        auto tmp = path;
+        tmp += L".helix-" + to_wstring(GetCurrentProcessId()) + L".tmp";
+        HANDLE f =
+            CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD written = 0;
+        bool ok = false;
+        if (f != INVALID_HANDLE_VALUE) {
+            ok =
+                WriteFile(f, bytes.data(), DWORD(bytes.size()), &written, nullptr) && written == bytes.size();
+            CloseHandle(f);
+            if (ok)
+                ok = ReplaceFileW(path.c_str(), tmp.c_str(), nullptr, 0, nullptr, nullptr) != 0;
+            if (!ok)
+                DeleteFileW(tmp.c_str());
+        }
+        if (!ok) {
+            MessageBoxW(win, L"Could not save this file.", L"Helix", MB_ICONERROR);
+            return false;
+        }
+        original = bytes;
+        dirty = false;
+        return true;
+    }
+    bool confirm(HWND win) {
+        if (!dirty)
+            return true;
+        int answer = MessageBoxW(win, (L"Save changes to " + path.filename().wstring() + L"?").c_str(),
+                                 L"Helix", MB_YESNOCANCEL | MB_ICONQUESTION);
+        return answer == IDNO || (answer == IDYES && save(win));
+    }
+};
+struct Chat {
+    vector<Message> messages;
+    string draft, attachment, filename;
+};
+struct Local {
+    unique_ptr<BasaltLocalBackend> engine;
+    atomic_bool stop = false, done = false, loaded = false;
+    mutex gate;
+    string pending, error;
+    thread worker;
+    bool busy = false;
+    RequestId id = 0;
+    RequestMetrics metrics{};
+    fs::path pack = LR"(E:\basalt-v0.11.0-windows-x64\bin\models\Gemma-4-12B-it-NVFP4-F8.basalt)";
+    void cancel() {
+        if (busy) {
+            stop = true;
+            if (loaded)
+                engine->cancel(id);
+        }
+    }
+    ~Local() {
+        cancel();
+        if (worker.joinable())
+            worker.join();
+    }
+    void unload() {
+        if (busy)
+            return;
+        loaded = false;
+        engine.reset();
+        metrics = {};
+    }
+    void start(vector<Message> input, bool thinking) {
+        if (busy)
+            return;
+        busy = true;
+        done = false;
+        stop = false;
+        pending.clear();
+        error.clear();
+        metrics = {};
+        ++id;
+        worker = thread([this, input = move(input), thinking] {
+            try {
+                if (!loaded) {
+                    engine = make_unique<BasaltLocalBackend>();
+                    ModelConfig cfg;
+                    cfg.model_path = utf(pack);
+                    cfg.spec = 7;
+                    auto r = engine->load_model(cfg);
+                    if (!r.ok)
+                        throw runtime_error(r.error);
+                    loaded = true;
+                }
+                if (!stop) {
+                    SamplingParams p;
+                    p.enable_thinking = thinking;
+                    p.max_tokens = 4096;
+                    auto r = engine->generate_stream(
+                        id, input, {}, p,
+                        [this](const StreamEvent &e) {
+                            if (e.kind == StreamEventKind::ContentDelta) {
+                                lock_guard lock(gate);
+                                pending += e.text;
+                            }
+                            if (e.kind == StreamEventKind::Error)
+                                error = e.error_message;
+                            return !stop;
+                        },
+                        &metrics);
+                    if (!r.ok)
+                        error = r.error;
+                }
+            } catch (const exception &e) {
+                error = e.what();
+            }
+            done = true;
+        });
+    }
+    bool poll(string &output) {
+        if (!busy)
+            return false;
+        bool end = done.load();
+        if (end)
+            worker.join();
+        {
+            lock_guard lock(gate);
+            output += pending;
+            pending.clear();
+        }
+        if (end) {
+            busy = false;
+            if (stop)
+                output += "\n[Stopped]";
+            else if (!error.empty())
+                output += "\n" + error;
+            else if (output.empty())
+                output = "No visible output. Try turning off thinking.";
+        }
+        return end;
+    }
+};
+struct State {
+    HWND win{};
+    fs::path root, storage;
+    vector<unique_ptr<Document>> docs;
+    int active = 0, chat = 0;
+    vector<Chat> chats{Chat{}};
+    Local llm;
+    bool dark = false, ide = false, sidebar = true, sideChat = true, thinking = false, preview = false;
+    string search;
+    void init(HWND hwnd, bool test) {
+        win = hwnd;
+        preview = test;
+        wchar_t module[32768];
+        GetModuleFileNameW(nullptr, module, 32768);
+        root = fs::path(module).parent_path();
+        while (!root.empty() && root != root.root_path() &&
+               !fs::exists(root / L"include/helix/llm_backend.hpp"))
+            root = root.parent_path();
+        if (root == root.root_path())
+            root = fs::current_path();
+        wchar_t data[MAX_PATH];
+        SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, data);
+        storage = fs::path(data) / "HelixUI";
+        if (!preview) {
+            error_code ec;
+            fs::create_directories(storage, ec);
+            ifstream prefs(storage / "settings.txt");
+            string path;
+            prefs >> dark >> thinking;
+            getline(prefs >> ws, path);
+            if (!path.empty())
+                llm.pack = fromUtf(path);
+            ifstream h(storage / "history", ios::binary);
+            size_t n = 0;
+            while (h >> n && n > 0 && n <= 2000) {
+                Chat c;
+                for (size_t i = 0; i < n; ++i) {
+                    size_t bytes = 0;
+                    if (!(h >> bytes) || bytes > 4000000)
+                        break;
+                    h.get();
+                    string s(bytes, 0);
+                    if (!h.read(s.data(), bytes))
+                        break;
+                    c.messages.push_back({i % 2 ? Role::Assistant : Role::User, s});
+                }
+                if (c.messages.size() != n || n % 2)
+                    break;
+                chats.push_back(move(c));
+            }
+        }
+        if (fs::exists(root / "include/helix/llm_backend.hpp"))
+            open(root / "include/helix/llm_backend.hpp");
+        ide = false;
+    }
+    void persist() {
+        if (preview)
+            return;
+        ofstream(storage / "settings.txt") << dark << " " << thinking << "\n" << utf(llm.pack);
+        ofstream h(storage / "history.tmp", ios::binary);
+        for (auto &c : chats)
+            if (!c.messages.empty()) {
+                h << c.messages.size() << '\n';
+                for (auto &m : c.messages)
+                    h << m.content.size() << '\n' << m.content << '\n';
+            }
+        h.close();
+        if (h)
+            MoveFileExW((storage / "history.tmp").c_str(), (storage / "history").c_str(),
+                        MOVEFILE_REPLACE_EXISTING);
+    }
+    void open(fs::path path) {
+        if (path.empty())
+            return;
+        for (int i = 0; i < int(docs.size()); ++i)
+            if (docs[i]->path == path) {
+                active = i;
+                ide = true;
+                return;
+            }
+        error_code ec;
+        auto size = fs::file_size(path, ec);
+        if (!ec && size <= 1024 * 1024) {
+            auto bytes = readFile(path);
+            if (bytes.size() == size && bytes.find('\0') == string::npos &&
+                (bytes.empty() || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
+                                                      int(bytes.size()), nullptr, 0))) {
+                docs.push_back(make_unique<Document>(path, bytes));
+                active = int(docs.size()) - 1;
+                ide = true;
+                return;
+            }
+        }
+        MessageBoxW(win, L"Open a UTF-8 text file up to 1 MiB.", L"Helix", MB_ICONINFORMATION);
+    }
+    void attach(fs::path p, string text) {
+        if ((!text.empty() && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
+                                                   int(text.size()), nullptr, 0)) ||
+            text.size() > 48000 || text.find('\0') != string::npos) {
+            MessageBoxW(win, L"Select a smaller excerpt (up to 48 KB of text).", L"Helix", MB_OK);
+            return;
+        }
+        auto &c = chats[chat];
+        c.attachment = move(text);
+        c.filename = shortName(p);
+    }
+    void submit() {
+        auto &c = chats[chat];
+        if (c.draft.find_first_not_of(" \n\t\r") == string::npos || llm.busy)
+            return;
+        if (!fs::exists(llm.pack)) {
+            auto p = pick(win, true);
+            if (p.empty())
+                return;
+            llm.pack = p;
+        }
+        auto prompt = c.draft;
+        if (!c.filename.empty())
+            prompt += "\n\n--- " + c.filename + " ---\n" + c.attachment;
+        c.draft.clear();
+        c.filename.clear();
+        c.attachment.clear();
+        c.messages.push_back({Role::User, prompt});
+        vector<Message> input{
+            {Role::System,
+             "You are Helix, a local programming assistant. Answer in the user's language. You can only see "
+             "text explicitly provided in this chat. You cannot run commands or change files."}};
+        input.insert(input.end(), c.messages.begin(), c.messages.end());
+        c.messages.push_back({Role::Assistant, {}});
+        llm.start(move(input), thinking);
+    }
+    bool close() {
+        for (auto &d : docs)
+            if (!d->confirm(win))
+                return false;
+        if (llm.busy) {
+            llm.cancel();
+            while (llm.busy) {
+                llm.poll(chats[chat].messages.back().content);
+                Sleep(5);
+            }
+        }
+        persist();
+        return true;
+    }
+};

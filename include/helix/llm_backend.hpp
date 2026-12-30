@@ -1,0 +1,159 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace helix {
+
+using RequestId = uint64_t;
+
+enum class Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+};
+
+struct Message {
+    Role role = Role::User;
+    std::string content;
+    std::string tool_call_id;   // optional, for Role::Tool
+    std::string tool_name;      // optional, for Role::Tool
+};
+
+struct ToolSchema {
+    std::string name;
+    std::string description;
+    std::string parameters_json_schema;
+};
+
+struct ModelConfig {
+    std::string model_path;
+    int64_t max_context = 32768;
+    std::string kv_format = "fp8";
+    bool kv_pool_full = true;
+    int spec = 0;                  // 0 = no drafter, >0 = draft window (e.g. 7)
+    int vram_reserve_mib = 1024;
+    int gpu_device = 0;
+};
+
+struct SamplingParams {
+    int max_tokens = 512;
+    float temperature = 0.2f;
+    float top_p = 0.95f;
+    int top_k = 40;
+    float repeat_penalty = 1.0f;
+    uint64_t seed = 0;             // 0 = non-deterministic / default
+    bool enable_thinking = true;
+    int max_thinking_tokens = 1500;
+    std::optional<std::string> grammar_json_schema;
+    /// Optional raw grammar JSON object (e.g. from build_basalt_tools_grammar_json).
+    std::optional<std::string> basalt_grammar_json;
+};
+
+struct BackendCapabilities {
+    bool supports_prefix_cache = false;
+    bool supports_grammar = false;
+    bool supports_cancel_before_first_token = false;
+    bool supports_thinking_channel = false;
+    bool supports_vram_metrics = false;
+};
+
+enum class StreamEventKind {
+    ReasoningDelta,
+    ContentDelta,
+    ToolCallComplete,
+    Finished,
+    Cancelled,
+    Error,
+};
+
+struct ParsedToolCall {
+    std::string call_id;
+    std::string name;
+    std::string arguments_json;
+};
+
+struct StreamEvent {
+    RequestId request_id = 0;
+    StreamEventKind kind = StreamEventKind::ContentDelta;
+    std::string text;
+    std::optional<ParsedToolCall> tool_call;
+    std::string finish_reason;     // "stop", "length", "cancelled", "error"
+    std::string error_message;
+};
+
+struct RequestMetrics {
+    RequestId request_id = 0;
+    int64_t prompt_tokens = 0;
+    int64_t reused_prompt_tokens = 0;
+    int64_t generated_tokens = 0;
+    int64_t reasoning_tokens = 0;
+    int64_t visible_tokens = 0;
+
+    std::optional<double> ttft_first_generated_ms;
+    std::optional<double> ttft_first_visible_ms;
+    std::optional<double> total_ms;
+    std::optional<double> tokens_per_sec;
+
+    // Cancel timing (only populated when cancelled)
+    std::optional<double> cancel_to_last_token_ms;
+    std::optional<double> cancel_to_done_ms;
+
+    // Hardware telemetry (std::nullopt when backend cannot report)
+    std::optional<int64_t> vram_used_mib;
+    std::optional<int64_t> vram_free_min_mib;
+
+    // Grammar telemetry
+    int64_t grammar_misses = 0;
+    int64_t grammar_fallbacks = 0;
+    int64_t grammar_drafts_pruned = 0;
+};
+
+struct BackendStatus {
+    bool ok = true;
+    std::string error;
+    static BackendStatus success() { return {true, {}}; }
+    static BackendStatus fail(std::string msg) { return {false, std::move(msg)}; }
+};
+
+/// Callback invoked for every stream event.
+/// Returning false requests immediate cancellation of the active request.
+using StreamCallback = std::function<bool(const StreamEvent&)>;
+
+/// Clean C++20 abstraction over local (Basalt in-process) and optional cloud backends.
+class ILlmBackend {
+public:
+    virtual ~ILlmBackend() = default;
+
+    // Lifecycle
+    virtual BackendStatus load_model(const ModelConfig& cfg) = 0;
+    virtual void unload_model() = 0;
+    virtual bool is_loaded() const = 0;
+    virtual void reset_session() = 0;
+
+    // Capabilities & capacity
+    virtual BackendCapabilities get_capabilities() const = 0;
+    virtual int64_t get_context_capacity() const = 0;
+    virtual std::optional<int64_t> count_tokens(const std::vector<Message>& messages,
+                                                const std::vector<ToolSchema>& tools,
+                                                bool enable_thinking) const = 0;
+
+    // Generation & cancellation (cancel may be called from another thread even before first token)
+    virtual BackendStatus generate_stream(RequestId request_id,
+                                          const std::vector<Message>& messages,
+                                          const std::vector<ToolSchema>& tools,
+                                          const SamplingParams& sampling,
+                                          StreamCallback on_event,
+                                          RequestMetrics* out_metrics = nullptr) = 0;
+
+    virtual void cancel(RequestId request_id) = 0;
+
+    // Latest metrics snapshot
+    virtual std::optional<RequestMetrics> last_metrics() const = 0;
+};
+
+}  // namespace helix

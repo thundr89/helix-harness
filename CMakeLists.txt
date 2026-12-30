@@ -1,0 +1,99 @@
+cmake_minimum_required(VERSION 3.30)
+
+set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "Blackwell sm_120" FORCE)
+set(BASALT_MODELS "gemma4;qwen35" CACHE STRING "Models built into Basalt" FORCE)
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+
+project(helix_tool VERSION 0.1.0 LANGUAGES C CXX CUDA)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+find_package(CUDAToolkit REQUIRED)
+
+# In-process Basalt libraries (models, core, tokenizer, grammar, platform)
+add_subdirectory(third_party/basalt)
+
+# ---- helix_core (pure C++20, no CUDA / UI dependency) ----------------
+add_library(helix_core STATIC
+    src/backend/gemma4_dialect.cpp
+    src/core/tool_schema.cpp
+    src/core/permission_manager.cpp
+    src/core/read_tools.cpp
+    src/core/snapshot_manager.cpp
+    src/core/edit_tools.cpp
+    src/core/loop_guard.cpp
+    src/core/shell_tools.cpp
+    src/core/trace_logger.cpp
+    src/core/agent_core.cpp
+)
+target_include_directories(helix_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_compile_features(helix_core PUBLIC cxx_std_20)
+if(MSVC)
+    target_compile_options(helix_core PRIVATE /W4 /utf-8 /Zc:__cplusplus)
+endif()
+
+# ---- helix_backend_basalt (in-process Basalt ModelAdapter/ModelSession) --
+add_library(helix_backend_basalt STATIC
+    src/backend/basalt_local_backend.cpp
+)
+target_include_directories(helix_backend_basalt PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(helix_backend_basalt
+    PUBLIC
+        helix_core
+    PRIVATE
+        models
+        tokenizer
+        grammar
+        core
+        platform
+        CUDA::cudart_static
+)
+if(MSVC)
+    target_compile_options(helix_backend_basalt PRIVATE /W4 /utf-8 /Zc:__cplusplus)
+endif()
+
+# ---- helix_0b_cli (Phase 0B acceptance & interactive test CLI) --------
+add_executable(helix_0b_cli
+    src/cli/helix_0b_cli.cpp
+)
+target_link_libraries(helix_0b_cli PRIVATE
+    helix_backend_basalt
+    helix_core
+)
+if(MSVC)
+    target_compile_options(helix_0b_cli PRIVATE /W4 /utf-8 /Zc:__cplusplus)
+endif()
+basalt_embed_manifest(helix_0b_cli)
+
+# ---- helix_0c_cli (Phase 0C schema validator + grammar tool-call tests) -
+add_executable(helix_0c_cli
+    src/cli/helix_0c_cli.cpp
+)
+target_link_libraries(helix_0c_cli PRIVATE
+    helix_backend_basalt
+    helix_core
+)
+if(MSVC)
+    target_compile_options(helix_0c_cli PRIVATE /W4 /utf-8 /Zc:__cplusplus)
+endif()
+basalt_embed_manifest(helix_0c_cli)
+
+# ---- helix_agent_cli (Phase 1A interactive & self-test Agent CLI) ------
+add_executable(helix_agent_cli
+    src/cli/helix_agent_cli.cpp
+)
+target_link_libraries(helix_agent_cli PRIVATE
+    helix_backend_basalt
+    helix_core
+)
+if(MSVC)
+    target_compile_options(helix_agent_cli PRIVATE /W4 /utf-8 /Zc:__cplusplus)
+endif()
+basalt_embed_manifest(helix_agent_cli)

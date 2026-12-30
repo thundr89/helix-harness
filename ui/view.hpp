@@ -1,0 +1,711 @@
+#include <set>
+#include <shlwapi.h>
+#pragma comment(lib, "shlwapi.lib")
+#pragma once
+#include "state.hpp"
+#include "imgui_stdlib.h"
+#include <dwmapi.h>
+#include <shellapi.h>
+namespace ui = ImGui;
+using V = ImVec2;
+using C = ImU32;
+C rgb(unsigned hex) { return IM_COL32(hex >> 16, (hex >> 8) & 255, hex & 255, 255); }
+struct View : State {
+    ImFont *body, *bold, *caption, *title, *icon, *mono;
+    ImDrawList *dl;
+    C bg, panel, ink, muted, line, hover, accent, tint, card, green;
+    float W, H, left;
+    bool focus = false, scroll = false;
+    string filter;
+    float chatWidth = 0;
+    bool findOpen = false, findFocus = false;
+    void findNext(TextEditor &e) {
+        if (filter.empty())
+            return;
+        auto lines = e.GetTextLines();
+        if (lines.empty())
+            return;
+        auto pos = e.GetCursorPosition();
+        for (size_t n = 0; n <= lines.size(); ++n) {
+            int row = int((pos.mLine + n) % lines.size());
+            auto &s = lines[row];
+            for (size_t p = s.find(filter); p != string::npos; p = s.find(filter, p + 1)) {
+                auto column = [&](size_t end) {
+                    int col = 0;
+                    for (size_t i = 0; i < end; ++i) {
+                        if (s[i] == '\t')
+                            col = (col / 4 + 1) * 4;
+                        else if ((s[i] & 192) != 128)
+                            ++col;
+                    }
+                    return col;
+                };
+                int a = column(p), b = column(p + filter.size());
+                if (n == 0 && a < pos.mColumn)
+                    continue;
+                e.SetCursorPosition({row, b});
+                e.SetSelection({row, a}, {row, b});
+                return;
+            }
+        }
+    }
+    set<fs::path> expanded;
+    void fonts() {
+        auto a = ui::GetIO().Fonts;
+        static const ImWchar chars[] = {32, 0x24f, 0x2000, 0x206f, 0x2190, 0x21ff, 0};
+        static const ImWchar symbols[] = {0xe000, 0xf900, 0};
+        auto load = [&](const char *name, float size, const ImWchar *ranges) {
+            return a->AddFontFromFileTTF(("C:/Windows/Fonts/" + string(name) + ".ttf").c_str(), size, nullptr,
+                                         ranges);
+        };
+        body = load("segoeui", 18, chars);
+        bold = load("seguisb", 18, chars);
+        caption = load("segoeui", 16, chars);
+        title = load("seguisb", 37, chars);
+        icon = load("segmdl2", 15, symbols);
+        mono = load("consola", 18, chars);
+        expanded = {root / "src", root / "include", root / "include/helix"};
+    }
+    void theme() {
+        bg = rgb(dark ? 0x17181b : 0xffffff);
+        panel = rgb(dark ? 0x111215 : 0xf6f7f9);
+        ink = rgb(dark ? 0xeff0f4 : 0x20232b);
+        muted = rgb(dark ? 0xa2a5b1 : 0x646976);
+        line = rgb(dark ? 0x31333a : 0xe4e6eb);
+        hover = rgb(dark ? 0x2a2c33 : 0xeceef2);
+        accent = rgb(dark ? 0xb7a6ff : 0x6546cc);
+        tint = rgb(dark ? 0x302944 : 0xede9ff);
+        card = rgb(dark ? 0x212227 : 0xffffff);
+        green = rgb(dark ? 0x62dab4 : 0x168563);
+        auto &s = ui::GetStyle();
+        s.ScrollbarSize = 10;
+        s.WindowPadding = {0, 0};
+        s.FramePadding = {7, 5};
+        s.FrameRounding = 6;
+        s.PopupRounding = 10;
+        auto col = [&](int i, C c) { s.Colors[i] = ui::ColorConvertU32ToFloat4(c); };
+        col(ImGuiCol_Text, ink);
+        col(ImGuiCol_TextDisabled, muted);
+        col(ImGuiCol_WindowBg, bg);
+        col(ImGuiCol_FrameBg, hover);
+        col(ImGuiCol_PopupBg, card);
+        col(ImGuiCol_Border, line);
+        col(ImGuiCol_Button, panel);
+        col(ImGuiCol_ButtonHovered, hover);
+        col(ImGuiCol_ButtonActive, tint);
+        col(ImGuiCol_HeaderHovered, hover);
+        col(ImGuiCol_HeaderActive, tint);
+        col(ImGuiCol_ScrollbarBg, 0);
+        col(ImGuiCol_ScrollbarGrab, line);
+        col(ImGuiCol_ScrollbarGrabHovered, muted);
+        col(ImGuiCol_CheckMark, accent);
+        static int last = -1;
+        if (last != int(dark)) {
+            BOOL d = dark;
+            DwmSetWindowAttribute(win, 20, &d, sizeof d);
+            last = d;
+        }
+    }
+    void rect(float x, float y, float w, float h, C c, float r = 0, bool edge = false) {
+        if (edge)
+            dl->AddRect({x, y}, {x + w, y + h}, c, r);
+        else
+            dl->AddRectFilled({x, y}, {x + w, y + h}, c, r);
+    }
+    float width(ImFont *f, const string &s) { return f->CalcTextSizeA(f->FontSize, FLT_MAX, 0, s.c_str()).x; }
+    void text(float x, float y, const string &s, C c, ImFont *f = nullptr, float maxW = 9999) {
+        if (!f)
+            f = body;
+        dl->PushClipRect({x - 1, y - 2}, {x + maxW, y + f->FontSize + 4}, true);
+        dl->AddText(f, f->FontSize, {roundf(x), roundf(y)}, c, s.c_str());
+        dl->PopClipRect();
+    }
+    void mark(float x, float y, float r) {
+        for (int j = 0; j < 2; j++) {
+            auto pt = [&](float t) {
+                float a = (t - .5f) * r * 1.7f, b = sin(t * 6.283185f + 1.57f) * r * .41f * (j ? 1 : -1);
+                return V{x + .56f * a + .83f * b, y - .83f * a + .56f * b};
+            };
+            for (int k = 0; k < 50; k++) {
+                float t = k / 50.f;
+                auto p = pt(t), q = pt(t + .02f);
+                C c = j ? rgb(dark ? 0xa695ff : 0x7454ed) : rgb(dark ? 0x66d4e4 : 0x24b6ce);
+                dl->AddLine(p, q, c, r * .16f);
+                dl->AddCircleFilled(p, r * .08f, c);
+                if (k == 49)
+                    dl->AddCircleFilled(q, r * .08f, c);
+            }
+        }
+    }
+    bool hit(string id, float x, float y, float w, float h, const char *tip = "", bool fill = true) {
+        ui::SetCursorScreenPos({x, y});
+        bool pressed = ui::InvisibleButton(id.c_str(), {w, h});
+        if (ui::IsItemHovered()) {
+            if (fill)
+                rect(x, y, w, h, hover, 7);
+            ui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if (*tip && ui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+                ui::SetTooltip("%s", tip);
+        }
+        return pressed;
+    }
+    bool button(string id, float x, float y, float w, string glyph, string label = "", bool selected = false,
+                const char *tip = "") {
+        bool click = hit(id, x, y, w, 32, tip, !selected);
+        if (selected)
+            rect(x, y, w, 32, tint, 7);
+        text(x + (label.empty() ? (w - 15) * .5f : 10), y + 9, glyph, selected ? accent : muted, icon);
+        if (!label.empty())
+            text(x + 35, y + 7, label, selected ? accent : ink, selected ? bold : body, w - 39);
+        return click;
+    }
+    void newChat() {
+        if (llm.busy)
+            return;
+        if (!chats[0].messages.empty())
+            chats.insert(chats.begin(), Chat{});
+        chat = 0;
+        search.clear();
+        focus = true;
+        ide = false;
+    }
+    // The profile API lives in a separate process. Only an explicit change may
+    // require UAC, never opening the settings panel or starting the renderer.
+    DWORD overlayProfile(const wchar_t *target, const wchar_t *action, bool elevate = false) {
+        wchar_t module[32768];
+        GetModuleFileNameW(nullptr, module, 32768);
+        auto helper = fs::path(module).parent_path() / L"HelixOverlay.exe";
+        const wstring args = wstring(target) + L" " + action;
+        SHELLEXECUTEINFOW info{sizeof(info)};
+        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        info.hwnd = win;
+        info.lpVerb = elevate ? L"runas" : L"open";
+        info.lpFile = helper.c_str();
+        info.lpParameters = args.c_str();
+        info.nShow = SW_HIDE;
+        if (!ShellExecuteExW(&info) || !info.hProcess)
+            return GetLastError() == ERROR_CANCELLED ? ERROR_CANCELLED : 3;
+        DWORD status = 4;
+        if (WaitForSingleObject(info.hProcess, 5000) == WAIT_OBJECT_0)
+            GetExitCodeProcess(info.hProcess, &status);
+        CloseHandle(info.hProcess);
+        return status;
+    }
+    void overlayMenu() {
+        static DWORD state[2]{};
+        static const wchar_t *targets[] = {L"helix", L"opencode"};
+        static const char *labels[] = {"Hide in Helix", "Hide in OpenCode Desktop"};
+        ui::Separator();
+        ui::TextUnformatted("RivaTuner overlay");
+        for (int i = 0; i < 2; ++i) {
+            if (ui::IsWindowAppearing())
+                state[i] = overlayProfile(targets[i], L"status");
+            if (state[i] != 10 && state[i] != 11) {
+                ui::TextDisabled("RTSS profile unavailable");
+                break;
+            }
+            bool hide = state[i] == 10;
+            if (ui::Checkbox(labels[i], &hide)) {
+                auto action = hide ? L"hide" : L"show";
+                DWORD result = overlayProfile(targets[i], action);
+                if (result == 5)
+                    result = overlayProfile(targets[i], action, true);
+                state[i] = overlayProfile(targets[i], L"status");
+                if (result != ERROR_CANCELLED && state[i] != (hide ? 10u : 11u))
+                    MessageBoxW(win, L"RTSS did not confirm the requested profile setting.",
+                                L"Helix", MB_ICONWARNING);
+            }
+        }
+        ui::TextDisabled("Changes may require Windows approval.");
+        ui::TextDisabled("Restart the affected app if needed.");
+    }
+    void modelMenu() {
+        ui::PushStyleVar(ImGuiStyleVar_WindowPadding, {14, 12});
+        if (ui::BeginPopup("model")) {
+            ui::TextUnformatted("Local model");
+            ui::TextDisabled("%s", shortName(llm.pack).c_str());
+            ui::Separator();
+            ui::BeginDisabled(llm.busy);
+            if (ui::MenuItem("Choose Gemma 4 pack...")) {
+                auto p = pick(win, true);
+                if (!p.empty()) {
+                    llm.unload();
+                    llm.pack = p;
+                    persist();
+                }
+            }
+            if (ui::MenuItem("Unload model", nullptr, false, llm.loaded))
+                llm.unload();
+            ui::EndDisabled();
+            ui::Checkbox("Thinking", &thinking);
+            ui::TextDisabled("32k context   /   FP8 KV   /   Spec 7");
+            overlayMenu();
+            ui::EndPopup();
+        }
+        ui::PopStyleVar();
+    }
+    void header() {
+        rect(0, 0, W, 54, panel);
+        rect(0, 53, W, 1, line);
+        mark(28, 27, 15);
+        text(52, 17, "HELIX", ink, bold);
+        if (button("panels", sidebar ? left - 46 : 121, 11, 34, "\uE700", "", false,
+                   "Toggle sidebar   Ctrl+B"))
+            sidebar = !sidebar;
+        float x = W / 2 - 102;
+        rect(x, 8, 204, 38, hover, 11);
+        rect(x + (ide ? 105 : 3), 11, 96, 32, card, 8);
+        if (button("agent", x + 3, 11, 96, "\uE8BD", "Agent"))
+            ide = false;
+        if (button("ide", x + 105, 11, 96, "\uE943", "IDE"))
+            ide = true;
+        if (ide && button("sideChat", W - 124, 11, 34, "\uE8BD", "", sideChat, "Agent panel"))
+            sideChat = !sideChat;
+        if (button("theme", W - 84, 11, 34, dark ? "\uE706" : "\uE708", "", false,
+                   dark ? "Light theme" : "Dark theme")) {
+            dark = !dark;
+            if (!llm.busy)
+                persist();
+        }
+        if (button("settings", W - 44, 11, 34, "\uE713", "", false, "Settings"))
+            ui::OpenPopup("model");
+    }
+    void history() {
+        if (button("new", 12, 72, left - 24, "\uE710", "New chat", true))
+            newChat();
+        text(left - 65, 80, "Ctrl+N", accent, caption);
+        ui::SetCursorScreenPos({13, 117});
+        ui::SetNextItemWidth(left - 26);
+        ui::InputTextWithHint("##find", "Search chats", &search);
+        text(22, 173, "Workspace", muted, bold);
+        if (button("editors", 12, 201, left - 24, "\uE8DA", shortName(root), false, "Open IDE"))
+            ide = true;
+        if (!docs.empty() && button("current", 26, 234, left - 42, "\uE943", shortName(docs[active]->path),
+                                    false, "Open active file"))
+            ide = true;
+        rect(20, 280, left - 40, 1, line);
+        text(22, 298, "Recent chats", muted, bold);
+        ui::SetCursorScreenPos({9, 326});
+        ui::BeginChild("history", {left - 18, H - 426});
+        dl = ui::GetWindowDrawList();
+        int rows = 0, del = -1;
+        for (int i = 0; i < int(chats.size()); ++i) {
+            if (chats[i].messages.empty())
+                continue;
+            string s = chats[i].messages[0].content;
+            s = s.substr(0, s.find('\n'));
+            if (!search.empty() && !StrStrIW(fromUtf(s).c_str(), fromUtf(search).c_str()))
+                continue;
+            float y = 326.f + rows++ * 36.f - ui::GetScrollY();
+            if (hit("history" + to_string(i), 11, y, left - 54, 32, "", i != chat) && !llm.busy) {
+                chat = i;
+                scroll = true;
+            }
+            if (i == chat)
+                rect(11, y, left - 54, 32, hover, 7);
+            text(21, y + 7, s, ink, body, left - 68);
+            if (button("remove" + to_string(i), left - 42, y, 30, "\uE74D", "", false, "Delete chat") &&
+                !llm.busy)
+                del = i;
+        }
+        if (!rows)
+            text(22, 331, search.empty() ? "No conversations yet" : "No matches", muted, caption);
+        ui::EndChild();
+        dl = ui::GetWindowDrawList();
+        if (del >= 0 && MessageBoxW(win, L"Delete this local conversation?", L"Helix", MB_YESNO) == IDYES) {
+            chats.erase(chats.begin() + del);
+            if (chats.empty())
+                chats.emplace_back();
+            chat = 0;
+            persist();
+        }
+        rect(16, H - 98, left - 32, 1, line);
+        if (button("local", 13, H - 82, left - 26, "\uE7F4", "Local workspace", false, "Model settings"))
+            ui::OpenPopup("model");
+        text(48, H - 51, utf(root), muted, caption, left - 56);
+    }
+    void attachDoc() {
+        if (docs.empty())
+            return;
+        auto &d = *docs[active];
+        auto s = d.editor.GetSelectedText();
+        attach(d.path, s.empty() ? d.contents() : s);
+        focus = true;
+    }
+    void composer(float x, float y, float w, float h) {
+        auto &c = chats[chat];
+        for (int i = 8; i > 0; i--)
+            rect(x - i, y + 3 - i, w + 2 * i, h + 2 * i, IM_COL32(10, 16, 50, 2), 16.f + i);
+        rect(x, y, w, h, card, 16);
+        rect(x, y, w, h, dark ? rgb(0x42444f) : rgb(0xd5d7df), 16, true);
+        float inset = 10;
+        if (!c.filename.empty()) {
+            float fw = min(w - 30, width(caption, c.filename) + 42);
+            rect(x + 13, y + 10, fw, 27, tint, 6);
+            text(x + 21, y + 15, c.filename, accent, caption, fw - 33);
+            if (hit("detach", x + fw - 12, y + 10, 25, 27)) {
+                c.filename.clear();
+                c.attachment.clear();
+            }
+            text(x + fw - 6, y + 17, "\uE711", accent, icon);
+            inset = 41;
+        }
+        ui::PushStyleColor(ImGuiCol_FrameBg, 0u);
+        ui::SetCursorScreenPos({x + 10, y + inset});
+        if (focus) {
+            ui::SetKeyboardFocusHere();
+            focus = false;
+        }
+        bool send = ui::InputTextMultiline("##prompt", &c.draft, {w - 20, h - inset - 48},
+                                           ImGuiInputTextFlags_EnterReturnsTrue);
+        ui::PopStyleColor();
+        if (c.draft.empty())
+            text(x + 18, y + inset + 6, w < 480 ? "Ask Helix..." : "Ask Helix about your code...", muted);
+        float row = y + h - 43;
+        if (button("attach", x + 9, row, 33, "\uE710", "", false, "Attach a text file")) {
+            auto p = pick(win, false);
+            if (!p.empty()) {
+                error_code ec;
+                if (fs::file_size(p, ec) > 48000)
+                    MessageBoxW(win, L"Choose a file up to 48 KB.", L"Helix", MB_OK);
+                else
+                    attach(p, readFile(p));
+            }
+        }
+        if (ide && button("active", x + 43, row, 33, "\uE8A5", "", false, "Attach selection or active file"))
+            attachDoc();
+        float m = x + (ide ? 79 : 47);
+        if (hit("choose", m, row, 144, 32))
+            ui::OpenPopup("model");
+        text(m + 7, row + 8,
+             shortName(llm.pack).starts_with("Gemma-4-12B") ? "Gemma 4 12B" : shortName(llm.pack), ink,
+             caption, 108);
+        text(m + 117, row + 10, "\uE70D", muted, icon);
+        if (w > 410 && button("think", m + 148, row, 112, "\uEA80", "Think", thinking, "Toggle thinking"))
+            thinking = !thinking;
+        if (w > 530)
+            text(x + w - 144, row + 8, "Ctrl+Enter", muted, caption);
+        bool click =
+            hit("send", x + w - 48, row, 34, 34, llm.busy ? "Stop   Esc" : "Send   Ctrl+Enter", false);
+        dl->AddCircleFilled({x + w - 31, row + 17}, 17, llm.busy ? rgb(0xc04659) : rgb(0x7154df), 40);
+        if (llm.busy)
+            rect(x + w - 37, row + 11, 12, 12, IM_COL32_WHITE, 2);
+        else
+            text(x + w - 38, row + 10, "\uE74A", IM_COL32_WHITE, icon);
+        if (click && llm.busy)
+            llm.cancel();
+        else if (send || click) {
+            submit();
+            scroll = true;
+        }
+    }
+
+    void agent(float l, float area, bool compact) {
+        auto &c = chats[chat];
+        float w = min(764.f, area - (compact ? 30 : 64)), x = l + (area - w) * .5f;
+        bool empty = c.messages.empty();
+        float h = compact ? 155.f : 152.f;
+        float y = empty && !compact ? (H - 40) * .5f - 3 : H - h - 51;
+        if (empty) {
+            float mid = l + area * .5f, base = compact ? H * .37f : y - 105;
+            mark(mid, base - 64, compact ? 24.f : 32.f);
+            string s = compact ? "Ask about your code" : "What are we building?";
+            ImFont *f = compact ? bold : title;
+            text(mid - width(f, s) * .5f, base - 9, s, ink, f);
+            if (compact) {
+                string msg = "Attach a file or selection to get started.";
+                text(mid - width(caption, msg) * .5f, base + 22, msg, muted, caption);
+                if (!docs.empty() &&
+                    button("link", mid - 82, base + 62, 164, "\uE8A5", "Attach editor", true))
+                    attachDoc();
+            } else {
+                string sub = "Working in " + utf(root);
+                text(mid - width(caption, sub) * .5f, base + 35, sub, muted, caption);
+                float cx = mid - 222, cy = y + h + 22;
+                if (button("explain", cx, cy, 160, "\uE943", "Explain code")) {
+                    c.draft = "Explain this code and its main dependencies.\n";
+                    if (!docs.empty())
+                        attachDoc();
+                    focus = true;
+                }
+                if (button("review", cx + 161, cy, 146, "\uE721", "Review file")) {
+                    c.draft = "Review this file for bugs and suggest fixes.\n";
+                    if (!docs.empty())
+                        attachDoc();
+                    focus = true;
+                }
+                if (button("plan", cx + 310, cy, 172, "\uE9D5", "Plan a change")) {
+                    c.draft = "Help me plan the following change: ";
+                    focus = true;
+                }
+            }
+        } else {
+            ui::SetCursorScreenPos({x, 75});
+            ui::BeginChild("messages", {w, y - 91});
+            auto follow = scroll || ui::GetScrollMaxY() - ui::GetScrollY() < 24;
+            for (int i = 0; i < int(c.messages.size()); i++) {
+                auto &m = c.messages[i];
+                bool user = m.role == Role::User;
+                ui::PushID(i);
+                ui::PushFont(bold);
+                ui::TextColored(ui::ColorConvertU32ToFloat4(user ? muted : accent), "%s",
+                                user ? "You" : "Helix");
+                ui::PopFont();
+                ui::SameLine();
+                ui::PushFont(caption);
+                if (ui::SmallButton("Copy"))
+                    ui::SetClipboardText(m.content.c_str());
+                ui::PopFont();
+                ui::Spacing();
+                ui::PushTextWrapPos(w - 16);
+                if (m.content.empty() && llm.busy)
+                    ui::TextDisabled("%s", llm.loaded ? "Generating..." : "Loading model...");
+                else
+                    ui::TextUnformatted(m.content.c_str());
+                ui::PopTextWrapPos();
+                ui::Dummy({1, 20});
+                ui::PopID();
+            }
+            if (follow)
+                ui::SetScrollHereY(1);
+            scroll = false;
+            ui::EndChild();
+        }
+        composer(x, y, w, h);
+    }
+    void files(const fs::path &p, int level, int &row) {
+        if (level > 12)
+            return;
+        error_code ec;
+        vector<pair<bool, fs::path>> entries;
+        for (fs::directory_iterator it(p, fs::directory_options::skip_permission_denied, ec), end;
+             it != end && !ec; it.increment(ec)) {
+            auto f = it->path();
+            auto name = shortName(f);
+            if (name.starts_with(".") || name == "build" || it->is_symlink(ec))
+                continue;
+            entries.emplace_back(!it->is_directory(ec), f);
+        }
+        sort(entries.begin(), entries.end());
+        for (auto &[file, f] : entries) {
+            float y = 158.f + row++ * 29 - ui::GetScrollY(), x = 21.f + level * 14.f;
+            bool openDir = expanded.contains(f);
+            if (y > 126 && y < H - 28) {
+                bool selected = file && !docs.empty() && docs[active]->path == f;
+                if (hit(utf(f), 7, y, left - 21, 28, "", !selected)) {
+                    if (file)
+                        open(f);
+                    else if (openDir)
+                        expanded.erase(f);
+                    else
+                        expanded.insert(f);
+                }
+                if (selected)
+                    rect(7, y, left - 21, 28, tint, 6);
+                text(x, y + 7,
+                     file ? (f.extension() == ".md" ? "\uE8A5" : "\uE943") : (openDir ? "\uE70D" : "\uE76C"),
+                     file ? accent : muted, icon);
+                text(x + 23, y + 5, shortName(f), selected ? accent : ink, body, left - x - 40);
+            }
+            if (openDir && !file)
+                files(f, level + 1, row);
+        }
+    }
+    void explorer() {
+        text(19, 73, "Explorer", ink, bold);
+        if (button("openFile", left - 46, 64, 32, "\uE8E5", "", false, "Open file   Ctrl+O"))
+            open(pick(win, false));
+        text(20, 119, "\uE8DA", muted, icon);
+        text(45, 116, shortName(root), ink, bold);
+        ui::SetCursorScreenPos({0, 151});
+        ui::BeginChild("tree", {left - 1, H - 181});
+        dl = ui::GetWindowDrawList();
+        int row = 0;
+        files(root, 0, row);
+        ui::SetCursorPos({0, 8 + row * 29.f});
+        ui::Dummy({1, 1});
+        ui::EndChild();
+        dl = ui::GetWindowDrawList();
+    }
+    void editorView(float right) {
+        float w = right - left;
+        if (docs.empty()) {
+            if (button("open", left + w / 2 - 70, H * .48f, 140, "\uE8E5", "Open file", true))
+                open(pick(win, false));
+            return;
+        }
+        rect(left, 54, w, 42, panel);
+        rect(left, 95, w, 1, line);
+        float x = left;
+        int first = active;
+        while (first > 0 && (active - first + 2) * 182 < w - 50)
+            --first;
+        int closing = -1;
+        for (int i = first; i < int(docs.size()) && x + 178 < right - 40; i++, x += 182) {
+            if (i == active) {
+                rect(x, 54, 182, 42, bg);
+                rect(x, 54, 182, 2, accent);
+            }
+            if (hit("tab" + to_string(i), x, 58, 150, 33))
+                active = i;
+            text(x + 12, 68, "\uE943", accent, icon);
+            text(x + 34, 66, shortName(docs[i]->path), i == active ? ink : muted, caption, 117);
+            if (button("close" + to_string(i), x + 150, 59, 30, docs[i]->dirty ? "\uEA3B" : "\uE711", "",
+                       false, "Close tab"))
+                closing = i;
+        }
+        if (button("tabs", right - 38, 59, 32, "\uE70D", "", false, "All tabs"))
+            ui::OpenPopup("tabsMenu");
+        ui::PushStyleVar(ImGuiStyleVar_WindowPadding, {10, 9});
+        if (ui::BeginPopup("tabsMenu")) {
+            for (int i = 0; i < int(docs.size()); ++i)
+                if (ui::MenuItem(utf(docs[i]->path).c_str()))
+                    active = i;
+            ui::EndPopup();
+        }
+        ui::PopStyleVar();
+        if (closing >= 0 && docs[closing]->confirm(win)) {
+            docs.erase(docs.begin() + closing);
+            active = max(0, min(active - (closing < active), int(docs.size()) - 1));
+            return;
+        }
+        auto &d = *docs[active];
+        auto &e = d.editor;
+        text(left + 14, 108, utf(d.path.lexically_relative(root)), muted, caption, w - 143);
+        if (button("save", right - 84, 100, 78, "\uE74E", "Save", false, "Save   Ctrl+S"))
+            d.save(win);
+        if (button("searchCode", right - 120, 100, 32, "\uE721", "", false, "Find   Ctrl+F")) {
+            findOpen = !findOpen;
+            findFocus = findOpen;
+        }
+        if (findOpen) {
+            ui::SetCursorScreenPos({left + 14, 139});
+            ui::SetNextItemWidth(w - 100);
+            if (findFocus) {
+                ui::SetKeyboardFocusHere();
+                findFocus = false;
+            }
+            if (ui::InputTextWithHint("##findCode", "Find in file", &filter,
+                                      ImGuiInputTextFlags_EnterReturnsTrue) ||
+                button("next", right - 78, 137, 32, "\uE74B", "", false, "Next match"))
+                findNext(e);
+            if (button("closeFind", right - 42, 137, 32, "\uE711"))
+                findOpen = false;
+        }
+        auto palette = dark ? TextEditor::GetDarkPalette() : TextEditor::GetLightPalette();
+        palette[6] = dark ? rgb(0xd0a6fe) : rgb(0x75439a);
+        palette[0] = palette[7] = ink;
+        palette[1] = accent;
+        palette[3] = palette[4] = green;
+        palette[5] = ink;
+        palette[10] = palette[11] = palette[17] = muted;
+        palette[12] = bg;
+        palette[13] = ink;
+        palette[18] = palette[19] = panel;
+        palette[20] = 0;
+        e.SetPalette(palette);
+        ui::SetCursorScreenPos({left + 8, findOpen ? 180.f : 141.f});
+        ui::PushFont(mono);
+        e.Render(("##editor" + utf(d.path)).c_str(), {w - 15, H - (findOpen ? 215 : 176)}, false);
+        ui::PopFont();
+        if (e.IsTextChanged())
+            d.dirty = true;
+    }
+    void draw() {
+        auto &io = ui::GetIO();
+        W = io.DisplaySize.x;
+        H = io.DisplaySize.y;
+        if (W < 100 || H < 100)
+            return;
+        if (llm.busy && llm.poll(chats[chat].messages.back().content))
+            persist();
+        if (ui::IsKeyPressed(ImGuiKey_Escape)) {
+            if (findOpen)
+                findOpen = false;
+            else
+                llm.cancel();
+        }
+        if (io.KeyCtrl) {
+            if (ide && ui::IsKeyPressed(ImGuiKey_F, false))
+                findOpen = findFocus = true;
+            if (ui::IsKeyPressed(ImGuiKey_B, false))
+                sidebar = !sidebar;
+            if (ui::IsKeyPressed(ImGuiKey_N, false))
+                newChat();
+            if (ui::IsKeyPressed(ImGuiKey_O, false))
+                open(pick(win, false));
+            if (ui::IsKeyPressed(ImGuiKey_S, false) && ide && !docs.empty())
+                docs[active]->save(win);
+            if (ui::IsKeyPressed(ImGuiKey_1, false))
+                ide = false;
+            if (ui::IsKeyPressed(ImGuiKey_2, false))
+                ide = true;
+        }
+        theme();
+        ui::SetNextWindowPos({0, 0});
+        ui::SetNextWindowSize({W, H});
+        ui::Begin("Helix", nullptr,
+                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                      ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings);
+        dl = ui::GetWindowDrawList();
+        left = sidebar ? clamp(W * .197f, 213.f, 286.f) : 0;
+        header();
+        if (sidebar && left > 0) {
+            rect(0, 54, left, H - 84, panel);
+            rect(left - 1, 54, 1, H - 84, line);
+            if (ide)
+                explorer();
+            else
+                history();
+        }
+        if (ide) {
+            float r = sideChat ? clamp(chatWidth > 0 ? chatWidth : (W - left) * .34f, 314.f,
+                                       max(314.f, W - left - 350))
+                               : 0;
+            if (sideChat) {
+                ui::SetCursorScreenPos({W - r - 3, 54});
+                ui::InvisibleButton("split", {6, H - 84});
+                if (ui::IsItemActive())
+                    chatWidth = clamp(W - io.MousePos.x, 314.f, max(314.f, W - left - 350));
+                if (ui::IsItemHovered() || ui::IsItemActive())
+                    ui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+            }
+            editorView(W - r);
+            if (sideChat) {
+                rect(W - r, 54, 1, H - 84, line);
+                agent(W - r, r, true);
+            }
+        } else
+            agent(left, W - left, false);
+        modelMenu();
+        rect(0, H - 30, W, 30, panel);
+        rect(0, H - 30, W, 1, line);
+        dl->AddCircleFilled({18, H - 15}, 4, llm.loaded ? green : muted);
+        text(31, H - 24,
+             llm.busy     ? (llm.loaded ? "Generating" : "Loading model")
+             : llm.loaded ? "Local model ready"
+                          : "Local model idle",
+             muted, caption);
+        text(173, H - 24, "Basalt   /   32k context", muted, caption);
+        string stats = "Vulkan";
+        if (!llm.busy && llm.metrics.prompt_tokens) {
+            auto &m = llm.metrics;
+            stats = to_string(m.prompt_tokens) + " tokens     " +
+                    to_string(100 * m.reused_prompt_tokens / m.prompt_tokens) + "% cached";
+            if (m.tokens_per_sec)
+                stats += "     " + to_string(int(*m.tokens_per_sec)) + " tok/s";
+            if (m.ttft_first_visible_ms)
+                stats += "     " + to_string(int(*m.ttft_first_visible_ms)) + " ms TTFT";
+            if (m.vram_used_mib)
+                stats += "     " + to_string(*m.vram_used_mib) + " MiB";
+        }
+        if (ide && !docs.empty()) {
+            auto cursor = docs[active]->editor.GetCursorPosition();
+            stats = "Ln " + to_string(cursor.mLine + 1) + ", Col " + to_string(cursor.mColumn + 1) +
+                    "     UTF-8     " + stats;
+        }
+        text(W - width(caption, stats) - 18, H - 24, stats, muted, caption);
+        ui::End();
+    }
+};
+

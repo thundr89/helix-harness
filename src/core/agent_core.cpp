@@ -1,0 +1,292 @@
+#include "helix/agent_core.hpp"
+
+#include <chrono>
+
+namespace helix {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+std::string format_gemma4_assistant_with_call(const std::string& content, const ParsedToolCall& tc) {
+    // Re-serialize call in Gemma 4 syntax so warm prefix cache aligns with model output
+    std::string out = content;
+    out += "<|tool_call>call:" + tc.name + tc.arguments_json + "<tool_call|>";
+    return out;
+}
+
+}  // namespace
+
+AgentCore::AgentCore(ILlmBackend& backend,
+                     std::filesystem::path workspace_root,
+                     ProfileConfig profile)
+    : backend_(backend),
+      validator_(builtin_helix_tools()),
+      perm_(workspace_root, std::move(profile)),
+      read_tools_(perm_.workspace_root(), perm_.workspace_root() / ".helix_tool_logs"),
+      edit_tools_(perm_.workspace_root(), snapshots_),
+      shell_tools_(perm_.workspace_root(), perm_.workspace_root() / ".helix_tool_logs"),
+      trace_logger_(perm_.workspace_root() / ".helix_traces" / "session.jsonl"),
+      tool_schemas_(validator_.tool_schemas()) {
+    reset();
+}
+
+void AgentCore::reset() {
+    messages_.clear();
+    messages_.push_back(Message{Role::System, perm_.profile().system_prompt, {}, {}});
+    backend_.reset_session();
+}
+
+void AgentCore::set_profile(ProfileConfig profile) {
+    perm_ = PermissionManager(perm_.workspace_root(), std::move(profile));
+    reset();
+}
+
+void AgentCore::cancel_active() {
+    cancel_requested_.store(true, std::memory_order_release);
+    const RequestId id = active_req_id_.load(std::memory_order_acquire);
+    if (id != 0) {
+        backend_.cancel(id);
+    }
+}
+
+bool AgentCore::undo_last_turn(RollbackReport& report, std::string& err) {
+    return snapshots_.rollback_last(report, err);
+}
+
+std::optional<int64_t> AgentCore::measure_base_overhead(bool enable_thinking) const {
+    std::vector<Message> probe = {
+        {Role::System, perm_.profile().system_prompt, {}, {}},
+        {Role::User, "hi", {}, {}},
+    };
+    return backend_.count_tokens(probe, tool_schemas_, enable_thinking);
+}
+
+AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
+                                         const SamplingParams& base_sampling,
+                                         const ExecutionBudget& budget,
+                                         const AgentCallbacks& cb) {
+    AgentTurnResult result;
+    cancel_requested_.store(false, std::memory_order_release);
+    loop_guard_.reset_turn();
+    const auto t0 = Clock::now();
+
+    auto finalize_and_log = [&](AgentTurnResult r) -> AgentTurnResult {
+        TraceRecord tr;
+        tr.profile = perm_.profile().name;
+        tr.user_prompt = user_text;
+        tr.final_text = r.final_text;
+        tr.stop_reason = r.stop_reason;
+        tr.loop_reason = r.loop_reason;
+        tr.steps = r.steps_taken;
+        tr.tool_calls = r.tool_calls_executed;
+        tr.tx_id = r.tx_id;
+        tr.metrics = r.last_metrics;
+        std::string terr;
+        trace_logger_.log_turn(tr, terr);
+        return r;
+    };
+
+    messages_.push_back(Message{Role::User, user_text, {}, {}});
+
+    for (int step = 1; step <= budget.max_steps; ++step) {
+        if (cancel_requested_.load(std::memory_order_acquire)) {
+            result.stop_reason = "cancelled";
+            return finalize_and_log(std::move(result));
+        }
+        const double elapsed_s = std::chrono::duration<double>(Clock::now() - t0).count();
+        if (elapsed_s >= budget.max_wall_seconds) {
+            result.stop_reason = "budget_time";
+            return finalize_and_log(std::move(result));
+        }
+        if (result.total_generated_tokens >= budget.max_total_tokens) {
+            result.stop_reason = "budget_tokens";
+            return finalize_and_log(std::move(result));
+        }
+
+        const RequestId req_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
+        active_req_id_.store(req_id, std::memory_order_release);
+        loop_guard_.reset_stream();
+
+        std::string step_content;
+        std::vector<ParsedToolCall> step_calls;
+        bool step_cancelled = false;
+        std::string step_error;
+        std::string stream_loop_reason;
+        RequestMetrics met;
+
+        const BackendStatus st = backend_.generate_stream(
+            req_id,
+            messages_,
+            tool_schemas_,
+            base_sampling,
+            [&](const StreamEvent& ev) -> bool {
+                if (cancel_requested_.load(std::memory_order_acquire)) {
+                    return false;
+                }
+                switch (ev.kind) {
+                    case StreamEventKind::ReasoningDelta: {
+                        const auto lv = loop_guard_.feed_stream_text(ev.text);
+                        if (lv.triggered) {
+                            stream_loop_reason = lv.reason;
+                            if (cb.on_loop_detected) cb.on_loop_detected(lv.reason);
+                            return false;
+                        }
+                        if (cb.on_reasoning_delta) cb.on_reasoning_delta(ev.text);
+                        break;
+                    }
+                    case StreamEventKind::ContentDelta: {
+                        const auto lv = loop_guard_.feed_stream_text(ev.text);
+                        if (lv.triggered) {
+                            stream_loop_reason = lv.reason;
+                            if (cb.on_loop_detected) cb.on_loop_detected(lv.reason);
+                            return false;
+                        }
+                        step_content += ev.text;
+                        if (cb.on_content_delta) cb.on_content_delta(ev.text);
+                        break;
+                    }
+                    case StreamEventKind::ToolCallComplete:
+                        if (ev.tool_call.has_value()) {
+                            step_calls.push_back(*ev.tool_call);
+                            if (cb.on_tool_call) cb.on_tool_call(*ev.tool_call);
+                        }
+                        break;
+                    case StreamEventKind::Cancelled:
+                        step_cancelled = true;
+                        break;
+                    case StreamEventKind::Error:
+                        step_error = ev.error_message;
+                        break;
+                    case StreamEventKind::Finished:
+                        break;
+                }
+                return true;
+            },
+            &met);
+
+        active_req_id_.store(0, std::memory_order_release);
+        result.steps_taken = step;
+        result.total_generated_tokens += met.generated_tokens;
+        result.last_metrics = met;
+        if (cb.on_step_metrics) cb.on_step_metrics(step, met);
+
+        if (!st.ok || !step_error.empty()) {
+            result.ok = false;
+            result.stop_reason = "error";
+            result.error = !st.ok ? st.error : step_error;
+            return finalize_and_log(std::move(result));
+        }
+        if (!stream_loop_reason.empty()) {
+            result.ok = true;
+            result.stop_reason = "loop_guard";
+            result.loop_reason = stream_loop_reason;
+            result.final_text = step_content;
+            return finalize_and_log(std::move(result));
+        }
+        if (step_cancelled || cancel_requested_.load(std::memory_order_acquire)) {
+            result.ok = true;
+            result.stop_reason = "cancelled";
+            result.final_text = step_content;
+            return finalize_and_log(std::move(result));
+        }
+
+        // No tool calls -> final answer for this user turn
+        if (step_calls.empty()) {
+            messages_.push_back(Message{Role::Assistant, step_content, {}, {}});
+            result.ok = true;
+            result.stop_reason = "done";
+            result.final_text = step_content;
+            return finalize_and_log(std::move(result));
+        }
+
+        // Execute first tool call (parallel=false for strict determinism)
+        const ParsedToolCall& call = step_calls[0];
+        messages_.push_back(Message{Role::Assistant, format_gemma4_assistant_with_call(step_content, call), {}, {}});
+
+        ToolOutput tout;
+        std::string tool_loop_reason;
+        const ValidationResult vr = validator_.validate(call);
+        if (!vr.ok) {
+            tout = ToolOutput{false, "validation_error: " + vr.error, false, {}};
+        } else {
+            const PermissionResult pr = perm_.check_tool(call, vr.parsed_args);
+            bool allowed = (pr.decision == PermissionDecision::Allow);
+            if (pr.decision == PermissionDecision::RequireApproval) {
+                allowed = cb.on_approval_request ? cb.on_approval_request(call, pr) : false;
+            }
+
+            if (!allowed) {
+                tout = ToolOutput{false,
+                                  (pr.decision == PermissionDecision::Deny ? "permission_denied: " : "approval_rejected: ") + pr.reason,
+                                  false,
+                                  {}};
+            } else {
+                // State-aware LoopGuard check using current target file hash (if applicable)
+                std::string state_hash, dummy_bytes;
+                if (!pr.resolved_path.empty()) {
+                    SnapshotManager::hash_file_on_disk(pr.resolved_path, state_hash, dummy_bytes);
+                }
+                const auto tlv = loop_guard_.check_and_record_tool(call.name, call.arguments_json, state_hash);
+                if (tlv.triggered) {
+                    tool_loop_reason = tlv.reason;
+                    if (cb.on_loop_detected) cb.on_loop_detected(tlv.reason);
+                    tout = ToolOutput{false, "loop_guard_blocked: " + tlv.reason, false, {}};
+                } else if (call.name == "read_lines" || call.name == "search_code" || call.name == "list_dir") {
+                    const int limit = vr.matched_spec ? vr.matched_spec->output_token_limit : 1000;
+                    tout = read_tools_.execute(call, vr.parsed_args, pr.resolved_path, limit);
+                    ++result.tool_calls_executed;
+                } else if (call.name == "edit_block") {
+                    if (result.tx_id == 0) {
+                        result.tx_id = snapshots_.begin_transaction("turn_" + std::to_string(req_id));
+                    }
+                    const int limit = vr.matched_spec ? vr.matched_spec->output_token_limit : 500;
+                    tout = edit_tools_.execute_edit_block(result.tx_id, vr.parsed_args, pr.resolved_path, limit);
+                    if (tout.ok) {
+                        ++result.tool_calls_executed;
+                        std::string post_hash, post_bytes;
+                        if (SnapshotManager::hash_file_on_disk(pr.resolved_path, post_hash, post_bytes)) {
+                            const auto osc = loop_guard_.record_file_hash(pr.resolved_path, post_hash);
+                            if (osc.triggered) {
+                                tool_loop_reason = osc.reason;
+                                if (cb.on_loop_detected) cb.on_loop_detected(osc.reason);
+                            }
+                        }
+                    }
+                } else if (call.name == "run_cmd" || call.name == "helix_action") {
+                    const int limit = vr.matched_spec ? vr.matched_spec->output_token_limit : 1500;
+                    const ShellExecResult sr = (call.name == "run_cmd")
+                                                   ? shell_tools_.execute_run_cmd(call.call_id, vr.parsed_args, limit)
+                                                   : shell_tools_.execute_helix_action(call.call_id, vr.parsed_args, limit);
+                    tout = sr.tool_output;
+                    ++result.tool_calls_executed;
+                    if (sr.exit_code == 0 && !sr.timed_out) {
+                        loop_guard_.clear_cmd_error();
+                    } else if (!sr.error_signature.empty()) {
+                        const auto clv = loop_guard_.record_cmd_error(sr.error_signature);
+                        if (clv.triggered) {
+                            tool_loop_reason = clv.reason;
+                            if (cb.on_loop_detected) cb.on_loop_detected(clv.reason);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (cb.on_tool_result) cb.on_tool_result(call, tout);
+        messages_.push_back(Message{Role::Tool, tout.content, call.call_id, call.name});
+
+        if (!tool_loop_reason.empty()) {
+            result.ok = true;
+            result.stop_reason = "loop_guard";
+            result.loop_reason = tool_loop_reason;
+            return finalize_and_log(std::move(result));
+        }
+    }
+
+    result.ok = true;
+    result.stop_reason = "budget_steps";
+    return finalize_and_log(std::move(result));
+}
+
+}  // namespace helix

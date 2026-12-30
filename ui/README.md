@@ -103,7 +103,9 @@ Az Explorer fejlécén az **Új fájl** és **Új mappa** ikon a kijelölt köny
 
 A Windows, a két Program Files könyvtár, a Users és az AppData csak olvasható, akkor is, ha valamelyik alkönyvtáruk a megnyitott projekt. Az IDE a munkaterületen kívüli fájlokat az engedélyezett ideiglenes tárhely kivételével csak olvasásra nyitja meg. A HELIX saját beállításait és előzményeit továbbra is az alkalmazás kezeli a saját LocalAppData könyvtárában.
 
-Az agent a modellhívás előtt szűrt eszközlistát kap. A fájlművelet előtt a HELIX ellenőrzi a konkrét útvonalat is. Az agent a munkaterület és az abszolút útvonallal megadott ideiglenes tárhely fájljaihoz fér hozzá. Csak olvasható workspace esetén szerkesztőeszközt sem kap. Ilyenkor a naplók a `%TEMP%\HelixSandbox` alatt különülnek el. A shell és a build parancsok az agentből nem indíthatók. A szabályok a HELIX műveleteire vonatkoznak, a Windows jogosultságait nem módosítják.
+Az agent a modellhívás előtt szűrt eszközlistát kap. A fájlművelet előtt a HELIX ellenőrzi a konkrét útvonalat is. Az agent a munkaterület és az abszolút útvonallal megadott ideiglenes tárhely fájljaihoz fér hozzá. Csak olvasható workspace esetén szerkesztőeszközt sem kap. Ilyenkor a naplók a `%TEMP%\HelixSandbox` alatt különülnek el. Windows alatt írható projektben a run_cmd egyetlen cmd.exe parancssort, a helix_action CMake Release konfigurálást és fordítást indít (build vagy check), a test utána CTestet is futtat. Mindegyik külön jóváhagyást igényel. A Stop a teljes folyamatfát leállítja. A buildhez telepített CMake, Visual Studio x64 MSVC, NMake és Windows SDK szükséges.
+
+Az AppContainer minden hívásnál friss, ideiglenes másolatot kap. A Git-adatok, a build mappa, a fájlrendszeri átirányítások és egyes ismert titokfájlok kimaradnak. A másolat további érzékeny adatokat tartalmazhat. A forráskorlát 40 000 bejegyzés és 512 MiB. A futtató 32 folyamatot, 4 GiB memóriát és 1 MiB összesített kimenetet enged. A build eredménye és a fájlmódosítások nem kerülnek vissza a projektbe. A teljes CUDA build külön ellenőrzést igényel. A szabályok a HELIX műveleteire vonatkoznak, a Windows jogosultságait nem módosítják.
 
 ## Skillek
 

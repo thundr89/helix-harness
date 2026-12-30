@@ -1,42 +1,30 @@
 #pragma once
-
 #include "helix/read_tools.hpp"
-#include "helix/tool_schema.hpp"
-
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <string>
 
 namespace helix {
-
 struct ShellExecResult {
-    bool launched = false;
-    bool timed_out = false;
+    bool launched = false, timed_out = false, cancelled = false;
     int exit_code = -1;
-    std::string raw_output;
-    std::string error_signature;  // normalized first error line when exit_code != 0
+    std::string raw_output, error_signature;
     ToolOutput tool_output;
 };
 
 class ShellTools {
-public:
-    ShellTools(std::filesystem::path workspace_root, std::filesystem::path log_dir);
+  public:
+    using Clock = std::chrono::steady_clock;
+    explicit ShellTools(std::filesystem::path workspace) : root_(std::move(workspace)) {}
+    static bool available(const std::filesystem::path &workspace, bool build);
+    // Validation is shared by the approval gate and the process launcher.
+    static std::string invalid(const std::string &tool, const JsonValue &args);
+    ShellExecResult execute(const std::string &tool, const JsonValue &args, int token_limit,
+                            const std::atomic<bool> &cancel,
+                            Clock::time_point deadline = Clock::time_point::max()) const;
 
-    ShellExecResult execute_run_cmd(const std::string& call_id,
-                                    const JsonValue& parsed_args,
-                                    int output_token_limit) const;
-
-    ShellExecResult execute_helix_action(const std::string& call_id,
-                                         const JsonValue& parsed_args,
-                                         int output_token_limit) const;
-
-private:
-    std::filesystem::path workspace_root_;
-    std::filesystem::path log_dir_;
-
-    ShellExecResult run_process(const std::string& call_id,
-                                const std::string& cmd,
-                                int timeout_s,
-                                int output_token_limit) const;
+  private:
+    std::filesystem::path root_;
 };
-
-}  // namespace helix
+} // namespace helix

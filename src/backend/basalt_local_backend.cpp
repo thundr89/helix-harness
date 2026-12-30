@@ -85,6 +85,43 @@ struct BasaltLocalBackend::Impl {
     int32_t im_end_id = -1;
     std::optional<RequestMetrics> last_m;
 
+    mutable std::mutex telem_mu;
+    EngineTelemetry telem;
+
+    void refresh_session_telemetry(basalt::model::ModelSession& sess) {
+        int64_t kv_b = 0, kv_unmapped_b = 0;
+        for (const auto& c : sess.kv_by_card()) kv_b += static_cast<int64_t>(c.bytes);
+        for (const auto& c : sess.kv_unmapped_by_card()) kv_unmapped_b += static_cast<int64_t>(c.bytes);
+        const std::string pool_line = sess.kv_pool_line();
+
+        int64_t map_tot = 0;
+        std::vector<uint8_t> homes;
+        std::vector<uint32_t> routed;
+        bool is_exp = sess.expert_map(map_tot, homes, routed);
+        if (!is_exp) {
+            sess.weight_map(map_tot, homes, routed);
+        }
+
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+
+        std::lock_guard<std::mutex> tlk(telem_mu);
+        telem.kv_vram_mib = kv_b / (1024LL * 1024LL);
+        telem.kv_unmapped_mib = kv_unmapped_b / (1024LL * 1024LL);
+        telem.kv_pool_line = pool_line;
+        telem.context_used = static_cast<int64_t>(session_tokens.size());
+        if (total_b > 0) {
+            telem.vram_free_mib = static_cast<int64_t>(free_b / (1024ULL * 1024ULL));
+            telem.vram_total_mib = static_cast<int64_t>(total_b / (1024ULL * 1024ULL));
+            telem.vram_used_mib = telem.vram_total_mib - telem.vram_free_mib;
+        }
+        if (!homes.empty()) {
+            telem.map_total_bytes = map_tot;
+            telem.map_is_experts = is_exp;
+            telem.map_homes = std::move(homes);
+        }
+    }
+
     bool save_checkpoint(basalt::model::ModelSession& sess, const std::vector<int32_t>& prompt_tokens, size_t cp_pos) {
         if (sess.running_bytes() == 0 || cp_pos == 0 || cp_pos > prompt_tokens.size()) return false;
         basalt::core::RunningState rs;
@@ -334,6 +371,17 @@ BackendStatus BasaltLocalBackend::load_model(const ModelConfig& cfg) {
     impl_->session_tokens.clear();
     impl_->checkpoints.clear();
     impl_->loaded = true;
+    {
+        std::lock_guard<std::mutex> tlk(impl_->telem_mu);
+        impl_->telem = EngineTelemetry{};
+        impl_->telem.loaded = true;
+        impl_->telem.arch = arch;
+        impl_->telem.gpu_name = prop.name;
+        impl_->telem.kv_format = lreq.kv;
+        impl_->telem.context_capacity = impl_->context_capacity;
+        impl_->telem.spec_window = impl_->started.sessions[0]->max_window();
+    }
+    impl_->refresh_session_telemetry(*impl_->started.sessions[0]);
     return BackendStatus::success();
 }
 
@@ -350,6 +398,10 @@ void BasaltLocalBackend::unload_model() {
     impl_->session_tokens.clear();
     impl_->checkpoints.clear();
     impl_->loaded = false;
+    {
+        std::lock_guard<std::mutex> tlk(impl_->telem_mu);
+        impl_->telem = EngineTelemetry{};
+    }
 }
 
 bool BasaltLocalBackend::is_loaded() const {
@@ -364,6 +416,7 @@ void BasaltLocalBackend::reset_session() {
     if (impl_->loaded && !impl_->started.sessions.empty()) {
         impl_->started.sessions[0]->prefill_from(0, false);
         impl_->started.sessions[0]->between_requests();
+        impl_->refresh_session_telemetry(*impl_->started.sessions[0]);
     }
 }
 
@@ -420,6 +473,18 @@ void BasaltLocalBackend::cancel(RequestId request_id) {
 std::optional<RequestMetrics> BasaltLocalBackend::last_metrics() const {
     std::lock_guard<std::mutex> lk(impl_->op_mu);
     return impl_->last_m;
+}
+
+std::optional<EngineTelemetry> BasaltLocalBackend::get_telemetry() const {
+    std::lock_guard<std::mutex> tlk(impl_->telem_mu);
+    EngineTelemetry out = impl_->telem;
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+        out.vram_free_mib = static_cast<int64_t>(free_b / (1024ULL * 1024ULL));
+        out.vram_total_mib = static_cast<int64_t>(total_b / (1024ULL * 1024ULL));
+        out.vram_used_mib = out.vram_total_mib - out.vram_free_mib;
+    }
+    return out;
 }
 
 BackendStatus BasaltLocalBackend::generate_stream(RequestId request_id,
@@ -507,6 +572,12 @@ BackendStatus BasaltLocalBackend::generate_stream(RequestId request_id,
     }
 
     if (!cancelled && n_pre > reuse) {
+        const auto t_pre0 = Clock::now();
+        {
+            std::lock_guard<std::mutex> tlk(impl_->telem_mu);
+            impl_->telem.is_prefilling = true;
+            impl_->telem.is_decoding = false;
+        }
         // Chunk prefill into ~512-token slices so cancel() is responsive between chunks
         constexpr size_t kSlice = 512;
         size_t done = reuse;
@@ -538,6 +609,10 @@ BackendStatus BasaltLocalBackend::generate_stream(RequestId request_id,
                 sess.end_prompt();
                 sess.between_requests();
                 impl_->session_tokens.clear();
+                {
+                    std::lock_guard<std::mutex> tlk(impl_->telem_mu);
+                    impl_->telem.is_prefilling = false;
+                }
                 emit_terminal(StreamEventKind::Error, "error", "prefill_chunk failed: " + r.message);
                 return BackendStatus::fail("prefill_chunk failed: " + r.message);
             }
@@ -546,8 +621,18 @@ BackendStatus BasaltLocalBackend::generate_stream(RequestId request_id,
             if (target_cp_pos != 0 && done == target_cp_pos) {
                 impl_->save_checkpoint(sess, prompt_tokens, target_cp_pos);
             }
+            const double pre_ms = elapsed_ms(t_pre0);
+            if (pre_ms > 0.0) {
+                std::lock_guard<std::mutex> tlk(impl_->telem_mu);
+                impl_->telem.context_used = pos;
+                impl_->telem.live_prefill_tps = static_cast<double>(done - reuse) * 1000.0 / pre_ms;
+            }
         }
         sess.end_prompt();
+        {
+            std::lock_guard<std::mutex> tlk(impl_->telem_mu);
+            impl_->telem.is_prefilling = false;
+        }
 
         // Update session_tokens to what was actually committed during prefill
         impl_->session_tokens.assign(prompt_tokens.begin(), prompt_tokens.begin() + static_cast<ptrdiff_t>(done));
@@ -645,6 +730,17 @@ BackendStatus BasaltLocalBackend::generate_stream(RequestId request_id,
     const auto t_gen0 = Clock::now();
     std::optional<double> last_tok_after_cancel_ms;
     bool stop_hit = false;
+    int64_t req_drafts_offered = 0;
+    int64_t req_drafts_accepted = 0;
+    int64_t req_draft_windows = 0;
+    {
+        std::lock_guard<std::mutex> tlk(impl_->telem_mu);
+        impl_->telem.is_prefilling = false;
+        impl_->telem.is_decoding = true;
+        impl_->telem.drafts_offered = 0;
+        impl_->telem.drafts_accepted = 0;
+        impl_->telem.avg_draft_len = 0.0;
+    }
 
     auto process_generated_token = [&](int32_t tok) -> bool {
         if (impl_->is_cancelled(request_id)) {
@@ -803,10 +899,26 @@ BackendStatus BasaltLocalBackend::generate_stream(RequestId request_id,
         if (T > 1 && kept > 0) {
             basalt::model::ModelSession* sptr = &sess;
             sess.decode_kept(&sptr, &kept, 1);
+            req_drafts_offered += (T - 1);
+            req_drafts_accepted += std::max(0, kept - 1);
+            ++req_draft_windows;
         }
         pos += kept;
         if (kept > 0) {
             next_tok = rows[static_cast<size_t>(kept - 1)];
+        }
+        {
+            const double cur_ms = elapsed_ms(t_gen0);
+            std::lock_guard<std::mutex> tlk(impl_->telem_mu);
+            impl_->telem.context_used = pos;
+            if (m.generated_tokens > 0 && cur_ms > 0.0) {
+                impl_->telem.live_decode_tps = static_cast<double>(m.generated_tokens) * 1000.0 / cur_ms;
+            }
+            impl_->telem.drafts_offered = req_drafts_offered;
+            impl_->telem.drafts_accepted = req_drafts_accepted;
+            if (req_draft_windows > 0) {
+                impl_->telem.avg_draft_len = static_cast<double>(req_drafts_offered) / static_cast<double>(req_draft_windows);
+            }
         }
     }
 
@@ -834,6 +946,14 @@ BackendStatus BasaltLocalBackend::generate_stream(RequestId request_id,
     if (m.generated_tokens > 0 && gen_ms > 0.0) {
         m.tokens_per_sec = static_cast<double>(m.generated_tokens) * 1000.0 / gen_ms;
     }
+
+    {
+        std::lock_guard<std::mutex> tlk(impl_->telem_mu);
+        impl_->telem.is_prefilling = false;
+        impl_->telem.is_decoding = false;
+        if (m.tokens_per_sec.has_value()) impl_->telem.live_decode_tps = *m.tokens_per_sec;
+    }
+    impl_->refresh_session_telemetry(sess);
 
     if (cancelled) {
         m.cancel_to_last_token_ms = last_tok_after_cancel_ms.value_or(0.0);

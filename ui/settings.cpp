@@ -255,12 +255,13 @@ void View::settingsPanel() {
             ui::TextWrapped("%s", utf(guardrails::sandbox()).c_str());
             ui::Separator();
             ui::TextWrapped("The agent can inspect the workspace and temporary files. "
-                            "Shell commands and build actions are disabled. Skills cannot override these rules.");
+                            "Shell and CMake actions require approval every time. They run in a disposable AppContainer copy without network capabilities. Skills cannot grant permission.");
             break;
         case Page::General:
             ui::Checkbox("Dark theme", &p.dark);
             ui::Checkbox("Show workspace sidebar", &p.sidebar);
             ui::Checkbox("Show performance metrics", &p.showMetrics);
+            ui::Checkbox("Show Basalt monitor panel", &p.showMonitor);
             ui::Spacing();
             overlayMenu();
             refreshOverlay = false;

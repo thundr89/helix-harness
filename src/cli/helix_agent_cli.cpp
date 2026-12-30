@@ -53,18 +53,18 @@ bool run_1a_unit_tests(const std::filesystem::path& ws) {
         auto pr = pm.check_tool(tc, vr.parsed_args);
         check("write outside workspace denied", vr.ok && pr.decision == helix::PermissionDecision::Deny);
     }
-    // 3. run_cmd blocked by Guardrails
+    // 3. run_cmd requires approval
     {
         helix::ParsedToolCall tc{"u4", "run_cmd", R"({"cmd":"echo hi"})"};
         auto vr = val.validate(tc);
         auto pr = pm.check_tool(tc, vr.parsed_args);
-        check("run_cmd blocked by Guardrails", vr.ok && pr.decision == helix::PermissionDecision::Deny);
+        check("run_cmd requires approval", vr.ok && pr.decision == helix::PermissionDecision::RequireApproval);
     }
     // 4. Guardrails supersede profile permissions
     {
         helix::ParsedToolCall tc1{"u5", "helix_action", R"({"action":"build"})"};
         auto vr1 = val.validate(tc1);
-        check("helix_action build denied", pm.check_tool(tc1, vr1.parsed_args).decision == helix::PermissionDecision::Deny);
+        check("helix_action build gated", pm.check_tool(tc1, vr1.parsed_args).decision == (helix::ShellTools::available(ws,true) ? helix::PermissionDecision::RequireApproval : helix::PermissionDecision::Deny));
 
         helix::ParsedToolCall tc2{"u6", "helix_action", R"({"action":"clean"})"};
         auto vr2 = val.validate(tc2);
@@ -244,11 +244,12 @@ bool run_1c_unit_tests(const std::filesystem::path& ws) {
 
     // 5. ShellTools execution
     {
-        helix::ShellTools st(ws, ws / ".helix_tool_logs");
+        helix::ShellTools st(ws / ".helix_tool_logs");
         helix::JsonValue args;
         std::string jerr;
         helix::parse_json_strict(R"({"cmd":"echo helix_shell_1c_ok","timeout_s":10})", args, jerr);
-        auto res = st.execute_run_cmd("sh_u1", args, 1500);
+        std::atomic<bool> stop{false};
+        auto res = st.execute("run_cmd", args, 1500, stop);
         check("ShellTools run_cmd works",
               res.launched && !res.timed_out && res.exit_code == 0 &&
                   res.tool_output.content.find("helix_shell_1c_ok") != std::string::npos);
@@ -461,6 +462,7 @@ int run_interactive(const std::string& model_path, const std::filesystem::path& 
         std::printf("\n>> %s %s\n", tc.name.c_str(), tc.arguments_json.c_str());
     };
     cb.on_tool_result = [](const helix::ParsedToolCall& tc, const helix::ToolOutput& out) {
+        if (tc.name == "run_cmd" || tc.name == "helix_action") std::puts(out.content.c_str());
         std::printf("<< %s (ok=%d, %zu bytes%s)\n",
                     tc.name.c_str(), out.ok ? 1 : 0, out.content.size(),
                     out.truncated ? ", truncated" : "");
@@ -472,7 +474,7 @@ int run_interactive(const std::string& model_path, const std::filesystem::path& 
         std::fflush(stdout);
         std::string ans;
         if (!std::getline(std::cin, ans)) return false;
-        return !ans.empty() && (ans[0] == 'y' || ans[0] == 'Y');
+        return ans == "y" || ans == "Y";
     };
 
     std::string line;

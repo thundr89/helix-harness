@@ -5,6 +5,9 @@
 #include "preferences.hpp"
 #include <TextEditor.h>
 #include <condition_variable>
+#include <chrono>
+#include <ctime>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -146,6 +149,94 @@ struct Runtime {
     fs::path workspace;
     string activeProfile = "HELIX-Engine";
 
+    // Live Basalt monitor telemetry & history
+    struct RequestRecord {
+        string timeStr;
+        string mode;
+        int64_t promptTok = 0;
+        int64_t cachedTok = 0;
+        int64_t genTok = 0;
+        double tps = 0.0;
+        double ttftMs = 0.0;
+        double totalMs = 0.0;
+    };
+    mutex monitorMu;
+    EngineTelemetry telemetry{};
+    deque<float> decodeHist;
+    deque<float> prefillHist;
+    deque<RequestRecord> recentRequests;
+    deque<string> logLines;
+    chrono::steady_clock::time_point lastTelemPoll{};
+
+    static string nowClock() {
+        time_t t = time(nullptr);
+        tm lt{};
+        localtime_s(&lt, &t);
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%02d:%02d:%02d", lt.tm_hour, lt.tm_min, lt.tm_sec);
+        return buf;
+    }
+
+    void pushLog(const string &msg) {
+        lock_guard lk(monitorMu);
+        logLines.push_back("[" + nowClock() + "] " + msg);
+        while (logLines.size() > 128)
+            logLines.pop_front();
+    }
+
+    void recordRequest(const string &mode, const RequestMetrics &m) {
+        if (m.prompt_tokens <= 0 && m.generated_tokens <= 0)
+            return;
+        RequestRecord rec;
+        rec.timeStr = nowClock();
+        rec.mode = mode;
+        rec.promptTok = m.prompt_tokens;
+        rec.cachedTok = m.reused_prompt_tokens;
+        rec.genTok = m.generated_tokens;
+        rec.tps = m.tokens_per_sec.value_or(0.0);
+        rec.ttftMs = m.ttft_first_visible_ms.value_or(m.ttft_first_generated_ms.value_or(0.0));
+        rec.totalMs = m.total_ms.value_or(0.0);
+        lock_guard lk(monitorMu);
+        recentRequests.push_front(rec);
+        while (recentRequests.size() > 32)
+            recentRequests.pop_back();
+        if (rec.tps > 0.0) {
+            decodeHist.push_back(float(rec.tps));
+            while (decodeHist.size() > 60)
+                decodeHist.pop_front();
+        }
+    }
+
+    void pollTelemetry(bool force = false) {
+        auto now = chrono::steady_clock::now();
+        if (!force && lastTelemPoll.time_since_epoch().count() != 0 &&
+            chrono::duration_cast<chrono::milliseconds>(now - lastTelemPoll).count() < 250)
+            return;
+        lastTelemPoll = now;
+        if (!loaded || !engine) {
+            lock_guard lk(monitorMu);
+            telemetry.loaded = false;
+            telemetry.is_prefilling = false;
+            telemetry.is_decoding = false;
+            return;
+        }
+        auto t = engine->get_telemetry();
+        if (!t)
+            return;
+        lock_guard lk(monitorMu);
+        telemetry = *t;
+        if (t->is_decoding && t->live_decode_tps > 0.0) {
+            decodeHist.push_back(float(t->live_decode_tps));
+            while (decodeHist.size() > 60)
+                decodeHist.pop_front();
+        }
+        if (t->is_prefilling && t->live_prefill_tps > 0.0) {
+            prefillHist.push_back(float(t->live_prefill_tps));
+            while (prefillHist.size() > 60)
+                prefillHist.pop_front();
+        }
+    }
+
     // Thread-safe tool approval handshake between worker thread and ImGui UI thread
     mutex approvalMu;
     condition_variable approvalCv;
@@ -220,20 +311,30 @@ struct Runtime {
         agent.reset();
         engine.reset();
         metrics = {};
+        {
+            lock_guard lk(monitorMu);
+            telemetry = EngineTelemetry{};
+        }
+        pushLog("Model unloaded.");
     }
 
     void ensureLoaded(const fs::path &ws, const string &profileName) {
         if (!loaded) {
             const auto &backend = request.provider();
+            pushLog("Loading model: " + shortName(fromUtf(request.model().model)) + " (" + backend.name + ")");
             engine = backend.create();
             ModelConfig cfg = backend.configuration(request.model());
             auto r = engine->load_model(cfg);
-            if (!r.ok)
+            if (!r.ok) {
+                pushLog("Load failed: " + r.error);
                 throw runtime_error(r.error);
+            }
             workspace = ws;
             activeProfile = profileName;
             agent = make_unique<AgentCore>(*engine, ws, get_builtin_profile(profileName));
             loaded = true;
+            pollTelemetry(true);
+            pushLog("Model ready (ctx=" + to_string(engine->get_context_capacity()) + ")");
         } else if (!agent || workspace != ws) {
             workspace = ws;
             activeProfile = profileName;
@@ -272,27 +373,35 @@ struct Runtime {
                         pending += s;
                     };
                     cb.on_tool_call = [this](const ParsedToolCall &tc) {
+                        pushLog("tool_call: " + tc.name + " " + tc.arguments_json);
                         lock_guard lock(gate);
                         pending += "\n> " + tc.name + " " + tc.arguments_json + "\n";
                     };
                     cb.on_tool_result = [this](const ParsedToolCall &tc, const ToolOutput &out) {
                         if (tc.name == "edit_block" && out.ok)
                             filesChanged = true;
+                        pushLog("tool_result: " + tc.name + (out.ok ? " ok " : " err ") +
+                                to_string(out.content.size()) + "B");
                         lock_guard lock(gate);
                         pending += "< " + tc.name + (out.ok ? " [ok, " : " [err, ") +
                                    to_string(out.content.size()) + "B" +
                                    (out.truncated ? ", trunc" : "") + "]\n";
+                        if (tc.name == "run_cmd" || tc.name == "helix_action")
+                            pending += out.content + "\n";
                     };
                     cb.on_loop_detected = [this](const string &reason) {
+                        pushLog("loop_guard: " + reason);
                         lock_guard lock(gate);
                         pending += "\n[LoopGuard stopped: " + reason + "]\n";
                     };
-                    cb.on_step_metrics = [this](int /*step*/, const RequestMetrics &m) {
+                    cb.on_step_metrics = [this](int step, const RequestMetrics &m) {
+                        recordRequest("agent#" + to_string(step), m);
                         lock_guard lock(gate);
                         metrics = m;
                     };
                     cb.on_approval_request = [this](const ParsedToolCall &tc, const PermissionResult &pr) -> bool {
                         unique_lock lk(approvalMu);
+                        if (stop.load()) return false;
                         approvalTool = tc.name;
                         approvalArgs = tc.arguments_json;
                         approvalReason = pr.reason;
@@ -360,6 +469,8 @@ struct Runtime {
                         &metrics);
                     if (!r.ok)
                         error = r.error;
+                    else
+                        recordRequest("chat", metrics);
                 }
             } catch (const exception &e) {
                 error = e.what();

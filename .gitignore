@@ -3,6 +3,7 @@
 /ui/build/
 /out/
 /.vs/
+/.worktrees/
 
 # Python virtual environments
 /.venv/

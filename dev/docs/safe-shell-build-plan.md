@@ -29,6 +29,10 @@ Az Agent Windowból és a CLI-ből lehessen diagnosztikai parancsot futtatni, CM
 - Elutasítás, hiányzó jóváhagyó, időtúllépés, Stop, nagy kimenet, hibás parancs és utána új sikeres futás. A többi üzemmód, az Artifact, a Git és a Guardrails tesztjei továbbra is fussanak.
 - A Windows ACL-ek más programok által már megadott jogait az AppContainer nem vonja vissza. A sandbox nem virtuális gép. A teljes CUDA-projekt fordíthatóságát a kis mintán túl külön kell igazolni.
 
+## Megvalósítási döntés
+
+A Ninja a tesztgépen nem tudott névvel ellátott csatornát nyitni az AppContainerben. A megvalósítás az MSVC mellé telepített NMake-et használja. A CMake próbafordításai is Release módban futnak, így a Debug PDB-kiszolgáló nem szükséges. A build és a check egyaránt konfigurál és fordít, a test ezt követően az összes regisztrált tesztet futtatja. A target csak a fordításra vonatkozik.
+
 ## Windows referenciák
 
 - [AppContainer isolation](https://learn.microsoft.com/en-us/windows/win32/secauthz/appcontainer-isolation)

@@ -43,7 +43,7 @@ void View::archiveRows(const fs::path &archive, const wstring &parent, int level
         auto key = make_pair(archive, path.native());
         const bool open = tools.expanded.contains(key);
         float y = 158.f + row++ * 29 - ui::GetScrollY();
-        if (y > 126 && y < H - 28) {
+        if (y > 126 && y < bodyH - 28) {
             auto label = utf(path);
             if (hit("member" + utf(archive) + "|" + label, 7, y, left - 21, 28, label.c_str())) {
                 if (entry.folder) {

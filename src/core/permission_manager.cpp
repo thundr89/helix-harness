@@ -1,6 +1,7 @@
 #include "helix/guardrails.hpp"
 #include "helix/permission_manager.hpp"
 
+#include "helix/shell_tools.hpp"
 #include <algorithm>
 
 namespace helix {
@@ -109,9 +110,30 @@ PermissionResult PermissionManager::check_tool(const ParsedToolCall& call, const
         return res;
     }
 
-    // Neither approval nor a profile confines a child process to writable roots.
     if (call.name == "run_cmd" || call.name == "helix_action") {
-        res.reason = "Guardrails: unsandboxed command execution is disabled";
+        res.decision = PermissionDecision::Deny;
+        const bool build = call.name == "helix_action";
+        res.reason = ShellTools::invalid(call.name, parsed_args);
+        if (!res.reason.empty()) return res;
+        if (!ShellTools::available(workspace_root_, build)) {
+            res.reason = "Guardrails: isolated tool unavailable for this workspace";
+            return res;
+        }
+        auto operation = parsed_args.get(build ? "action" : "cmd")->s;
+        if (build) {
+            const auto& allowed = profile_.allowed_helix_actions;
+            if (std::find(allowed.begin(), allowed.end(), operation) == allowed.end()) {
+                res.reason = "Build action disabled by profile";
+                return res;
+            }
+            if (auto target = parsed_args.get("target")) operation += " " + target->s;
+        }
+        auto timeout = parsed_args.get("timeout_s");
+        operation += "\n\nTime limit up to " + std::to_string(build ? 180 : timeout ? timeout->i : 60) + " seconds";
+        const auto root = workspace_root_.u8string();
+        res.decision = PermissionDecision::RequireApproval;
+        res.reason = "Temporary AppContainer copy. Project code may run. Changes discarded.\n" +
+            std::string(root.begin(), root.end()) + "\n\n" + (build ? "CMake Release / " : "cmd.exe /d /s /c ") + operation;
         return res;
     }
 

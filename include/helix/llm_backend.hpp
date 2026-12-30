@@ -115,6 +115,33 @@ struct RequestMetrics {
     int64_t grammar_drafts_pruned = 0;
 };
 
+/// Live engine snapshot for the native Basalt monitor drawer (thread-safe to poll during generation).
+struct EngineTelemetry {
+    bool loaded = false;
+    bool is_prefilling = false;
+    bool is_decoding = false;
+    std::string arch;
+    std::string gpu_name;
+    std::string kv_format;
+    std::string kv_pool_line;
+    int64_t context_capacity = 0;
+    int64_t context_used = 0;
+    int64_t vram_used_mib = 0;
+    int64_t vram_free_mib = 0;
+    int64_t vram_total_mib = 0;
+    int64_t kv_vram_mib = 0;
+    int64_t kv_unmapped_mib = 0;
+    int spec_window = 0;
+    int64_t drafts_offered = 0;
+    int64_t drafts_accepted = 0;
+    double avg_draft_len = 0.0;
+    double live_decode_tps = 0.0;
+    double live_prefill_tps = 0.0;
+    int64_t map_total_bytes = 0;
+    bool map_is_experts = false;
+    std::vector<uint8_t> map_homes;  // 0=GPU/VRAM, 1=Peer, 2=RAM, 3=File
+};
+
 struct BackendStatus {
     bool ok = true;
     std::string error;
@@ -156,6 +183,9 @@ public:
 
     // Latest metrics snapshot
     virtual std::optional<RequestMetrics> last_metrics() const = 0;
+
+    /// Optional live engine telemetry snapshot (safe to poll from UI thread).
+    virtual std::optional<EngineTelemetry> get_telemetry() const { return std::nullopt; }
 };
 
 }  // namespace helix

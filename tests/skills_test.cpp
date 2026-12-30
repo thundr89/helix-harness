@@ -8,6 +8,7 @@ using namespace helix;
 namespace fs = std::filesystem;
 struct Probe : ILlmBackend {
     int calls = 0;
+    bool request = false;
     int64_t capacity = 32768;
     bool marker = false;
     bool edit = false, shell = false;
@@ -34,7 +35,11 @@ struct Probe : ILlmBackend {
         for (auto &m : messages)
             if (m.content.find("fixture-marker") != std::string::npos)
                 marker = true;
-        emit({id, StreamEventKind::ContentDelta, "OK"});
+        if (request) {
+            request = false;
+            emit({id, StreamEventKind::ToolCallComplete, {},
+                  ParsedToolCall{"probe", "run_cmd", R"({"cmd":"echo approved-test"})"}});
+        } else emit({id, StreamEventKind::ContentDelta, "OK"});
         return {};
     }
     void cancel(RequestId) override {}
@@ -92,8 +97,28 @@ int main() {
 #ifdef _WIN32
     {
         Probe backend;
+        AgentCore agent(backend, ws, get_builtin_profile("General"));
+        AgentCallbacks cb;
+        int approvals = 0;
+        bool success = false;
+        cb.on_approval_request = [&](const auto&, const PermissionResult& p) {
+            ++approvals;
+            return approvals == 1 && p.reason.find("echo approved-test") != std::string::npos;
+        };
+        cb.on_tool_result = [&](const auto&, const ToolOutput& o) {
+            success = o.ok && o.content.find("approved-test") != std::string::npos;
+        };
+        backend.request = true;
+        check(agent.run_user_turn("approve", {}, {}, cb).ok && backend.shell && success && approvals == 1,
+              "approved command");
+        backend.request = true;
+        check(agent.run_user_turn("deny", {}, {}, cb).ok && !success && approvals == 2,
+              "approval not reused");
+        backend.request = true;
+        check(agent.run_user_turn("no callback", {}, {}, {}).tool_calls_executed == 0 && !backend.shell,
+              "missing approval");
         AgentCore locked(backend, fs::temp_directory_path().root_path(), {});
-        check(locked.run_user_turn("test", {}, {}, {}).ok && !backend.shell && !backend.edit,
+        check(locked.run_user_turn("test", {}, {}, cb).ok && !backend.shell && !backend.edit,
               "preflight read-only tools");
     }
 #endif

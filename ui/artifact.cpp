@@ -286,8 +286,8 @@ void View::artifactText(const string &s, float w) {
 
 void View::artifactPanel(float x, float w) {
     auto &a = artifact;
-    rect(x, 54, w, H - 84, panel);
-    rect(x, 54, 1, H - 84, line);
+    rect(x, 54, w, bodyH - 84, panel);
+    rect(x, 54, 1, bodyH - 84, line);
     rect(x + 1, 104, w - 1, 1, line);
     text(x + 18, 71, a.title.empty() ? "Artifact" : a.title, ink, bold, w - 183);
     if (button("openArt", W - 164, 63, 34, "\uE8E5", "", false, "Open Markdown or image")) {
@@ -308,7 +308,7 @@ void View::artifactPanel(float x, float w) {
         return;
     }
     if (a.title.empty()) {
-        float cx = x + w / 2, cy = H * .44f;
+        float cx = x + w / 2, cy = bodyH * .44f;
         const string label = "Preview an artifact";
         text(cx - width(heading, label) / 2, cy - 50, label, ink, heading);
         string sub = "Open Markdown or an image from this workspace.";
@@ -326,7 +326,7 @@ void View::artifactPanel(float x, float w) {
     if (a.standalone() && a.pictures[0].texture) {
         auto &pic = a.pictures[0];
         text(x + 18, 118, to_string(pic.width) + " × " + to_string(pic.height), muted, caption, w - 182);
-        const float current = a.zoom > 0 ? a.zoom : min({1.f, (w - 48) / pic.width, (H - 203) / pic.height});
+        const float current = a.zoom > 0 ? a.zoom : min({1.f, (w - 48) / pic.width, (bodyH - 203) / pic.height});
         ui::SetCursorScreenPos({W - 158, 112});
         ui::PushFont(caption);
         if (ui::SmallButton("Fit")) {
@@ -345,10 +345,10 @@ void View::artifactPanel(float x, float w) {
         ui::PopFont();
         top += 36;
     }
-    rect(x + 1, top, w - 1, H - 30 - top, bg);
+    rect(x + 1, top, w - 1, bodyH - 30 - top, bg);
     ui::SetCursorScreenPos({x + 18, top + 12});
     ui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {6, 6});
-    ui::BeginChild("artifactBody", {w - 26, H - top - 52}, ImGuiChildFlags_None,
+    ui::BeginChild("artifactBody", {w - 26, bodyH - top - 52}, ImGuiChildFlags_None,
                    a.standalone() ? ImGuiWindowFlags_HorizontalScrollbar : ImGuiWindowFlags_None);
     if (a.resetScroll) {
         ui::SetScrollX(0);
@@ -422,11 +422,11 @@ void View::artifactPanel(float x, float w) {
                 }
                 float factor = min(1.f, content / pic.width);
                 if (a.standalone())
-                    factor = a.zoom > 0 ? a.zoom : min(factor, (H - top - 62) / pic.height);
+                    factor = a.zoom > 0 ? a.zoom : min(factor, (bodyH - top - 62) / pic.height);
                 float iw = pic.width * factor, ih = pic.height * factor;
                 ui::SetCursorPosX(max(0.f, (content - iw) * .5f));
                 if (a.standalone())
-                    ui::SetCursorPosY(max(0.f, (H - top - 62 - ih) * .5f));
+                    ui::SetCursorPosY(max(0.f, (bodyH - top - 62 - ih) * .5f));
                 ui::Image(pic.texture->id, {iw, ih});
                 if (!s.empty())
                     wrapped(s, caption, muted, content);

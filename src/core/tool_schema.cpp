@@ -416,7 +416,7 @@ std::vector<ToolSpec> builtin_helix_tools() {
         },
         ToolSpec{
             "run_cmd",
-            "Run a workspace shell command (requires approval, output filtered).",
+            "Run one Windows cmd.exe line in a disposable workspace copy. Requires approval.",
             1500,
             {
                 {"cmd", ParamType::String, true, true, std::nullopt, std::nullopt, {}, "Command line"},
@@ -425,10 +425,10 @@ std::vector<ToolSpec> builtin_helix_tools() {
         },
         ToolSpec{
             "helix_action",
-            "Run a pre-approved HELIX build/test/check action from the active profile.",
+            "Configure and build a temporary CMake Release copy. test also runs CTest. Requires approval.",
             2000,
             {
-                {"action", ParamType::String, true, true, std::nullopt, std::nullopt, {"build", "test", "check", "clean"}, "Action name"},
+                {"action", ParamType::String, true, true, std::nullopt, std::nullopt, {"build", "test", "check"}, "Action name"},
                 {"target", ParamType::String, false, false, std::nullopt, std::nullopt, {}, "Optional build/test target"},
             },
         },

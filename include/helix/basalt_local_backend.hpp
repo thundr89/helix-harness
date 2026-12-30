@@ -36,6 +36,7 @@ public:
     void cancel(RequestId request_id) override;
 
     std::optional<RequestMetrics> last_metrics() const override;
+    std::optional<EngineTelemetry> get_telemetry() const override;
 
     /// Helper for 0B token-ID parity verification against Basalt's Python server.
     bool encode_prompt_tokens(const std::vector<Message>& messages,

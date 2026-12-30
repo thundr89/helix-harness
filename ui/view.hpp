@@ -4,6 +4,7 @@
 #include "state.hpp"
 #include "artifact.hpp"
 #include "workspace_tools.hpp"
+#include "monitor.hpp"
 #include <imgui_stdlib.h>
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -15,7 +16,9 @@ struct View : State {
     ImFont *body, *bold, *caption, *title, *icon, *mono;
     ImDrawList *dl;
     C bg, panel, ink, muted, line, hover, accent, tint, card, green;
-    float W, H, left;
+    float W, H, bodyH = 0, left;
+    float monitorH = 268.f;
+    int monitorTab = 0;
     bool focus = false, scroll = false;
     string filter;
     Artifact artifact;
@@ -229,22 +232,27 @@ struct View : State {
             ui::Text("Tool approval required: %s", tool.c_str());
             ui::PopFont();
             ui::Spacing();
-            ui::TextDisabled("%s", reason.c_str());
-            ui::Spacing();
+            if (!llm.hasApprovalPending()) ui::CloseCurrentPopup();
+            auto display = ui::GetIO().DisplaySize;
+            ui::BeginChild("approval-details", {std::min(600.f, display.x * .8f),
+                                                std::min(260.f, display.y * .45f)});
             ui::PushFont(mono);
-            ui::PushTextWrapPos(520.f);
-            ui::TextUnformatted(args.c_str());
+            ui::PushTextWrapPos(0.f);
+            ui::TextUnformatted(reason.c_str());
+            if (tool != "run_cmd" && tool != "helix_action")
+                ui::TextUnformatted(args.c_str());
             ui::PopTextWrapPos();
             ui::PopFont();
+            ui::EndChild();
             ui::Spacing();
             ui::Separator();
             ui::Spacing();
-            if (ui::Button("Approve", {110, 32})) {
+            if (ui::Button("Approve once", {136, 32})) {
                 llm.respondApproval(true);
                 ui::CloseCurrentPopup();
             }
             ui::SameLine();
-            if (ui::Button("Deny", {110, 32})) {
+            if (ui::Button("Deny", {110, 32}) || ui::IsKeyPressed(ImGuiKey_Escape)) {
                 llm.respondApproval(false);
                 ui::CloseCurrentPopup();
             }
@@ -465,7 +473,7 @@ struct View : State {
         text(22, top - 29, "Recent chats", muted, bold);
         ui::SetCursorScreenPos({9, top});
         ui::PushID(utf(root).c_str());
-        ui::BeginChild("history", {left - 18, H - top - 100});
+        ui::BeginChild("history", {left - 18, max(40.f, bodyH - top - 100)});
         dl = ui::GetWindowDrawList();
         int rows = 0, del = -1;
         for (int i = 0; i < int(chats.size()); ++i) {
@@ -501,10 +509,10 @@ struct View : State {
             chat = 0;
             persist();
         }
-        rect(16, H - 98, left - 32, 1, line);
-        if (button("local", 13, H - 82, left - 26, "\uE7F4", "Local workspace", false, "Model settings"))
+        rect(16, bodyH - 98, left - 32, 1, line);
+        if (button("local", 13, bodyH - 82, left - 26, "\uE7F4", "Local workspace", false, "Model settings"))
             showSettings(Page::Backend);
-        text(48, H - 51, utf(root), muted, caption, left - 56);
+        text(48, bodyH - 51, utf(root), muted, caption, left - 56);
     }
     void attachDoc() {
         if (docs.empty())
@@ -593,9 +601,9 @@ struct View : State {
         float w = min(764.f, area - (compact ? 30 : 64)), x = l + (area - w) * .5f;
         bool empty = c.messages.empty();
         float h = compact ? 155.f : 152.f;
-        float y = empty && !compact ? (H - 40) * .5f - 3 : H - h - 51;
+        float y = empty && !compact ? (bodyH - 40) * .5f - 3 : bodyH - h - 51;
         if (empty) {
-            float mid = l + area * .5f, base = compact ? H * .37f : y - 105;
+            float mid = l + area * .5f, base = compact ? bodyH * .37f : y - 105;
             mark(mid, base - 64, compact ? 24.f : 32.f);
             string s = compact ? "Ask about your code" : "What are we building?";
             ImFont *f = compact ? bold : title;
@@ -688,7 +696,7 @@ struct View : State {
                 ui::SetScrollFromPosY(7.f + (row - 1) * 29.f, .2f);
                 tools.reveal.clear();
             }
-            if (y > 126 && y < H - 28) {
+            if (y > 126 && y < bodyH - 28) {
                 bool selected = file ? !docs.empty() && docs[active]->path == f : selectedFolder == f;
                 if (hit(utf(f), 7, y, left - 21, 28, "", !selected)) {
                     selectedFolder = file ? f.parent_path() : f;
@@ -750,7 +758,7 @@ struct View : State {
             showGit();
         ui::SetCursorScreenPos({0, 151});
         ui::PushID(utf(root).c_str());
-        ui::BeginChild("tree", {left - 1, H - 181});
+        ui::BeginChild("tree", {left - 1, max(40.f, bodyH - 181)});
         dl = ui::GetWindowDrawList();
         int row = 0;
         files(root, 0, row);
@@ -763,7 +771,7 @@ struct View : State {
     void editorView(float right) {
         float w = right - left;
         if (docs.empty()) {
-            if (button("open", left + w / 2 - 70, H * .48f, 140, "\uE8E5", "Open file", true))
+            if (button("open", left + w / 2 - 70, bodyH * .48f, 140, "\uE8E5", "Open file", true))
                 openLocal(pick(win));
             return;
         }
@@ -844,10 +852,231 @@ struct View : State {
         e.SetPalette(palette);
         ui::SetCursorScreenPos({left + 8, findOpen ? 180.f : 141.f});
         ui::PushFont(editorFonts[fontSize - 14]);
-        e.Render(("##editor" + utf(d.path)).c_str(), {w - 15, H - (findOpen ? 215 : 176)}, false);
+        e.Render(("##editor" + utf(d.path)).c_str(), {w - 15, max(40.f, bodyH - (findOpen ? 215 : 176))}, false);
         ui::PopFont();
         if (!d.archived && e.IsTextChanged())
             d.dirty = true;
+    }
+    void drawMonitor(float topY, float h) {
+        rect(0, topY, W, h, panel);
+        rect(0, topY, W, 1, line);
+
+        // Snapshot telemetry & history under monitorMu
+        EngineTelemetry t{};
+        deque<float> decH, preH;
+        deque<Runtime::RequestRecord> reqs;
+        deque<string> logs;
+        {
+            lock_guard lk(llm.monitorMu);
+            t = llm.telemetry;
+            decH = llm.decodeHist;
+            preH = llm.prefillHist;
+            reqs = llm.recentRequests;
+            logs = llm.logLines;
+        }
+        RequestMetrics lm{};
+        {
+            lock_guard lk(llm.gate);
+            lm = llm.metrics;
+        }
+
+        const float pad = 12.f;
+        const float heroH = clamp(h * 0.42f, 88.f, 118.f);
+        const float cardGap = 10.f;
+        const float colW = max(120.f, (W - pad * 2 - cardGap * 2) / 3.f);
+        const float hy = topY + 8.f;
+
+        const C vramCol = green;
+        const C peerCol = rgb(dark ? 0x66d4e4 : 0x0e9aa7);
+        const C ramCol = rgb(dark ? 0xf2b866 : 0xd9822b);
+        const C fileCol = rgb(dark ? 0x565966 : 0xb8bcc8);
+        const C decFill = dark ? IM_COL32(183, 166, 255, 42) : IM_COL32(101, 70, 204, 34);
+        const C preFill = dark ? IM_COL32(98, 218, 180, 42) : IM_COL32(22, 133, 99, 34);
+
+        // --- Hero Card 1: Decode ---
+        {
+            const float cx = pad;
+            rect(cx, hy, colW, heroH, card, 8);
+            rect(cx, hy, colW, heroH, line, 8, true);
+            text(cx + 10, hy + 6, "DECODE", muted, caption);
+            const double curDec = t.live_decode_tps > 0.0 ? t.live_decode_tps : lm.tokens_per_sec.value_or(0.0);
+            char valBuf[48];
+            if (curDec > 0.0) std::snprintf(valBuf, sizeof(valBuf), "%.1f tok/s", curDec);
+            else std::snprintf(valBuf, sizeof(valBuf), "-");
+            text(cx + 10, hy + 23, valBuf, t.is_decoding ? accent : ink, bold);
+            if (t.drafts_offered > 0) {
+                char subBuf[64];
+                const int accPct = int(100.0 * double(t.drafts_accepted) / double(t.drafts_offered));
+                std::snprintf(subBuf, sizeof(subBuf), "acc %d%%  dl %.1f", accPct, t.avg_draft_len);
+                text(cx + colW - width(caption, subBuf) - 10, hy + 6, subBuf, muted, caption);
+            }
+            drawSparkline(dl, cx + 10, hy + 46, colW - 20, heroH - 54, decH, accent, decFill, line);
+        }
+
+        // --- Hero Card 2: Prefill ---
+        {
+            const float cx = pad + colW + cardGap;
+            rect(cx, hy, colW, heroH, card, 8);
+            rect(cx, hy, colW, heroH, line, 8, true);
+            text(cx + 10, hy + 6, "PREFILL", muted, caption);
+            char valBuf[48];
+            if (t.live_prefill_tps > 0.0) std::snprintf(valBuf, sizeof(valBuf), "%.0f tok/s", t.live_prefill_tps);
+            else std::snprintf(valBuf, sizeof(valBuf), "-");
+            text(cx + 10, hy + 23, valBuf, t.is_prefilling ? green : ink, bold);
+            if (lm.prompt_tokens > 0) {
+                char subBuf[64];
+                const int hitPct = int(100.0 * double(lm.reused_prompt_tokens) / double(lm.prompt_tokens));
+                std::snprintf(subBuf, sizeof(subBuf), "%s tok  %d%% hit", fmtTokK(lm.prompt_tokens).c_str(), hitPct);
+                text(cx + colW - width(caption, subBuf) - 10, hy + 6, subBuf, muted, caption);
+            }
+            drawSparkline(dl, cx + 10, hy + 46, colW - 20, heroH - 54, preH, green, preFill, line);
+        }
+
+        // --- Hero Card 3: Weights / Experts Map ---
+        {
+            const float cx = pad + (colW + cardGap) * 2.f;
+            rect(cx, hy, colW, heroH, card, 8);
+            rect(cx, hy, colW, heroH, line, 8, true);
+            text(cx + 10, hy + 6, t.map_is_experts ? "EXPERTS" : "WEIGHTS", muted, caption);
+            const string totalStr = t.loaded ? fmtBytesGib(t.map_total_bytes) : "Not loaded";
+            text(cx + 10, hy + 23, totalStr, ink, bold, colW - 140);
+            // Legend (top-right)
+            float lx = cx + colW - 10;
+            auto drawLeg = [&](const char *lbl, C col) {
+                const float tw = width(caption, lbl);
+                lx -= tw;
+                text(lx, hy + 6, lbl, muted, caption);
+                lx -= 12;
+                dl->AddCircleFilled({lx + 4, hy + 14}, 3.5f, col);
+                lx -= 8;
+            };
+            drawLeg("File", fileCol);
+            drawLeg("RAM", ramCol);
+            drawLeg("VRAM", vramCol);
+            drawWeightMap(dl, cx + 10, hy + 46, colW - 20, heroH - 54,
+                          t.map_homes, vramCol, peerCol, ramCol, fileCol, hover);
+        }
+
+        // --- Detail Tabs Bar ---
+        const float tabY = hy + heroH + 6.f;
+        const char *tabNames[] = {"Stats", "Hardware", "Requests", "Logs"};
+        float tx = pad;
+        for (int i = 0; i < 4; ++i) {
+            const float tw = width(caption, tabNames[i]) + 22.f;
+            const bool sel = (monitorTab == i);
+            if (hit("monTab" + to_string(i), tx, tabY, tw, 24, "", !sel))
+                monitorTab = i;
+            if (sel) {
+                rect(tx, tabY, tw, 24, tint, 6);
+                rect(tx + 4, tabY + 22, tw - 8, 2, accent);
+            }
+            text(tx + 11, tabY + 4, tabNames[i], sel ? accent : muted, sel ? bold : caption);
+            tx += tw + 6.f;
+        }
+        if (t.loaded) {
+            string meta = t.arch + "  ·  KV " + t.kv_format + "  ·  spec " + to_string(t.spec_window);
+            text(W - width(caption, meta) - pad, tabY + 4, meta, muted, caption);
+        }
+        rect(pad, tabY + 26, W - pad * 2, 1, line);
+
+        // --- Tab Body ---
+        const float bodyY = tabY + 30.f;
+        const float bodyAreaH = max(24.f, (topY + h) - bodyY - 4.f);
+        ui::SetCursorScreenPos({pad, bodyY});
+        ui::BeginChild("monBody", {W - pad * 2, bodyAreaH}, ImGuiChildFlags_None);
+        ui::PushFont(caption);
+
+        if (monitorTab == 0) {
+            // Stats: Context segmented bar + Drafter & Timing summary
+            const int64_t nCtx = t.context_capacity > 0 ? t.context_capacity : model().context;
+            const int64_t usedCtx = t.context_used > 0 ? t.context_used : (lm.prompt_tokens + lm.generated_tokens);
+            const int ctxPct = nCtx > 0 ? int(100.0 * double(usedCtx) / double(nCtx)) : 0;
+            ui::Text("Context: %s / %s (%d%%)", fmtTokK(usedCtx).c_str(), fmtTokK(nCtx).c_str(), ctxPct);
+            const ImVec2 barPos = ui::GetCursorScreenPos();
+            const float barW = ui::GetContentRegionAvail().x;
+            auto *cdl = ui::GetWindowDrawList();
+            cdl->AddRectFilled(barPos, {barPos.x + barW, barPos.y + 8.f}, hover, 4.f);
+            if (nCtx > 0 && usedCtx > 0) {
+                const float cachedF = clamp(float(lm.reused_prompt_tokens) / float(nCtx), 0.f, 1.f);
+                const float readF = clamp(float(max<int64_t>(0, lm.prompt_tokens - lm.reused_prompt_tokens)) / float(nCtx), 0.f, 1.f - cachedF);
+                const float genF = clamp(float(lm.generated_tokens) / float(nCtx), 0.f, 1.f - cachedF - readF);
+                float bx = barPos.x;
+                if (cachedF > 0) { cdl->AddRectFilled({bx, barPos.y}, {bx + barW * cachedF, barPos.y + 8.f}, green, 3.f); bx += barW * cachedF; }
+                if (readF > 0)   { cdl->AddRectFilled({bx, barPos.y}, {bx + barW * readF, barPos.y + 8.f}, ramCol, 3.f); bx += barW * readF; }
+                if (genF > 0)    { cdl->AddRectFilled({bx, barPos.y}, {bx + barW * genF, barPos.y + 8.f}, accent, 3.f); }
+            }
+            ui::Dummy({barW, 12.f});
+            const int hitPct = lm.prompt_tokens > 0 ? int(100.0 * double(lm.reused_prompt_tokens) / double(lm.prompt_tokens)) : 0;
+            ui::TextDisabled("Prompt: %lld tok  |  Cached: %lld (%d%%)  |  Generated: %lld (think %lld / vis %lld)  |  TTFT: %.0f ms  |  Total: %.0f ms",
+                             (long long)lm.prompt_tokens, (long long)lm.reused_prompt_tokens, hitPct,
+                             (long long)lm.generated_tokens, (long long)lm.reasoning_tokens, (long long)lm.visible_tokens,
+                             lm.ttft_first_visible_ms.value_or(lm.ttft_first_generated_ms.value_or(0.0)),
+                             lm.total_ms.value_or(0.0));
+            if (t.drafts_offered > 0) {
+                const double acc = 100.0 * double(t.drafts_accepted) / double(t.drafts_offered);
+                ui::TextDisabled("Speculative drafter: %.1f%% accepted (%lld / %lld)  |  Avg draft len: %.2f  |  Window cap: %d",
+                                 acc, (long long)t.drafts_accepted, (long long)t.drafts_offered, t.avg_draft_len, t.spec_window);
+            } else {
+                ui::TextDisabled("Speculative drafter: window cap %d (awaiting decode)", t.spec_window);
+            }
+        } else if (monitorTab == 1) {
+            // Hardware: GPU, VRAM bar, KV pool
+            ui::Text("GPU: %s", t.gpu_name.empty() ? "Not loaded (idle)" : t.gpu_name.c_str());
+            if (t.vram_total_mib > 0) {
+                const float frac = clamp(float(t.vram_used_mib) / float(t.vram_total_mib), 0.f, 1.f);
+                ui::Text("VRAM: %lld / %lld MiB used  (%lld MiB free  |  KV cache: %lld MiB)",
+                         (long long)t.vram_used_mib, (long long)t.vram_total_mib,
+                         (long long)t.vram_free_mib, (long long)t.kv_vram_mib);
+                const ImVec2 bp = ui::GetCursorScreenPos();
+                const float bw = ui::GetContentRegionAvail().x;
+                auto *cdl = ui::GetWindowDrawList();
+                cdl->AddRectFilled(bp, {bp.x + bw, bp.y + 8.f}, hover, 4.f);
+                cdl->AddRectFilled(bp, {bp.x + bw * frac, bp.y + 8.f}, frac > 0.90f ? rgb(0xd9534f) : green, 4.f);
+                ui::Dummy({bw, 12.f});
+            }
+            if (!t.kv_pool_line.empty())
+                ui::TextDisabled("KV Pool: %s", t.kv_pool_line.c_str());
+        } else if (monitorTab == 2) {
+            // Requests table
+            if (reqs.empty()) {
+                ui::TextDisabled("No completed requests yet in this session.");
+            } else if (ui::BeginTable("monReqs", 7, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
+                ui::TableSetupColumn("Time", ImGuiTableColumnFlags_WidthFixed, 68.f);
+                ui::TableSetupColumn("Mode", ImGuiTableColumnFlags_WidthFixed, 76.f);
+                ui::TableSetupColumn("Prompt");
+                ui::TableSetupColumn("Cache Hit");
+                ui::TableSetupColumn("Output");
+                ui::TableSetupColumn("Speed");
+                ui::TableSetupColumn("TTFT / Total");
+                ui::TableHeadersRow();
+                for (const auto &r : reqs) {
+                    ui::TableNextRow();
+                    ui::TableSetColumnIndex(0); ui::TextUnformatted(r.timeStr.c_str());
+                    ui::TableSetColumnIndex(1); ui::TextUnformatted(r.mode.c_str());
+                    ui::TableSetColumnIndex(2); ui::Text("%lld", (long long)r.promptTok);
+                    const int hp = r.promptTok > 0 ? int(100.0 * double(r.cachedTok) / double(r.promptTok)) : 0;
+                    ui::TableSetColumnIndex(3); ui::Text("%d%%", hp);
+                    ui::TableSetColumnIndex(4); ui::Text("%lld", (long long)r.genTok);
+                    ui::TableSetColumnIndex(5); ui::Text("%.1f tok/s", r.tps);
+                    ui::TableSetColumnIndex(6); ui::Text("%.0f ms / %.2f s", r.ttftMs, r.totalMs / 1000.0);
+                }
+                ui::EndTable();
+            }
+        } else {
+            // Logs
+            ui::PushFont(mono);
+            if (logs.empty()) {
+                ui::TextDisabled("No engine events logged yet.");
+            } else {
+                for (auto it = logs.rbegin(); it != logs.rend(); ++it)
+                    ui::TextUnformatted(it->c_str());
+            }
+            ui::PopFont();
+        }
+
+        ui::PopFont();
+        ui::EndChild();
+        dl = ui::GetWindowDrawList();
     }
     void draw() {
         auto &io = ui::GetIO();
@@ -856,9 +1085,13 @@ struct View : State {
         if (W < 100 || H < 100)
             return;
         pollTools();
+        if (showMonitor)
+            llm.pollTelemetry();
         if (llm.busy && llm.poll(chats[chat].messages.back().content)) {
             if (llm.filesChanged.exchange(false))
                 reloadCleanDocs();
+            if (showMonitor)
+                llm.pollTelemetry(true);
             persist();
         }
         if (llm.filesChanged.exchange(false))
@@ -899,11 +1132,13 @@ struct View : State {
                   ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                       ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings);
         dl = ui::GetWindowDrawList();
+        const float activeMonH = showMonitor ? clamp(monitorH, 190.f, max(200.f, H * 0.52f)) : 0.f;
+        bodyH = H - activeMonH;
         left = sidebar ? clamp(W * .197f, 213.f, 286.f) : 0;
         header();
         if (sidebar && left > 0) {
-            rect(0, 54, left, H - 84, panel);
-            rect(left - 1, 54, 1, H - 84, line);
+            rect(0, 54, left, bodyH - 84, panel);
+            rect(left - 1, 54, 1, bodyH - 84, line);
             if (ide)
                 explorer();
             else
@@ -916,7 +1151,7 @@ struct View : State {
                                : 0;
             if (sideChat) {
                 ui::SetCursorScreenPos({W - r - 3, 54});
-                ui::InvisibleButton("split", {6, H - 84});
+                ui::InvisibleButton("split", {6, bodyH - 84});
                 if (ui::IsItemActive())
                     chatWidth = clamp(W - io.MousePos.x, 314.f, max(314.f, W - left - 350));
                 if (ui::IsItemHovered() || ui::IsItemActive())
@@ -924,7 +1159,7 @@ struct View : State {
             }
             editorView(W - r);
             if (sideChat) {
-                rect(W - r, 54, 1, H - 84, line);
+                rect(W - r, 54, 1, bodyH - 84, line);
                 agent(W - r, r, true);
             }
         } else if (artifact.visible) {
@@ -932,7 +1167,7 @@ struct View : State {
             float pane = clamp(artifact.width > 0 ? artifact.width : available * .52f,
                                330.f, max(330.f, available - 310.f));
             ui::SetCursorScreenPos({W - pane - 3, 54});
-            ui::InvisibleButton("artifactSplit", {6, H - 84});
+            ui::InvisibleButton("artifactSplit", {6, bodyH - 84});
             if (ui::IsItemActive()) artifact.width = clamp(W - ui::GetIO().MousePos.x, 330.f, max(330.f, available - 310.f));
             if (ui::IsItemHovered() || ui::IsItemActive())
                 ui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
@@ -941,6 +1176,16 @@ struct View : State {
         } else
             agent(left, W - left, false);
         gitPanel();
+        if (showMonitor && activeMonH > 0.f) {
+            const float monTop = bodyH - 30.f;
+            ui::SetCursorScreenPos({0, monTop - 3.f});
+            ui::InvisibleButton("monSplit", {W, 6.f});
+            if (ui::IsItemActive())
+                monitorH = clamp(H - io.MousePos.y - 30.f, 190.f, max(200.f, H * 0.52f));
+            if (ui::IsItemHovered() || ui::IsItemActive())
+                ui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+            drawMonitor(monTop, activeMonH);
+        }
         settingsPanel();
         approvalModal();
         rect(0, H - 30, W, 30, panel);
@@ -971,7 +1216,16 @@ struct View : State {
             stats = "Ln " + to_string(cursor.mLine + 1) + ", Col " + to_string(cursor.mColumn + 1) +
                     "     UTF-8     " + stats;
         }
-        text(W - width(caption, stats) - 18, H - 24, stats, muted, caption);
+        text(W - width(caption, stats) - 44, H - 24, stats, muted, caption);
+        if (hit("toggleMonitor", W - 34, H - 27, 26, 24,
+                showMonitor ? "Hide Basalt monitor" : "Show Basalt monitor")) {
+            showMonitor = !showMonitor;
+            if (showMonitor)
+                llm.pollTelemetry(true);
+            if (!llm.busy)
+                persist();
+        }
+        text(W - 28, H - 22, showMonitor ? "\uE70D" : "\uE70E", showMonitor ? accent : muted, icon);
         ui::End();
     }
 };

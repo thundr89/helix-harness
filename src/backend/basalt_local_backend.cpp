@@ -1,6 +1,7 @@
 #include "helix/basalt_local_backend.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/kv_floor.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -73,9 +74,66 @@ struct BasaltLocalBackend::Impl {
     size_t n_vocab = 0;
     std::unique_ptr<IModelDialect> dialect;
 
+    struct PrefixCheckpoint {
+        std::vector<int32_t> tokens;
+        std::vector<uint8_t> bytes;
+    };
+
     std::unordered_set<int32_t> stop_ids;
     std::vector<int32_t> session_tokens;
+    std::vector<PrefixCheckpoint> checkpoints;
+    int32_t im_end_id = -1;
     std::optional<RequestMetrics> last_m;
+
+    bool save_checkpoint(basalt::model::ModelSession& sess, const std::vector<int32_t>& prompt_tokens, size_t cp_pos) {
+        if (sess.running_bytes() == 0 || cp_pos == 0 || cp_pos > prompt_tokens.size()) return false;
+        basalt::core::RunningState rs;
+        if (!sess.running_state(static_cast<int64_t>(cp_pos), /*save=*/true, rs).ok()) return false;
+        const size_t total = rs.bytes();
+        if (total == 0) return false;
+        std::vector<uint8_t> buf(total);
+        if (!rs.head.empty()) std::memcpy(buf.data(), rs.head.data(), rs.head.size());
+        std::string cerr;
+        if (!basalt::core::running_copy_out(rs, buf.data(), cerr)) return false;
+
+        // Replace existing checkpoint at same length or keep at most 4 (drop oldest)
+        for (auto& cp : checkpoints) {
+            if (cp.tokens.size() == cp_pos) {
+                cp.tokens.assign(prompt_tokens.begin(), prompt_tokens.begin() + static_cast<ptrdiff_t>(cp_pos));
+                cp.bytes = std::move(buf);
+                return true;
+            }
+        }
+        if (checkpoints.size() >= 4) checkpoints.erase(checkpoints.begin());
+        PrefixCheckpoint cp;
+        cp.tokens.assign(prompt_tokens.begin(), prompt_tokens.begin() + static_cast<ptrdiff_t>(cp_pos));
+        cp.bytes = std::move(buf);
+        checkpoints.push_back(std::move(cp));
+        return true;
+    }
+
+    size_t try_restore_checkpoint(basalt::model::ModelSession& sess,
+                                  const std::vector<int32_t>& prompt_tokens,
+                                  size_t max_reuse) {
+        const PrefixCheckpoint* best = nullptr;
+        for (const auto& cp : checkpoints) {
+            if (cp.tokens.empty() || cp.tokens.size() > max_reuse) continue;
+            if (best && cp.tokens.size() <= best->tokens.size()) continue;
+            if (std::equal(cp.tokens.begin(), cp.tokens.end(), prompt_tokens.begin())) {
+                best = &cp;
+            }
+        }
+        if (!best) return 0;
+        const int64_t pos = static_cast<int64_t>(best->tokens.size());
+        if (!sess.running_restore_begin(pos).ok()) return 0;
+        basalt::core::RunningState rs;
+        if (!sess.running_state(pos, /*save=*/false, rs).ok()) return 0;
+        if (rs.bytes() != best->bytes.size()) return 0;
+        std::string cerr;
+        if (!basalt::core::running_copy_in(rs, best->bytes.data(), cerr)) return 0;
+        if (!sess.running_restored(pos, best->bytes.data()).ok()) return 0;
+        return best->tokens.size();
+    }
 
     bool is_cancelled(RequestId id) const {
         return cancelled_req_id.load(std::memory_order_acquire) == id;
@@ -133,7 +191,16 @@ struct BasaltLocalBackend::Impl {
         };
         const auto tn = adapter->token_names();
         for (const std::string& s : tn.eos) add_stop_str(s);
-        for (const char* extra : {"<turn|>", "<eos>", "<|tool_response>"}) add_stop_str(extra);
+        for (const char* extra : {"<turn|>", "<eos>", "<|tool_response>", "<|im_end|>", "<|endoftext|>"}) add_stop_str(extra);
+
+        im_end_id = -1;
+        {
+            std::vector<int32_t> ids;
+            std::string e;
+            if (tokenizer.encode("<|im_end|>", /*parse_special=*/true, {}, {}, ids, e) && ids.size() == 1) {
+                im_end_id = ids[0];
+            }
+        }
 
         // Build PackVocab for Basalt grammar::Guard
         n_vocab = tokenizer.vocab_size();
@@ -166,10 +233,12 @@ BackendStatus BasaltLocalBackend::load_model(const ModelConfig& cfg) {
         if (!impl_->started.sessions.empty()) {
             impl_->started.sessions[0]->end_serving();
         }
-        impl_->started = {};
+        impl_->started.sessions.clear();
+        impl_->started.model.reset();
         impl_->model_file = basalt::core::ModelFile();
         impl_->adapter = nullptr;
         impl_->session_tokens.clear();
+        impl_->checkpoints.clear();
         impl_->loaded = false;
     }
 
@@ -201,10 +270,12 @@ BackendStatus BasaltLocalBackend::load_model(const ModelConfig& cfg) {
 
     // Select dialect by architecture
     const std::string arch = impl_->adapter->arch();
+    const bool is_qwen35 = (arch == "qwen35" || arch == "qwen35moe");
     if (arch == "gemma4") {
         impl_->dialect = std::make_unique<Gemma4Dialect>();
+    } else if (is_qwen35) {
+        impl_->dialect = std::make_unique<Qwen35Dialect>();
     } else {
-        // Fallback to Gemma4Dialect for now until additional dialects are added
         impl_->dialect = std::make_unique<Gemma4Dialect>();
     }
 
@@ -222,7 +293,10 @@ BackendStatus BasaltLocalBackend::load_model(const ModelConfig& cfg) {
     lreq.paths = {cfg.model_path};
     lreq.max_context = cfg.max_context;
     lreq.sessions = 1;
-    lreq.kv = cfg.kv_format;
+    // Qwen 3.5 supports int8/fp16/nvfp4 KV (not fp8); map default fp8 -> int8 automatically.
+    lreq.kv = (is_qwen35 && (cfg.kv_format.empty() || cfg.kv_format == "fp8"))
+                  ? std::string("int8")
+                  : cfg.kv_format;
     lreq.kv_floor = cfg.kv_pool_full ? basalt::core::kKvFloorFull : 0;
     lreq.vram_reserve_mib = cfg.vram_reserve_mib;
     lreq.vram_reserve_given = true;
@@ -258,6 +332,7 @@ BackendStatus BasaltLocalBackend::load_model(const ModelConfig& cfg) {
                                   ? impl_->started.model->context()
                                   : cfg.max_context;
     impl_->session_tokens.clear();
+    impl_->checkpoints.clear();
     impl_->loaded = true;
     return BackendStatus::success();
 }
@@ -268,10 +343,12 @@ void BasaltLocalBackend::unload_model() {
     if (!impl_->started.sessions.empty()) {
         impl_->started.sessions[0]->end_serving();
     }
-    impl_->started = {};
+    impl_->started.sessions.clear();
+    impl_->started.model.reset();
     impl_->model_file = basalt::core::ModelFile();
     impl_->adapter = nullptr;
     impl_->session_tokens.clear();
+    impl_->checkpoints.clear();
     impl_->loaded = false;
 }
 
@@ -283,6 +360,7 @@ bool BasaltLocalBackend::is_loaded() const {
 void BasaltLocalBackend::reset_session() {
     std::lock_guard<std::mutex> lk(impl_->op_mu);
     impl_->session_tokens.clear();
+    impl_->checkpoints.clear();
     if (impl_->loaded && !impl_->started.sessions.empty()) {
         impl_->started.sessions[0]->prefill_from(0, false);
         impl_->started.sessions[0]->between_requests();
@@ -395,20 +473,38 @@ BackendStatus BasaltLocalBackend::generate_stream(RequestId request_id,
     m.prompt_tokens = static_cast<int64_t>(prompt_tokens.size());
 
     // 2. Prefix reuse calculation (keep at least 1 token for the final decode_window that draws token 0)
+    basalt::model::ModelSession& sess = *impl_->started.sessions[0];
+    const bool has_running_state = sess.running_bytes() > 0;
     size_t reuse = 0;
     const size_t max_reuse = std::min(impl_->session_tokens.size(), prompt_tokens.size() - 1);
-    while (reuse < max_reuse && impl_->session_tokens[reuse] == prompt_tokens[reuse]) {
-        ++reuse;
+    if (has_running_state) {
+        // Hybrid recurrent/GDN models cannot rewind recurrent state arbitrarily; restore the longest saved checkpoint.
+        reuse = impl_->try_restore_checkpoint(sess, prompt_tokens, prompt_tokens.size() - 1);
+    } else {
+        while (reuse < max_reuse && impl_->session_tokens[reuse] == prompt_tokens[reuse]) {
+            ++reuse;
+        }
     }
     m.reused_prompt_tokens = static_cast<int64_t>(reuse);
 
-    basalt::model::ModelSession& sess = *impl_->started.sessions[0];
     sess.prefill_from(static_cast<int64_t>(reuse), false);
 
     // 3. Prefill chunks (supports cancel before first token via PrefillRequest::stop)
     int64_t pos = static_cast<int64_t>(reuse);
     const size_t n_pre = prompt_tokens.size() - 1;
     bool cancelled = impl_->is_cancelled(request_id);
+
+    // For recurrent/GDN models, pick a turn-boundary checkpoint position right after the last `<|im_end|>\n`
+    // (before the assistant generation header) so the next turn reuses 90-98% of the prompt prefix.
+    size_t target_cp_pos = 0;
+    if (has_running_state && impl_->im_end_id >= 0 && n_pre > reuse) {
+        for (size_t i = n_pre; i > reuse; --i) {
+            if (prompt_tokens[i - 1] == impl_->im_end_id) {
+                target_cp_pos = std::min(i + 1, n_pre);
+                break;
+            }
+        }
+    }
 
     if (!cancelled && n_pre > reuse) {
         // Chunk prefill into ~512-token slices so cancel() is responsive between chunks
@@ -419,7 +515,10 @@ BackendStatus BasaltLocalBackend::generate_stream(RequestId request_id,
                 cancelled = true;
                 break;
             }
-            const size_t slice_n = std::min(kSlice, n_pre - done);
+            size_t slice_n = std::min(kSlice, n_pre - done);
+            if (target_cp_pos > done && done + slice_n > target_cp_pos) {
+                slice_n = target_cp_pos - done;
+            }
             basalt::model::PrefillRequest pr;
             pr.tokens = prompt_tokens.data() + done;
             pr.n_tokens = static_cast<int>(slice_n);
@@ -444,6 +543,9 @@ BackendStatus BasaltLocalBackend::generate_stream(RequestId request_id,
             }
             done += slice_n;
             pos += static_cast<int64_t>(slice_n);
+            if (target_cp_pos != 0 && done == target_cp_pos) {
+                impl_->save_checkpoint(sess, prompt_tokens, target_cp_pos);
+            }
         }
         sess.end_prompt();
 
@@ -537,7 +639,7 @@ BackendStatus BasaltLocalBackend::generate_stream(RequestId request_id,
     }
 
     // 6. Token generation loop (supports both spec=0 single-token and spec>1 neural drafter windows)
-    impl_->dialect->reset_parser(request_id);
+    impl_->dialect->reset_parser(request_id, sampling.enable_thinking);
     std::vector<StreamEvent> events;
     std::string finish_reason = "length";
     const auto t_gen0 = Clock::now();

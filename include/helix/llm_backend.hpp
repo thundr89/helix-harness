@@ -17,11 +17,19 @@ enum class Role {
     Tool,
 };
 
+struct ParsedToolCall {
+    std::string call_id;
+    std::string name;
+    std::string arguments_json;
+};
+
 struct Message {
     Role role = Role::User;
     std::string content;
-    std::string tool_call_id;   // optional, for Role::Tool
-    std::string tool_name;      // optional, for Role::Tool
+    std::string tool_call_id;              // optional, for Role::Tool
+    std::string tool_name;                 // optional, for Role::Tool
+    std::vector<ParsedToolCall> tool_calls; // optional, for Role::Assistant
+    std::string reasoning;                 // optional, for Role::Assistant (multi-step thinking)
 };
 
 struct ToolSchema {
@@ -69,12 +77,6 @@ enum class StreamEventKind {
     Finished,
     Cancelled,
     Error,
-};
-
-struct ParsedToolCall {
-    std::string call_id;
-    std::string name;
-    std::string arguments_json;
 };
 
 struct StreamEvent {

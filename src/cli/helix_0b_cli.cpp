@@ -55,7 +55,51 @@ bool run_dialect_unit_tests() {
         std::printf("  tool_call: %s %s\n", calls[0].name.c_str(), calls[0].arguments_json.c_str());
     }
     std::printf("  result:    %s\n\n", ok ? "PASS" : "FAIL");
-    return ok;
+    if (!ok) return false;
+
+    std::printf("=== [TEST 1B] Qwen35Dialect chunk-boundary & XML tool-call parser ===\n");
+    helix::Qwen35Dialect qd;
+    qd.reset_parser(43, /*start_in_thought=*/true);
+
+    const std::string qfull =
+        "I should read src/main.cpp first.\n</think>\n\n"
+        "Let me check that file."
+        "<tool_call>\n<function=read_lines>\n<parameter=path>\nsrc/main.cpp\n</parameter>\n"
+        "<parameter=start>\n1\n</parameter>\n<parameter=end>\n50\n</parameter>\n</function>\n</tool_call>";
+
+    std::string qreasoning, qcontent;
+    std::vector<helix::ParsedToolCall> qcalls;
+    for (size_t i = 0; i < qfull.size(); i += 3) {
+        std::vector<helix::StreamEvent> evs;
+        qd.feed(std::string_view(qfull).substr(i, std::min<size_t>(3, qfull.size() - i)), evs);
+        for (const auto& ev : evs) {
+            if (ev.kind == helix::StreamEventKind::ReasoningDelta) qreasoning += ev.text;
+            else if (ev.kind == helix::StreamEventKind::ContentDelta) qcontent += ev.text;
+            else if (ev.kind == helix::StreamEventKind::ToolCallComplete && ev.tool_call) qcalls.push_back(*ev.tool_call);
+        }
+    }
+    {
+        std::vector<helix::StreamEvent> evs;
+        qd.finish(evs);
+        for (const auto& ev : evs) {
+            if (ev.kind == helix::StreamEventKind::ContentDelta) qcontent += ev.text;
+        }
+    }
+
+    const bool qok =
+        qreasoning == "I should read src/main.cpp first.\n" &&
+        qcontent == "Let me check that file." &&
+        qcalls.size() == 1 &&
+        qcalls[0].name == "read_lines" &&
+        qcalls[0].arguments_json == "{\"path\":\"src/main.cpp\",\"start\":1,\"end\":50}";
+
+    std::printf("  reasoning: %s", qreasoning.c_str());
+    std::printf("  content:   %s\n", qcontent.c_str());
+    if (!qcalls.empty()) {
+        std::printf("  tool_call: %s %s\n", qcalls[0].name.c_str(), qcalls[0].arguments_json.c_str());
+    }
+    std::printf("  result:    %s\n\n", qok ? "PASS" : "FAIL");
+    return qok;
 }
 
 void print_metrics(const char* label, const helix::RequestMetrics& m) {
@@ -146,6 +190,11 @@ int run_self_test(const std::string& model_path, int spec) {
             },
             &met);
         print_metrics(label, met);
+        if (!r.ok) {
+            std::fprintf(stderr, "  ERROR [%s]: %s\n", label, r.error.c_str());
+        }
+        std::fflush(stdout);
+        std::fflush(stderr);
         return r.ok && terminal_count == 1;
     };
 

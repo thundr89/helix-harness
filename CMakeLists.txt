@@ -19,6 +19,7 @@ add_subdirectory(third_party)
 # ---- helix_core (pure C++20, no CUDA / UI dependency) ----------------
 add_library(helix_core STATIC
     src/backend/gemma4_dialect.cpp
+    src/backend/qwen35_dialect.cpp
     src/core/tool_schema.cpp
     src/core/permission_manager.cpp
     src/core/read_tools.cpp

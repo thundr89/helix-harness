@@ -1,0 +1,84 @@
+﻿diff --git a/src/kernels/cuda/gdn_window.cu b/src/kernels/cuda/gdn_window.cu
+index e622af41a..fc722d6be 100644
+--- a/src/kernels/cuda/gdn_window.cu
++++ b/src/kernels/cuda/gdn_window.cu
+@@ -24,7 +24,7 @@ __global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T
+ }
+ }  // namespace
+ 
+-bool dec_gdn_rec_supported(int n_embd) { return n_embd == 2048 || n_embd == 2560 || n_embd == 3072 || n_embd == 5120; }
++bool dec_gdn_rec_supported(int n_embd) { return n_embd == 2048 || n_embd == 2560 || n_embd == 3072 || n_embd == 4096 || n_embd == 5120; }
+ 
+ template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
+ template<int MAXT, int NJ> struct PairK { static constexpr auto f = rec_pair_kernel<MAXT, NJ, false>; };
+diff --git a/src/kernels/cuda/gdn_window_launch.cuh b/src/kernels/cuda/gdn_window_launch.cuh
+index ccc6d5108..1f042f2c6 100644
+--- a/src/kernels/cuda/gdn_window_launch.cuh
++++ b/src/kernels/cuda/gdn_window_launch.cuh
+@@ -29,6 +29,7 @@ static int mapped_heads(const DecRecArgs& a) {
+ // launch(NJ) for a supported block width, NJ = n_embd / 256 as a constant
+ template<class L> static void by_nj(int n_embd, L launch) {
+     if (n_embd == 5120) launch(std::integral_constant<int, 20>{});
++    else if (n_embd == 4096) launch(std::integral_constant<int, 16>{});
+     else if (n_embd == 3072) launch(std::integral_constant<int, 12>{});
+     else if (n_embd == 2560) launch(std::integral_constant<int, 10>{});
+     else launch(std::integral_constant<int, 8>{});
+diff --git a/tools/convert/checkpoint_file.py b/tools/convert/checkpoint_file.py
+index 32f733e98..d29298a3a 100644
+--- a/tools/convert/checkpoint_file.py
++++ b/tools/convert/checkpoint_file.py
+@@ -41,6 +41,8 @@ class Checkpoint:
+         self.files = sorted(self.dir.glob("*.safetensors")) + sorted(self.dir.glob("tensors/*.safetensors"))
+         shard = r"model\.safetensors" if single else r"model(?:-q-model)?-\d+-of-\d+\.safetensors"
+         self.shards = [p for p in self.files if re.fullmatch(shard, p.name)]
++        if not self.shards and not single:
++            self.shards = [p for p in self.files if p.name == "model.safetensors"]
+         if not self.shards:
+             raise S.ConvertError(f"{self.dir}: no model-NNNNN-of-NNNNN.safetensors shards")
+         side = side or {}
+diff --git a/tools/convert/checkpoint_qwen35.py b/tools/convert/checkpoint_qwen35.py
+index 81d7458e6..1f2489ef5 100644
+--- a/tools/convert/checkpoint_qwen35.py
++++ b/tools/convert/checkpoint_qwen35.py
+@@ -122,9 +122,12 @@ class Plan:
+         for k in ("num_experts", "hc_count") if self.DENSE else ("hc_count",):
+             if k in tc:
+                 raise S.ConvertError(f"config.json: {k} is not a dense qwen3_5 field")
+-        if int(tc["linear_num_key_heads"]) != S.GDN_K_HEADS or int(tc["linear_num_value_heads"]) != self.V_HEADS \
++        vh = int(tc["linear_num_value_heads"])
++        allowed_vh = (32, 48, 64) if self.DENSE else (self.V_HEADS,)
++        if int(tc["linear_num_key_heads"]) != S.GDN_K_HEADS or vh not in allowed_vh \
+                 or int(tc["linear_key_head_dim"]) != S.GDN_HEAD or int(tc["linear_value_head_dim"]) != S.GDN_HEAD:
+             raise S.ConvertError("the GDN head geometry differs from the GGUF head order this converter knows")
++        self.V_HEADS = vh
+         self.tensors: dict[str, Tensor] = {}
+         # NVFP4 tensor -> (its tensor-scale source, True when that holds the reciprocal: compressed-tensors'
+         # weight_global_scale, Model Optimizer's weight_scale_2 is the scale); F8 tensor -> (its weight_scale, False)
+diff --git a/tools/convert/test_checkpoint_qwen35_formats.py b/tools/convert/test_checkpoint_qwen35_formats.py
+index 9443c7ce9..8e1eda27a 100644
+--- a/tools/convert/test_checkpoint_qwen35_formats.py
++++ b/tools/convert/test_checkpoint_qwen35_formats.py
+@@ -201,7 +201,22 @@ class Qwen35RefusalTest(unittest.TestCase):
+ 
+     def test_other_gdn_geometry(self):
+         with self.assertRaisesRegex(S.ConvertError, "GDN head geometry"):
+-            self.plan(edit=lambda c: c["text_config"].update(linear_num_value_heads=32))
++            self.plan(edit=lambda c: c["text_config"].update(linear_num_value_heads=24))
++
++    def test_32_and_48_value_heads_reorder(self):
++        # Verify both 32-head (Qwen3.5-9B, ratio 2) and 48-head (Qwen3.8-27B, ratio 3) GDN head permutations
++        for vh, ratio in ((32, 2), (48, 3)):
++            src = S.gdn_block_source(vh, 16)
++            self.assertEqual(len(src), vh)
++            self.assertEqual(sorted(src.tolist()), list(range(vh)))
++            for j in range(vh):
++                self.assertEqual(int(src[j]), (j % 16) * ratio + (j // 16))
++            # qkv rows: first 4096 (q+k) stay identity, remaining vh*128 value rows follow src
++            qkv_n = 4096 + vh * 128
++            idx = S.gdn_index(qkv_n, 4096, vh, 16, 128)
++            self.assertEqual(idx[:4096].tolist(), list(range(4096)))
++            self.assertEqual(int(idx[4096]), 4096 + int(src[0]) * 128)
++            self.assertEqual(int(idx[4096 + 16 * 128]), 4096 + int(src[16]) * 128)
+ 
+     def test_wrong_model_type(self):
+         with self.assertRaisesRegex(S.ConvertError, "qwen3_5_text"):

@@ -195,6 +195,13 @@ std::string Gemma4Dialect::render_prompt(const std::vector<Message>& messages,
             out += kTurnOpen;
             out += "model\n";
             out += m.content;
+            for (const ParsedToolCall& tc : m.tool_calls) {
+                out += kToolCallOpen;
+                out += "call:";
+                out += tc.name;
+                out += tc.arguments_json;
+                out += kToolCallClose;
+            }
             out += kTurnClose;
             out += "\n";
         } else if (m.role == Role::Tool) {
@@ -226,7 +233,7 @@ std::string Gemma4Dialect::render_prompt(const std::vector<Message>& messages,
     return out;
 }
 
-void Gemma4Dialect::reset_parser(RequestId request_id) {
+void Gemma4Dialect::reset_parser(RequestId request_id, bool /*start_in_thought*/) {
     request_id_ = request_id;
     state_ = State::Idle;
     pending_.clear();

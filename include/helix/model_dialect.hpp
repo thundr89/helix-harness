@@ -22,7 +22,8 @@ public:
                                       bool enable_thinking) const = 0;
 
     /// Reset streaming parser state before a new request.
-    virtual void reset_parser(RequestId request_id) = 0;
+    /// `start_in_thought` is true when the rendered prompt already opened a thinking block (e.g. Qwen 3.5 `<think>\n`).
+    virtual void reset_parser(RequestId request_id, bool start_in_thought = false) = 0;
 
     /// Feed newly decoded UTF-8 text piece; emits 0..N events into `out_events`.
     virtual void feed(std::string_view chunk, std::vector<StreamEvent>& out_events) = 0;
@@ -40,7 +41,7 @@ public:
                               const std::vector<ToolSchema>& tools,
                               bool enable_thinking) const override;
 
-    void reset_parser(RequestId request_id) override;
+    void reset_parser(RequestId request_id, bool start_in_thought = false) override;
     void feed(std::string_view chunk, std::vector<StreamEvent>& out_events) override;
     void finish(std::vector<StreamEvent>& out_events) override;
 
@@ -54,6 +55,38 @@ private:
 
     RequestId request_id_ = 0;
     State state_ = State::Idle;
+    std::string pending_;
+    std::string tool_buf_;
+    uint64_t tool_seq_ = 0;
+
+    void emit_text(StreamEventKind kind, std::string text, std::vector<StreamEvent>& out);
+    void parse_and_emit_tool_call(const std::string& raw, std::vector<StreamEvent>& out);
+};
+
+/// Qwen 3.5 dialect (`<|im_start|>`, `<|im_end|>`, `<think>\n...\n</think>`, `<tool_call>\n<function=NAME>...`).
+class Qwen35Dialect final : public IModelDialect {
+public:
+    std::string_view name() const override { return "qwen35"; }
+
+    std::string render_prompt(const std::vector<Message>& messages,
+                              const std::vector<ToolSchema>& tools,
+                              bool enable_thinking) const override;
+
+    void reset_parser(RequestId request_id, bool start_in_thought = false) override;
+    void feed(std::string_view chunk, std::vector<StreamEvent>& out_events) override;
+    void finish(std::vector<StreamEvent>& out_events) override;
+
+private:
+    enum class State {
+        Idle,
+        InThought,
+        InContent,
+        InToolCall,
+    };
+
+    RequestId request_id_ = 0;
+    State state_ = State::Idle;
+    bool strip_leading_nl_ = false;
     std::string pending_;
     std::string tool_buf_;
     uint64_t tool_seq_ = 0;

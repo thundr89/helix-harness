@@ -8,13 +8,6 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-std::string format_gemma4_assistant_with_call(const std::string& content, const ParsedToolCall& tc) {
-    // Re-serialize call in Gemma 4 syntax so warm prefix cache aligns with model output
-    std::string out = content;
-    out += "<|tool_call>call:" + tc.name + tc.arguments_json + "<tool_call|>";
-    return out;
-}
-
 }  // namespace
 
 AgentCore::AgentCore(ILlmBackend& backend,
@@ -108,6 +101,7 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
         active_req_id_.store(req_id, std::memory_order_release);
         loop_guard_.reset_stream();
 
+        std::string step_reasoning;
         std::string step_content;
         std::vector<ParsedToolCall> step_calls;
         bool step_cancelled = false;
@@ -132,6 +126,7 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                             if (cb.on_loop_detected) cb.on_loop_detected(lv.reason);
                             return false;
                         }
+                        step_reasoning += ev.text;
                         if (cb.on_reasoning_delta) cb.on_reasoning_delta(ev.text);
                         break;
                     }
@@ -202,7 +197,7 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
 
         // Execute first tool call (parallel=false for strict determinism)
         const ParsedToolCall& call = step_calls[0];
-        messages_.push_back(Message{Role::Assistant, format_gemma4_assistant_with_call(step_content, call), {}, {}});
+        messages_.push_back(Message{Role::Assistant, step_content, {}, {}, {call}, step_reasoning});
 
         ToolOutput tout;
         std::string tool_loop_reason;

@@ -30,6 +30,7 @@ static LRESULT WINAPI windowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPar
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     WNDCLASSEXW wc{sizeof(wc)};
     wc.style = CS_CLASSDC;
     wc.lpfnWndProc = windowProc;
@@ -60,6 +61,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
         app.dark = true;
     if (wcsstr(args, L"--ide"))
         app.ide = true;
+    if (wcsstr(args, L"--settings")) {
+        auto page = wcsstr(args, L"--settings=backends") ? View::Page::Backend
+                  : wcsstr(args, L"--settings=general") ? View::Page::General
+                  : app.ide ? View::Page::Editor : View::Page::Agent;
+        app.showSettings(page);
+    }
     app.fonts();
     ShowWindow(hwnd, show);
     UpdateWindow(hwnd);
@@ -90,5 +97,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
     ImGui::DestroyContext();
     DestroyWindow(hwnd);
     UnregisterClassW(wc.lpszClassName, instance);
+    if (SUCCEEDED(com)) CoUninitialize();
     return 0;
 }

@@ -8,7 +8,7 @@
 namespace ui = ImGui;
 using V = ImVec2;
 using C = ImU32;
-C rgb(unsigned hex) { return IM_COL32(hex >> 16, (hex >> 8) & 255, hex & 255, 255); }
+inline C rgb(unsigned hex) { return IM_COL32(hex >> 16, (hex >> 8) & 255, hex & 255, 255); }
 struct View : State {
     ImFont *body, *bold, *caption, *title, *icon, *mono;
     ImDrawList *dl;
@@ -33,7 +33,7 @@ struct View : State {
                     int col = 0;
                     for (size_t i = 0; i < end; ++i) {
                         if (s[i] == '\t')
-                            col = (col / 4 + 1) * 4;
+                            col = (col / tabSize + 1) * tabSize;
                         else if ((s[i] & 192) != 128)
                             ++col;
                     }
@@ -62,7 +62,9 @@ struct View : State {
         caption = load("segoeui", 16, chars);
         title = load("seguisb", 37, chars);
         icon = load("segmdl2", 15, symbols);
-        mono = load("consola", 18, chars);
+        for (int i = 0; i < 11; ++i)
+            editorFonts[i] = load("consola", float(i + 14), chars);
+        mono = editorFonts[4];
         expanded = {root / "src", root / "include", root / "include/helix"};
     }
     void theme() {
@@ -253,7 +255,7 @@ struct View : State {
         ui::Separator();
         ui::TextUnformatted("RivaTuner overlay");
         for (int i = 0; i < 2; ++i) {
-            if (ui::IsWindowAppearing())
+            if (refreshOverlay)
                 state[i] = overlayProfile(targets[i], L"status");
             if (state[i] != 10 && state[i] != 11) {
                 ui::TextDisabled("RTSS profile unavailable");
@@ -271,47 +273,21 @@ struct View : State {
                                 L"Helix", MB_ICONWARNING);
             }
         }
-        ui::TextDisabled("Changes may require Windows approval.");
+        ui::TextDisabled("Applied immediately. Windows may ask for approval.");
         ui::TextDisabled("Restart the affected app if needed.");
     }
-    void modelMenu() {
-        ui::PushStyleVar(ImGuiStyleVar_WindowPadding, {14, 12});
-        if (ui::BeginPopup("model")) {
-            ui::TextUnformatted("Local model");
-            ui::TextDisabled("%s", shortName(llm.pack).c_str());
-            ui::Separator();
-            ui::BeginDisabled(llm.busy);
-            if (ui::MenuItem("Choose Gemma 4 pack...")) {
-                auto p = pick(win, true);
-                if (!p.empty()) {
-                    llm.unload();
-                    llm.pack = p;
-                    persist();
-                }
-            }
-            if (ui::MenuItem("Unload model", nullptr, false, llm.loaded))
-                llm.unload();
-            ui::Separator();
-            ui::Checkbox("Agent mode (Tools)", &agentMode);
-            if (ui::BeginMenu(("Profile: " + profile).c_str())) {
-                for (const char *p : {"HELIX-Engine", "CoD1-GSC", "General"}) {
-                    if (ui::MenuItem(p, nullptr, profile == p)) {
-                        profile = p;
-                        llm.setProfile(profile);
-                    }
-                }
-                ui::EndMenu();
-            }
-            if (ui::MenuItem("Undo last agent edit", nullptr, false, llm.hasUndo()))
-                runUndo();
-            ui::EndDisabled();
-            ui::Checkbox("Thinking", &thinking);
-            ui::TextDisabled("32k context   /   FP8 KV   /   Spec 7");
-            overlayMenu();
-            ui::EndPopup();
-        }
-        ui::PopStyleVar();
+    enum class Page { Agent, Editor, Backend, General };
+    Page settingsPage = Page::Agent;
+    Preferences draftSettings;
+    bool settingsRequested = false;
+    bool refreshOverlay = false;
+    ImFont *editorFonts[11]{};
+    void showSettings(Page page) {
+        settingsPage = page;
+        settingsRequested = true;
     }
+    void settingsPanel();
+    bool confirmUnload();
     void header() {
         rect(0, 0, W, 54, panel);
         rect(0, 53, W, 1, line);
@@ -338,26 +314,93 @@ struct View : State {
             if (!llm.busy)
                 persist();
         }
-        if (button("settings", W - 44, 11, 34, "\uE713", "", false, "Settings"))
-            ui::OpenPopup("model");
+        if (button("settings", W - 44, 11, 34, "\uE713", "", false, "Settings   Ctrl+,"))
+            showSettings(ide ? Page::Editor : Page::Agent);
+    }
+    fs::path workspaceParent;
+    string workspaceName;
+    bool changeWorkspace(const fs::path &path, bool create) {
+        if (!switchWorkspace(path, create))
+            return false;
+        expanded = {root / "src", root / "include", root / "include/helix"};
+        filter.clear();
+        findOpen = findFocus = scroll = false;
+        focus = true;
+        return true;
+    }
+    void newWorkspaceDialog() {
+        ui::PushStyleVar(ImGuiStyleVar_WindowPadding, {20, 18});
+        if (ui::BeginPopupModal("New workspace", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ui::TextUnformatted("Workspace name");
+            if (ui::IsWindowAppearing())
+                ui::SetKeyboardFocusHere();
+            ui::SetNextItemWidth(400);
+            bool enter = ui::InputTextWithHint("##name", "My project", &workspaceName,
+                                               ImGuiInputTextFlags_EnterReturnsTrue);
+            ui::Spacing();
+            ui::TextUnformatted("Create in");
+            ui::PushTextWrapPos(418);
+            ui::TextDisabled("%s", utf(workspaceParent).c_str());
+            ui::PopTextWrapPos();
+            if (ui::Button("Browse...", {100, 30})) {
+                auto parent = workspace::choose(win, workspaceParent, L"Choose parent folder");
+                if (!parent.empty())
+                    workspaceParent = parent;
+            }
+            auto name = fromUtf(workspaceName);
+            bool valid = workspace::validName(name.native());
+            ui::Spacing();
+            if (!workspaceName.empty() && !valid)
+                ui::TextDisabled("Enter a valid Windows folder name.");
+            else
+                ui::TextDisabled("A new folder will be created for this workspace.");
+            ui::Spacing();
+            if (ui::Button("Cancel", {100, 32}) || ui::IsKeyPressed(ImGuiKey_Escape))
+                ui::CloseCurrentPopup();
+            ui::SameLine(235);
+            ui::BeginDisabled(!valid);
+            ui::PushStyleColor(ImGuiCol_Button, tint);
+            ui::PushStyleColor(ImGuiCol_Text, accent);
+            if ((ui::Button("Create workspace", {185, 32}) || enter) && valid &&
+                changeWorkspace(workspaceParent / name, true))
+                ui::CloseCurrentPopup();
+            ui::PopStyleColor(2);
+            ui::EndDisabled();
+            ui::EndPopup();
+        }
+        ui::PopStyleVar();
     }
     void history() {
         if (button("new", 12, 72, left - 24, "\uE710", "New chat", true))
             newChat();
         text(left - 65, 80, "Ctrl+N", accent, caption);
-        ui::SetCursorScreenPos({13, 117});
+        ui::BeginDisabled(llm.busy);
+        if (button("newWorkspace", 12, 109, left - 24, "\uE8F4", "New workspace")) {
+            workspaceParent = root.parent_path();
+            workspaceName.clear();
+            ui::OpenPopup("New workspace");
+        }
+        if (button("openWorkspace", 12, 144, left - 24, "\uE8E5", "Open workspace")) {
+            auto selected = workspace::choose(win, root.parent_path(), L"Open workspace");
+            if (!selected.empty())
+                changeWorkspace(selected, false);
+        }
+        ui::EndDisabled();
+        ui::SetCursorScreenPos({13, 188});
         ui::SetNextItemWidth(left - 26);
         ui::InputTextWithHint("##find", "Search chats", &search);
-        text(22, 173, "Workspace", muted, bold);
-        if (button("editors", 12, 201, left - 24, "\uE8DA", shortName(root), false, "Open IDE"))
+        text(22, 238, "Workspace", muted, bold);
+        if (button("editors", 12, 264, left - 24, "\uE8DA", shortName(root), false, "Open IDE"))
             ide = true;
-        if (!docs.empty() && button("current", 26, 234, left - 42, "\uE943", shortName(docs[active]->path),
+        if (!docs.empty() && button("current", 26, 296, left - 42, "\uE943", shortName(docs[active]->path),
                                     false, "Open active file"))
             ide = true;
-        rect(20, 280, left - 40, 1, line);
-        text(22, 298, "Recent chats", muted, bold);
-        ui::SetCursorScreenPos({9, 326});
-        ui::BeginChild("history", {left - 18, H - 426});
+        float top = docs.empty() ? 350.f : 382.f;
+        rect(20, top - 46, left - 40, 1, line);
+        text(22, top - 29, "Recent chats", muted, bold);
+        ui::SetCursorScreenPos({9, top});
+        ui::PushID(utf(root).c_str());
+        ui::BeginChild("history", {left - 18, H - top - 100});
         dl = ui::GetWindowDrawList();
         int rows = 0, del = -1;
         for (int i = 0; i < int(chats.size()); ++i) {
@@ -367,7 +410,7 @@ struct View : State {
             s = s.substr(0, s.find('\n'));
             if (!search.empty() && !StrStrIW(fromUtf(s).c_str(), fromUtf(search).c_str()))
                 continue;
-            float y = 326.f + rows++ * 36.f - ui::GetScrollY();
+            float y = top + rows++ * 36.f - ui::GetScrollY();
             if (hit("history" + to_string(i), 11, y, left - 54, 32, "", i != chat) && !llm.busy) {
                 chat = i;
                 scroll = true;
@@ -380,8 +423,9 @@ struct View : State {
                 del = i;
         }
         if (!rows)
-            text(22, 331, search.empty() ? "No conversations yet" : "No matches", muted, caption);
+            text(22, top + 5, search.empty() ? "No conversations yet" : "No matches", muted, caption);
         ui::EndChild();
+        ui::PopID();
         dl = ui::GetWindowDrawList();
         if (del >= 0 && MessageBoxW(win, L"Delete this local conversation?", L"Helix", MB_YESNO) == IDYES) {
             chats.erase(chats.begin() + del);
@@ -392,7 +436,7 @@ struct View : State {
         }
         rect(16, H - 98, left - 32, 1, line);
         if (button("local", 13, H - 82, left - 26, "\uE7F4", "Local workspace", false, "Model settings"))
-            ui::OpenPopup("model");
+            showSettings(Page::Backend);
         text(48, H - 51, utf(root), muted, caption, left - 56);
     }
     void attachDoc() {
@@ -434,7 +478,7 @@ struct View : State {
             text(x + 18, y + inset + 6, w < 480 ? "Ask Helix..." : "Ask Helix about your code...", muted);
         float row = y + h - 43;
         if (button("attach", x + 9, row, 33, "\uE710", "", false, "Attach a text file")) {
-            auto p = pick(win, false);
+            auto p = pick(win);
             if (!p.empty()) {
                 error_code ec;
                 if (fs::file_size(p, ec) > 48000)
@@ -447,9 +491,9 @@ struct View : State {
             attachDoc();
         float m = x + (ide ? 79 : 47);
         if (hit("choose", m, row, 144, 32))
-            ui::OpenPopup("model");
+            showSettings(Page::Backend);
         text(m + 7, row + 8,
-             shortName(llm.pack).starts_with("Gemma-4-12B") ? "Gemma 4 12B" : shortName(llm.pack), ink,
+             provider().displayName(model().model), ink,
              caption, 108);
         text(m + 117, row + 10, "\uE70D", muted, icon);
         if (w > 410 && button("think", m + 148, row, 112, "\uEA80", "Think", thinking, "Toggle thinking"))
@@ -491,7 +535,8 @@ struct View : State {
                     attachDoc();
             } else {
                 string sub = "Working in " + utf(root);
-                text(mid - width(caption, sub) * .5f, base + 35, sub, muted, caption);
+                if (width(caption, sub) > w) sub = "Working in " + shortName(root);
+                text(mid - min(w, width(caption, sub)) * .5f, base + 35, sub, muted, caption, w);
                 float cx = mid - 222, cy = y + h + 22;
                 if (button("explain", cx, cy, 160, "\uE943", "Explain code")) {
                     c.draft = "Explain this code and its main dependencies.\n";
@@ -585,10 +630,11 @@ struct View : State {
     void explorer() {
         text(19, 73, "Explorer", ink, bold);
         if (button("openFile", left - 46, 64, 32, "\uE8E5", "", false, "Open file   Ctrl+O"))
-            open(pick(win, false));
+            open(pick(win));
         text(20, 119, "\uE8DA", muted, icon);
-        text(45, 116, shortName(root), ink, bold);
+        text(45, 116, shortName(root), ink, bold, left - 56);
         ui::SetCursorScreenPos({0, 151});
+        ui::PushID(utf(root).c_str());
         ui::BeginChild("tree", {left - 1, H - 181});
         dl = ui::GetWindowDrawList();
         int row = 0;
@@ -596,13 +642,14 @@ struct View : State {
         ui::SetCursorPos({0, 8 + row * 29.f});
         ui::Dummy({1, 1});
         ui::EndChild();
+        ui::PopID();
         dl = ui::GetWindowDrawList();
     }
     void editorView(float right) {
         float w = right - left;
         if (docs.empty()) {
             if (button("open", left + w / 2 - 70, H * .48f, 140, "\uE8E5", "Open file", true))
-                open(pick(win, false));
+                open(pick(win));
             return;
         }
         rect(left, 54, w, 42, panel);
@@ -674,9 +721,12 @@ struct View : State {
         palette[13] = ink;
         palette[18] = palette[19] = panel;
         palette[20] = 0;
+        e.SetTabSize(tabSize);
+        e.SetShowWhitespaces(whitespace);
+        e.SetColorizerEnable(syntax);
         e.SetPalette(palette);
         ui::SetCursorScreenPos({left + 8, findOpen ? 180.f : 141.f});
-        ui::PushFont(mono);
+        ui::PushFont(editorFonts[fontSize - 14]);
         e.Render(("##editor" + utf(d.path)).c_str(), {w - 15, H - (findOpen ? 215 : 176)}, false);
         ui::PopFont();
         if (e.IsTextChanged())
@@ -695,13 +745,15 @@ struct View : State {
         }
         if (llm.filesChanged.exchange(false))
             reloadCleanDocs();
-        if (ui::IsKeyPressed(ImGuiKey_Escape)) {
+        if (ui::IsKeyPressed(ImGuiKey_Escape) && !ui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
             if (findOpen)
                 findOpen = false;
             else
                 llm.cancel();
         }
-        if (io.KeyCtrl) {
+        if (io.KeyCtrl && !ui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+            if (ui::IsKeyPressed(ImGuiKey_Comma, false))
+                showSettings(ide ? Page::Editor : Page::Agent);
             if (ide && ui::IsKeyPressed(ImGuiKey_F, false))
                 findOpen = findFocus = true;
             if (ui::IsKeyPressed(ImGuiKey_B, false))
@@ -709,7 +761,7 @@ struct View : State {
             if (ui::IsKeyPressed(ImGuiKey_N, false))
                 newChat();
             if (ui::IsKeyPressed(ImGuiKey_O, false))
-                open(pick(win, false));
+                open(pick(win));
             if (ui::IsKeyPressed(ImGuiKey_S, false) && ide && !docs.empty())
                 docs[active]->save(win);
             if (ui::IsKeyPressed(ImGuiKey_1, false))
@@ -753,21 +805,22 @@ struct View : State {
             }
         } else
             agent(left, W - left, false);
-        modelMenu();
+        settingsPanel();
+        newWorkspaceDialog();
         approvalModal();
         rect(0, H - 30, W, 30, panel);
         rect(0, H - 30, W, 1, line);
         dl->AddCircleFilled({18, H - 15}, 4, llm.loaded ? green : muted);
         text(31, H - 24,
              llm.busy     ? (llm.loaded ? "Generating" : "Loading model")
-             : llm.loaded ? "Local model ready"
-                          : "Local model idle",
+             : llm.loaded ? "Model ready"
+                          : "Model idle",
              muted, caption);
         text(173, H - 24,
-             (agentMode ? "Agent (" + profile + ")" : string("Chat only")) + "   /   Basalt 32k",
+             (agentMode ? "Agent (" + profile + ")" : string("Chat only")) + "   /   " + provider().name + " " + to_string(model().context / 1024) + "k",
              muted, caption);
         string stats = "Vulkan";
-        if (!llm.busy && llm.metrics.prompt_tokens) {
+        if (showMetrics && !llm.busy && llm.metrics.prompt_tokens) {
             auto &m = llm.metrics;
             stats = to_string(m.prompt_tokens) + " tokens     " +
                     to_string(100 * m.reused_prompt_tokens / m.prompt_tokens) + "% cached";

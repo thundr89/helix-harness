@@ -1,6 +1,6 @@
 #pragma once
 #include <helix/agent_core.hpp>
-#include <helix/basalt_local_backend.hpp>
+#include "preferences.hpp"
 #include <TextEditor.h>
 #include <condition_variable>
 #include <filesystem>
@@ -10,29 +10,30 @@
 #include <sstream>
 #include <commdlg.h>
 #include <shlobj.h>
+#include "workspace.hpp"
 namespace fs = std::filesystem;
 using namespace helix;
 using namespace std;
-fs::path fromUtf(const string &s) {
+inline fs::path fromUtf(const string &s) {
     return fs::path(u8string(reinterpret_cast<const char8_t *>(s.data()), s.size()));
 }
-string utf(const fs::path &p) {
+inline string utf(const fs::path &p) {
     auto u = p.u8string();
     return string((char *)u.data(), u.size());
 }
-string readFile(const fs::path &p) {
+inline string readFile(const fs::path &p) {
     ifstream in(p, ios::binary);
     return {istreambuf_iterator<char>(in), {}};
 }
-string shortName(const fs::path &p) { return utf(p.filename()); }
-fs::path pick(HWND window, bool model) {
+inline string shortName(const fs::path &p) { return utf(p.has_filename() ? p.filename() : p); }
+inline fs::path pick(HWND window, const wchar_t *filter = nullptr) {
     wchar_t name[32768] = {};
     OPENFILENAMEW dialog{sizeof(OPENFILENAMEW)};
     dialog.hwndOwner = window;
     dialog.lpstrFile = name;
     dialog.nMaxFile = 32768;
     dialog.lpstrFilter =
-        model ? L"Basalt models\0*.basalt\0"
+        filter ? filter
               : L"Text files\0*.cpp;*.hpp;*.c;*.h;*.md;*.txt;*.json;*.py;*.glsl;*.gsc\0All files\0*.*\0";
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
     return GetOpenFileNameW(&dialog) ? fs::path(name) : fs::path{};
@@ -123,8 +124,8 @@ struct Chat {
     vector<Message> messages;
     string draft, attachment, filename;
 };
-struct Local {
-    unique_ptr<BasaltLocalBackend> engine;
+struct Runtime {
+    unique_ptr<ILlmBackend> engine;
     unique_ptr<AgentCore> agent;
     atomic_bool stop = false, done = false, loaded = false, filesChanged = false;
     mutex gate;
@@ -133,7 +134,7 @@ struct Local {
     bool busy = false;
     RequestId id = 0;
     RequestMetrics metrics{};
-    fs::path pack = LR"(E:\basalt-v0.11.0-windows-x64\bin\models\Gemma-4-12B-it-NVFP4-F8.basalt)";
+    Preferences request;
     fs::path workspace;
     string activeProfile = "HELIX-Engine";
 
@@ -199,7 +200,7 @@ struct Local {
                 engine->cancel(id);
         }
     }
-    ~Local() {
+    ~Runtime() {
         cancel();
         if (worker.joinable())
             worker.join();
@@ -215,10 +216,9 @@ struct Local {
 
     void ensureLoaded(const fs::path &ws, const string &profileName) {
         if (!loaded) {
-            engine = make_unique<BasaltLocalBackend>();
-            ModelConfig cfg;
-            cfg.model_path = utf(pack);
-            cfg.spec = 7;
+            const auto &backend = request.provider();
+            engine = backend.create();
+            ModelConfig cfg = backend.configuration(request.model());
             auto r = engine->load_model(cfg);
             if (!r.ok)
                 throw runtime_error(r.error);
@@ -226,7 +226,7 @@ struct Local {
             activeProfile = profileName;
             agent = make_unique<AgentCore>(*engine, ws, get_builtin_profile(profileName));
             loaded = true;
-        } else if (!agent) {
+        } else if (!agent || workspace != ws) {
             workspace = ws;
             activeProfile = profileName;
             agent = make_unique<AgentCore>(*engine, ws, get_builtin_profile(profileName));
@@ -250,13 +250,13 @@ struct Local {
                 if (!stop) {
                     SamplingParams sp;
                     sp.enable_thinking = thinking;
-                    sp.max_tokens = 2048;
-                    sp.temperature = 0.2f;
-                    sp.max_thinking_tokens = 1200;
+                    sp.max_tokens = request.agentTokens;
+                    sp.temperature = request.temperature;
+                    sp.max_thinking_tokens = min(1200, sp.max_tokens - 128);
 
                     ExecutionBudget budget;
-                    budget.max_steps = 8;
-                    budget.max_wall_seconds = 180.0;
+                    budget.max_steps = request.steps;
+                    budget.max_wall_seconds = request.timeout;
 
                     AgentCallbacks cb;
                     cb.on_content_delta = [this](const string &s) {
@@ -327,7 +327,9 @@ struct Local {
                 if (!stop) {
                     SamplingParams p;
                     p.enable_thinking = thinking;
-                    p.max_tokens = 4096;
+                    p.max_tokens = request.chatTokens;
+                    p.temperature = request.temperature;
+                    p.max_thinking_tokens = min(1500, p.max_tokens - 128);
                     auto r = engine->generate_stream(
                         id, input, {}, p,
                         [this](const StreamEvent &e) {
@@ -373,16 +375,14 @@ struct Local {
         return end;
     }
 };
-struct State {
+struct State : Preferences {
     HWND win{};
-    fs::path root, storage;
+    fs::path root, storage, home, historyStorage;
     vector<unique_ptr<Document>> docs;
     int active = 0, chat = 0;
     vector<Chat> chats{Chat{}};
-    Local llm;
-    bool dark = false, ide = false, sidebar = true, sideChat = true, thinking = false, preview = false;
-    bool agentMode = true;
-    string profile = "HELIX-Engine";
+    Runtime llm;
+    bool ide = false, preview = false;
     string search;
     void init(HWND hwnd, bool test) {
         win = hwnd;
@@ -395,6 +395,7 @@ struct State {
             root = root.parent_path();
         if (root == root.root_path())
             root = fs::current_path();
+        home = root;
         wchar_t data[MAX_PATH];
         SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, data);
         storage = fs::path(data) / "HelixUI";
@@ -406,8 +407,28 @@ struct State {
             prefs >> dark >> thinking;
             getline(prefs >> ws, path);
             if (!path.empty())
-                llm.pack = fromUtf(path);
-            ifstream h(storage / "history", ios::binary);
+                model().model = path;
+            historyStorage = storage;
+            string last;
+            if (getline(prefs, last) && !last.empty()) {
+                auto folder = fromUtf(last);
+                if (folder.is_absolute() && fs::is_directory(folder, ec)) {
+                    auto dir = workspace::historyDir(storage, home, folder);
+                    if (!dir.empty()) {
+                        root = folder;
+                        historyStorage = dir;
+                    }
+                }
+            }
+            read(prefs);
+            loadHistory();
+        }
+        if (root == home && fs::exists(root / "include/helix/llm_backend.hpp"))
+            open(root / "include/helix/llm_backend.hpp");
+        ide = false;
+    }
+    void loadHistory() {
+            ifstream h(historyStorage / "history", ios::binary);
             size_t n = 0;
             while (h >> n && n > 0 && n <= 2000) {
                 Chat c;
@@ -425,16 +446,25 @@ struct State {
                     break;
                 chats.push_back(move(c));
             }
-        }
-        if (fs::exists(root / "include/helix/llm_backend.hpp"))
-            open(root / "include/helix/llm_backend.hpp");
-        ide = false;
     }
-    void persist() {
+    bool saveSettings(const Preferences &settings) {
         if (preview)
-            return;
-        ofstream(storage / "settings.txt") << dark << " " << thinking << "\n" << utf(llm.pack);
-        ofstream h(storage / "history.tmp", ios::binary);
+            return true;
+        auto tmp = storage / "settings.tmp";
+        ofstream prefs(tmp);
+        prefs << settings.dark << " " << settings.thinking << "\n" << settings.model().model
+              << "\n" << utf(root) << "\n";
+        settings.write(prefs);
+        prefs.close();
+        return prefs && MoveFileExW(tmp.c_str(), (storage / "settings.txt").c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+    bool saveSettings() { return saveSettings(*this); }
+    bool persist() {
+        if (preview)
+            return true;
+        if (!saveSettings())
+            return false;
+        ofstream h(historyStorage / "history.tmp", ios::binary);
         for (auto &c : chats)
             if (!c.messages.empty()) {
                 h << c.messages.size() << '\n';
@@ -442,9 +472,61 @@ struct State {
                     h << m.content.size() << '\n' << m.content << '\n';
             }
         h.close();
-        if (h)
-            MoveFileExW((storage / "history.tmp").c_str(), (storage / "history").c_str(),
-                        MOVEFILE_REPLACE_EXISTING);
+        return h && MoveFileExW((historyStorage / "history.tmp").c_str(),
+                                (historyStorage / "history").c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+    bool switchWorkspace(fs::path folder, bool create) {
+        if (llm.busy || folder.empty())
+            return false;
+        auto fail = [&](const wchar_t *message) {
+            MessageBoxW(win, message, L"Helix workspace", MB_ICONWARNING);
+            return false;
+        };
+        error_code ec;
+        if (!folder.is_absolute())
+            return fail(L"Choose an absolute folder path.");
+        if (!create) {
+            folder = fs::canonical(folder, ec);
+            if (ec || !fs::is_directory(folder, ec))
+                return fail(L"Select an existing folder.");
+            if (fs::equivalent(folder, root, ec))
+                return true;
+        } else if (fs::exists(folder, ec)) {
+            return fail(L"This name is taken. Choose a new name or use Open workspace.");
+        }
+        for (auto &doc : docs)
+            if (!doc->confirm(win))
+                return false;
+        if (any_of(chats.begin(), chats.end(),
+                   [](const Chat &c) { return !c.draft.empty() || !c.filename.empty(); }) &&
+            MessageBoxW(win, L"Discard unsent drafts and attachments when switching workspace?", L"Helix",
+                        MB_OKCANCEL | MB_DEFBUTTON2) != IDOK)
+            return false;
+        if (!persist())
+            return fail(L"Could not save this workspace. Switching cancelled.");
+        if (create && !fs::create_directory(folder, ec))
+            return fail(L"Could not create the folder. Check the name and write permissions.");
+        fs::directory_iterator check(folder, ec);
+        if (ec)
+            return fail(L"Cannot read the selected folder.");
+        auto dir = preview ? fs::path{} : workspace::historyDir(storage, home, folder);
+        if (!preview && dir.empty())
+            return fail(L"Cannot open the local workspace history.");
+
+        llm.resetSession();
+        llm.agent.reset();
+        llm.workspace.clear();
+        llm.metrics = {};
+        root = folder;
+        historyStorage = dir;
+        docs.clear();
+        chats.assign(1, Chat{});
+        search.clear();
+        active = chat = 0;
+        if (!preview) loadHistory();
+        if (!saveSettings())
+            MessageBoxW(win, L"Could not remember the selected workspace.", L"Helix", MB_ICONWARNING);
+        return true;
     }
     void reloadCleanDocs() {
         for (auto &d : docs)
@@ -489,12 +571,15 @@ struct State {
         auto &c = chats[chat];
         if (c.draft.find_first_not_of(" \n\t\r") == string::npos || llm.busy)
             return;
-        if (!fs::exists(llm.pack)) {
-            auto p = pick(win, true);
+        error_code ec;
+        if (provider().fileFilter && !fs::is_regular_file(fromUtf(model().model), ec)) {
+            auto p = pick(win, provider().fileFilter);
             if (p.empty())
                 return;
-            llm.pack = p;
+            llm.unload();
+            model().model = utf(p);
         }
+        llm.request = *this;
         auto prompt = c.draft;
         if (!c.filename.empty())
             prompt += "\n\n--- " + c.filename + " ---\n" + c.attachment;

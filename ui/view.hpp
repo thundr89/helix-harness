@@ -2,6 +2,7 @@
 #include <set>
 #include <shlwapi.h>
 #include "state.hpp"
+#include "artifact.hpp"
 #include <imgui_stdlib.h>
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -16,6 +17,20 @@ struct View : State {
     float W, H, left;
     bool focus = false, scroll = false;
     string filter;
+    Artifact artifact;
+    ImFont *heading;
+    void artifactPanel(float x, float w);
+    void artifactText(const string &s, float w);
+    void toggleArtifact() {
+        if (artifact.visible) { artifact.clear(); return; }
+        artifact.visible = true;
+        const auto &messages = chats[chat].messages;
+        for (auto it = messages.rbegin(); it != messages.rend(); ++it)
+            if (it->role == Role::Assistant && !it->content.empty() && (!llm.busy || it != messages.rbegin())) {
+                artifact.reply(root, it->content);
+                break;
+            }
+    }
     float chatWidth = 0;
     bool findOpen = false, findFocus = false;
     void findNext(TextEditor &e) {
@@ -60,11 +75,13 @@ struct View : State {
         body = load("segoeui", 18, chars);
         bold = load("seguisb", 18, chars);
         caption = load("segoeui", 16, chars);
+        heading = load("seguisb", 25, chars);
         title = load("seguisb", 37, chars);
         icon = load("segmdl2", 15, symbols);
         for (int i = 0; i < 11; ++i)
             editorFonts[i] = load("consola", float(i + 14), chars);
         mono = editorFonts[4];
+        artifact.clear();
         selectedFolder = root;
         expanded = {root / "src", root / "include", root / "include/helix"};
     }
@@ -164,6 +181,7 @@ struct View : State {
     void newChat() {
         if (llm.busy)
             return;
+        artifact.clear();
         if (!chats[0].messages.empty())
             chats.insert(chats.begin(), Chat{});
         chat = 0;
@@ -308,7 +326,10 @@ struct View : State {
             ide = false;
         if (button("ide", x + 105, 11, 96, "\uE943", "IDE"))
             ide = true;
-        if (llm.hasUndo() && button("undo", W - (ide ? 164 : 124), 11, 34, "\uE7A7", "", false,
+        if (!ide && button("artifact", W - 194, 11, 104, "\uE8A5", "Artifact", artifact.visible,
+                           "Toggle artifact   Ctrl+Shift+A"))
+            toggleArtifact();
+        if (llm.hasUndo() && button("undo", W - (ide ? 164 : 232), 11, 34, "\uE7A7", "", false,
                                     "Undo last agent edit"))
             runUndo();
         if (ide && button("sideChat", W - 124, 11, 34, "\uE8BD", "", sideChat, "Agent panel"))
@@ -327,6 +348,7 @@ struct View : State {
     bool changeWorkspace(const fs::path &path, bool create) {
         if (!switchWorkspace(path, create))
             return false;
+        artifact.clear();
         selectedFolder = root;
         expanded = {root / "src", root / "include", root / "include/helix"};
         filter.clear();
@@ -443,6 +465,7 @@ struct View : State {
                 continue;
             float y = top + rows++ * 36.f - ui::GetScrollY();
             if (hit("history" + to_string(i), 11, y, left - 54, 32, "", i != chat) && !llm.busy) {
+                if (chat != i) artifact.clear();
                 chat = i;
                 scroll = true;
             }
@@ -459,6 +482,7 @@ struct View : State {
         ui::PopID();
         dl = ui::GetWindowDrawList();
         if (del >= 0 && MessageBoxW(win, L"Delete this local conversation?", L"Helix", MB_YESNO) == IDYES) {
+            artifact.clear();
             chats.erase(chats.begin() + del);
             if (chats.empty())
                 chats.emplace_back();
@@ -606,6 +630,10 @@ struct View : State {
                 ui::PopFont();
                 ui::SameLine();
                 ui::PushFont(caption);
+                if (!ide && !user && !m.content.empty() && (!llm.busy || i+1 < int(c.messages.size()))) {
+                    if (ui::SmallButton("Artifact")) artifact.reply(root, m.content);
+                    ui::SameLine();
+                }
                 if (ui::SmallButton("Copy"))
                     ui::SetClipboardText(m.content.c_str());
                 ui::PopFont();
@@ -816,6 +844,8 @@ struct View : State {
                 llm.cancel();
         }
         if (io.KeyCtrl && !ui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+            if (!ide && io.KeyShift && ui::IsKeyPressed(ImGuiKey_A, false))
+                toggleArtifact();
             if (ui::IsKeyPressed(ImGuiKey_Comma, false))
                 showSettings(ide ? Page::Editor : Page::Agent);
             if (ui::IsKeyPressed(ImGuiKey_K, false))
@@ -852,6 +882,7 @@ struct View : State {
             else
                 history();
         }
+        newWorkspaceDialog();
         if (ide) {
             float r = sideChat ? clamp(chatWidth > 0 ? chatWidth : (W - left) * .34f, 314.f,
                                        max(314.f, W - left - 350))
@@ -869,10 +900,20 @@ struct View : State {
                 rect(W - r, 54, 1, H - 84, line);
                 agent(W - r, r, true);
             }
+        } else if (artifact.visible) {
+            const float available = W - left;
+            float pane = clamp(artifact.width > 0 ? artifact.width : available * .52f,
+                               330.f, max(330.f, available - 310.f));
+            ui::SetCursorScreenPos({W - pane - 3, 54});
+            ui::InvisibleButton("artifactSplit", {6, H - 84});
+            if (ui::IsItemActive()) artifact.width = clamp(W - ui::GetIO().MousePos.x, 330.f, max(330.f, available - 310.f));
+            if (ui::IsItemHovered() || ui::IsItemActive())
+                ui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+            agent(left, available - pane, true);
+            artifactPanel(W - pane, pane);
         } else
             agent(left, W - left, false);
         settingsPanel();
-        newWorkspaceDialog();
         approvalModal();
         rect(0, H - 30, W, 30, panel);
         rect(0, H - 30, W, 1, line);

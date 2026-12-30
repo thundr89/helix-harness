@@ -1,6 +1,7 @@
 // Adapted from imgui/examples/example_win32_vulkan/main.cpp.
 // Copyright (c) 2014-2025 Omar Cornut. MIT license, see ../imgui/LICENSE.txt.
 #include "imgui_window.hpp"
+#include "texture.hpp"
 #include "imgui.h"
 #include "imgui_impl_win32.h"
 #define VK_USE_PLATFORM_WIN32_KHR
@@ -175,7 +176,7 @@ static void SetupVulkan(ImVector<const char *> instance_extensions) {
     // If you wish to load e.g. additional textures you may need to alter pools sizes and maxSets.
     {
         VkDescriptorPoolSize pool_sizes[] = {
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, IMGUI_IMPL_VULKAN_MINIMUM_IMAGE_SAMPLER_POOL_SIZE},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, IMGUI_IMPL_VULKAN_MINIMUM_IMAGE_SAMPLER_POOL_SIZE + 12},
         };
         VkDescriptorPoolCreateInfo pool_info = {};
         pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -426,3 +427,5 @@ void shutdown() {
     g_Device = VK_NULL_HANDLE;
 }
 } // namespace imgui_window
+
+#include "texture.inl"

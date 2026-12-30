@@ -12,6 +12,17 @@ A TOOL könyvtárban futtasd a következő parancsot.
 
 A --ide kapcsoló a szerkesztőt nyitja meg, a --dark a sötét témát választja. A felület angol nyelvű. Az előnézetek a futó Vulkan alkalmazásból készültek.
 
+## Artifact panel
+
+Az Agent nézetben a **Ctrl+Shift+A** nyitja meg a jobb oldali előnézetet. A [mintadokumentum](ARTIFACT.md) bemutatja a támogatott Markdown-elemeket és a képnézet használatát. A [próbaindító](preview-artifact.cmd) a Release buildet nyitja meg a mintával, a mentett beszélgetések és beállítások betöltése és mentése nélkül.
+
+A Vulkan-próba a tényleges megjelenítővel ellenőrzi a Markdownba ágyazott és az önálló textúrát, a forrásnézetet, a képnagyítást, a munkaterületen kívüli hivatkozások elutasítását és az ismételt megnyitást. A worktree gyökeréből futtatható.
+
+~~~powershell
+cmake --build build --config Release --target Helix helix_artifact_test --parallel 6
+.\build\ui\Release\helix_artifact_test.exe
+~~~
+
 ## Munkaterületek
 
 Az Agent oldalsávjában a **New workspace** gombbal új mappát hozhatsz létre. Írd be a nevét, a **Browse...** gombbal válaszd ki a szülőmappát, majd kattints a **Create workspace** gombra. Az **Open workspace** egy meglévő könyvtárat nyit meg.

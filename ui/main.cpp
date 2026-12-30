@@ -70,6 +70,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
         app.showSettings(page);
     }
     app.fonts();
+    if (app.preview) {
+        const wchar_t *arg = wcsstr(args, L"--artifact=");
+        if (arg) {
+            std::wstring name(arg + 11);
+            if (name.starts_with(L'"')) name = name.substr(1, name.find(L'"',1)-1);
+            else name = name.substr(0, name.find(L' '));
+            app.artifact.open(app.root, app.root / name);
+        }
+    }
     ShowWindow(hwnd, show);
     UpdateWindow(hwnd);
 
@@ -94,6 +103,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
                                                  : 32,
                                   QS_ALLINPUT);
     }
+    app.artifact.clear();
     app.llm.unload();
     imgui_window::shutdown();
     ImGui::DestroyContext();

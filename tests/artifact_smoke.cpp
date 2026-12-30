@@ -1,0 +1,74 @@
+#include <imgui_window.hpp>
+#include "../ui/view.hpp"
+#include <iostream>
+
+int main() {
+    if (FAILED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED))) return 2;
+    HWND hwnd=CreateWindowW(L"STATIC",L"Artifact test",WS_OVERLAPPEDWINDOW,
+                             0,0,1280,800,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+    if(!hwnd)return 2;
+    ImGui::CreateContext();
+    ImGui::GetIO().IniFilename=nullptr;
+    if(!imgui_window::initialize(hwnd))return 2;
+    int passed=0,failed=0;
+    auto check=[&](bool ok,const char* name){
+        if(ok)++passed;
+        else {++failed;std::cerr<<"FAIL "<<name<<"\n";}
+    };
+    {
+        View app;
+        app.init(hwnd,true);
+        app.fonts();
+        auto &a=app.artifact;
+        auto frame=[&](uint64_t id){
+            imgui_window::begin_frame(hwnd);
+            app.draw();
+            imgui_window::present();
+            for(auto *list:ui::GetDrawData()->CmdLists)
+                for(auto &cmd:list->CmdBuffer)
+                    if(cmd.GetTexID()==id && cmd.ElemCount>=6)return true;
+            return false;
+        };
+        auto imageId=[&]()->uint64_t{
+            return a.pictures.empty()||!a.pictures[0].texture ? 0:a.pictures[0].texture->id;
+        };
+        a.open(app.root,app.root/"ui/ARTIFACT.md");
+        check(a.error.empty()&&!a.blocks.empty()&&a.blocks.front().kind==Artifact::Heading,"heading");
+        check(any_of(a.blocks.begin(),a.blocks.end(),[](auto& b){return b.kind==Artifact::Table;}),"table");
+        check(any_of(a.blocks.begin(),a.blocks.end(),[](auto& b){return b.kind==Artifact::Code;}),"code fence");
+        auto id=imageId();
+        frame(id);
+        check(id&&frame(id),"embedded Vulkan image");
+        a.source=true;
+        check(!frame(id),"source mode");
+        app.dark=true;
+        a.open(app.root,app.root/"ui/ide-dark.png");
+        id=imageId();
+        check(a.standalone()&&id&&frame(id),"standalone dark preview");
+        a.zoom=2;
+        check(frame(id),"image zoom");
+        a.reply(app.root,"# Test\n![external](https://example.invalid/x.png)\n![outside](../x.png)\n![missing](missing.png)");
+        check(a.pictures.size()==3&&all_of(a.pictures.begin(),a.pictures.end(),[](auto& p){return !p.texture&&!p.error.empty();}),"blocked and missing images");
+        a.open(app.root,app.root.parent_path()/"outside.md");
+        check(!a.error.empty()&&a.markdown.empty(),"outside document");
+        a.clear();
+        app.chats[0].messages.push_back({Role::Assistant,"# Hello\n![image](ui/agent.png)"});
+        app.toggleArtifact();
+        id=imageId();
+        check(a.title=="Agent response"&&id&&frame(id),"chat preview");
+        app.newChat();
+        check(!a.visible&&a.pictures.empty(),"chat isolation");
+        for(int i=0;i<16;++i){
+            a.open(app.root,app.root/"ui/agent.png");
+            id=imageId();
+            check(id&&frame(id),"texture reuse");
+            a.clear();
+        }
+    }
+    imgui_window::shutdown();
+    ImGui::DestroyContext();
+    DestroyWindow(hwnd);
+    CoUninitialize();
+    std::cout<<"Artifact passed="<<passed<<" failed="<<failed<<"\n";
+    return failed?1:0;
+}

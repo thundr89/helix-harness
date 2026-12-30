@@ -1,4 +1,6 @@
 #include "helix/agent_core.hpp"
+#include "helix/skills.hpp"
+#include "helix/guardrails.hpp"
 #include "helix/basalt_local_backend.hpp"
 
 #include <cstdio>
@@ -9,6 +11,13 @@
 #include <vector>
 
 namespace {
+
+void list_skills(const std::filesystem::path& workspace) {
+    const helix::Skills catalog(workspace);
+    std::printf("%zu skills. Start a request with $name or $first $second.\n", catalog.list().size());
+    for (const auto& entry : catalog.list())
+        std::printf("$%s [%s] %s\n", entry.name.c_str(), entry.source.c_str(), entry.description.c_str());
+}
 
 bool run_1a_unit_tests(const std::filesystem::path& ws) {
     std::printf("=== [1A UNIT] PermissionManager & ReadTools ===\n");
@@ -44,22 +53,22 @@ bool run_1a_unit_tests(const std::filesystem::path& ws) {
         auto pr = pm.check_tool(tc, vr.parsed_args);
         check("write outside workspace denied", vr.ok && pr.decision == helix::PermissionDecision::Deny);
     }
-    // 3. run_cmd requires approval
+    // 3. run_cmd blocked by Guardrails
     {
         helix::ParsedToolCall tc{"u4", "run_cmd", R"({"cmd":"echo hi"})"};
         auto vr = val.validate(tc);
         auto pr = pm.check_tool(tc, vr.parsed_args);
-        check("run_cmd requires approval", vr.ok && pr.decision == helix::PermissionDecision::RequireApproval);
+        check("run_cmd blocked by Guardrails", vr.ok && pr.decision == helix::PermissionDecision::Deny);
     }
-    // 4. helix_action build allowed by profile, clean requires approval
+    // 4. Guardrails supersede profile permissions
     {
         helix::ParsedToolCall tc1{"u5", "helix_action", R"({"action":"build"})"};
         auto vr1 = val.validate(tc1);
-        check("helix_action build allowed", pm.check_tool(tc1, vr1.parsed_args).decision == helix::PermissionDecision::Allow);
+        check("helix_action build denied", pm.check_tool(tc1, vr1.parsed_args).decision == helix::PermissionDecision::Deny);
 
         helix::ParsedToolCall tc2{"u6", "helix_action", R"({"action":"clean"})"};
         auto vr2 = val.validate(tc2);
-        check("helix_action clean requires approval", pm.check_tool(tc2, vr2.parsed_args).decision == helix::PermissionDecision::RequireApproval);
+        check("helix_action clean denied", pm.check_tool(tc2, vr2.parsed_args).decision == helix::PermissionDecision::Deny);
     }
     // 5. Cloud forwarding always requires approval
     {
@@ -391,18 +400,14 @@ int run_1a_self_test(const std::string& model_path, const std::filesystem::path&
                 edited_ok ? 1 : 0, undo_ok ? 1 : 0, restored_ok ? 1 : 0,
                 static_cast<unsigned long long>(res1b.tx_id));
 
-    // ---- [1C LIVE] Approved run_cmd + TraceLogger verification ----
-    std::printf("\n=== [1C LIVE] Approved run_cmd + TraceLogger ===\n");
+    // ---- [1C LIVE] Workspace inspection + TraceLogger verification ----
+    std::printf("\n=== [1C LIVE] Workspace inspection + TraceLogger ===\n");
     agent.reset();
-    cb.on_approval_request = [](const helix::ParsedToolCall& tc, const helix::PermissionResult&) -> bool {
-        std::printf("  [auto-approved for self-test] %s %s\n", tc.name.c_str(), tc.arguments_json.c_str());
-        return true;
-    };
     cb.on_loop_detected = [](const std::string& reason) {
         std::printf("\n[LOOP GUARD] %s\n", reason.c_str());
     };
     const auto res1c = agent.run_user_turn(
-        "Use run_cmd to execute 'cmake --version' and tell me the CMake version number in one sentence.",
+        "Use read_lines on CMakeLists.txt to find the required CMake version and report it in one sentence.",
         sp, budget, cb);
     const bool trace_exists = std::filesystem::exists(agent.trace_logger().path());
     std::printf("\n=== 1C LIVE SUMMARY ===\n");
@@ -441,7 +446,7 @@ int run_interactive(const std::string& model_path, const std::filesystem::path& 
                 agent.profile().name.c_str(),
                 static_cast<long long>(oh.value_or(-1)),
                 ws.generic_string().c_str());
-    std::printf("Commands: /undo, /reset, /profile <HELIX-Engine|CoD1-GSC|General>, /quit\n\n");
+    std::printf("Commands: /skills, $name <request>, /undo, /reset, /profile <HELIX-Engine|CoD1-GSC|General>, /quit\n\n");
 
     helix::SamplingParams sp;
     sp.max_tokens = 1024;
@@ -477,6 +482,10 @@ int run_interactive(const std::string& model_path, const std::filesystem::path& 
         if (!std::getline(std::cin, line)) break;
         if (line.empty()) continue;
         if (line == "/quit" || line == "/exit") break;
+        if (line == "/skills") {
+            list_skills(ws);
+            continue;
+        }
         if (line == "/undo") {
             helix::RollbackReport rep;
             std::string uerr;
@@ -522,6 +531,7 @@ int main(int argc, char** argv) {
     int spec = 7;
     bool self_test = false;
     bool unit_only = false;
+    bool show_skills = false;
     bool enable_thinking = true;
 
     for (int i = 1; i < argc; ++i) {
@@ -532,15 +542,26 @@ int main(int argc, char** argv) {
         else if (a == "--spec" && i + 1 < argc) spec = std::atoi(argv[++i]);
         else if (a == "--self-test") self_test = true;
         else if (a == "--unit-only") unit_only = true;
+        else if (a == "--list-skills") show_skills = true;
         else if (a == "--no-think") enable_thinking = false;
     }
 
+    if (show_skills) {
+        list_skills(ws);
+        return 0;
+    }
+    ws = std::filesystem::absolute(ws).lexically_normal();
+    if ((unit_only || self_test) && !helix::guardrails::writable(ws, ws / ".helix_tool_logs")) {
+        std::fprintf(stderr, "Guardrails: tests require a writable workspace.\n");
+        return 2;
+    }
     if (unit_only) {
         return (run_1a_unit_tests(ws) && run_1b_unit_tests(ws) && run_1c_unit_tests(ws)) ? 0 : 1;
     }
     if (model_path.empty()) {
         std::fprintf(stderr,
-                     "Usage: helix_agent_cli --model <path.basalt> [--workspace <dir>] [--profile HELIX-Engine|CoD1-GSC|General] "
+                     "Usage: helix_agent_cli --list-skills [--workspace <dir>]\n"
+                     "       helix_agent_cli --model <path.basalt> [--workspace <dir>] [--profile HELIX-Engine|CoD1-GSC|General] "
                      "[--spec 7] [--no-think] [--self-test | --unit-only]\n");
         return 2;
     }

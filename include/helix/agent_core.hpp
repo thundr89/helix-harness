@@ -87,7 +87,6 @@ private:
     SnapshotManager snapshots_;
     ReadTools read_tools_;
     EditTools edit_tools_;
-    ShellTools shell_tools_;
     LoopGuard loop_guard_;
     TraceLogger trace_logger_;
     std::vector<ToolSchema> tool_schemas_;

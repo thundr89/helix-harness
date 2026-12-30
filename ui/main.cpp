@@ -62,7 +62,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
     if (wcsstr(args, L"--ide"))
         app.ide = true;
     if (wcsstr(args, L"--settings")) {
-        auto page = wcsstr(args, L"--settings=backends") ? View::Page::Backend
+        auto page = wcsstr(args, L"--settings=skills") ? View::Page::Skills
+                  : wcsstr(args, L"--settings=backends") ? View::Page::Backend
+                  : wcsstr(args, L"--settings=guardrails") ? View::Page::Guardrails
                   : wcsstr(args, L"--settings=general") ? View::Page::General
                   : app.ide ? View::Page::Editor : View::Page::Agent;
         app.showSettings(page);

@@ -1,3 +1,4 @@
+#include "helix/guardrails.hpp"
 #include "helix/read_tools.hpp"
 
 #include <algorithm>
@@ -79,9 +80,10 @@ ToolOutput ReadTools::apply_budget(const std::string& raw,
 
     // Persist full output to local log directory
     std::error_code ec;
-    std::filesystem::create_directories(log_dir_, ec);
     const auto log_path = log_dir_ / (call_id + ".log");
-    {
+    if (call_id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == call_id.npos &&
+        guardrails::within(log_dir_, log_path) && guardrails::writable(workspace_root_, log_path)) {
+        std::filesystem::create_directories(log_dir_, ec);
         std::ofstream ofs(log_path, std::ios::binary | std::ios::trunc);
         if (ofs) {
             ofs.write(raw.data(), static_cast<std::streamsize>(raw.size()));
@@ -217,6 +219,7 @@ ToolOutput ReadTools::run_search_code(const std::filesystem::path& search_root,
             search_root, std::filesystem::directory_options::skip_permission_denied, ec);
         for (; !ec && it != std::filesystem::recursive_directory_iterator() && found < max_results; it.increment(ec)) {
             const auto& entry = *it;
+            if (guardrails::link(entry.path())) { it.disable_recursion_pending(); continue; }
             if (entry.is_directory(ec)) {
                 if (is_ignored_dir(entry.path().filename().string())) {
                     it.disable_recursion_pending();
@@ -255,6 +258,7 @@ ToolOutput ReadTools::run_list_dir(const std::filesystem::path& dir_root,
     for (; !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
         const int depth = it.depth() + 1;
         const auto& entry = *it;
+        if (guardrails::link(entry.path())) { it.disable_recursion_pending(); continue; }
         const std::string fname = entry.path().filename().string();
         if (entry.is_directory(ec)) {
             if (is_ignored_dir(fname) || depth >= max_depth) {

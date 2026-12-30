@@ -1,3 +1,4 @@
+#include "helix/guardrails.hpp"
 #include "helix/snapshot_manager.hpp"
 
 #include <array>
@@ -110,6 +111,10 @@ bool SnapshotManager::atomic_write_file(const std::filesystem::path& path,
                                         const std::string& content,
                                         std::string& err) {
     std::error_code ec;
+    if (!guardrails::writable(path.parent_path(), path)) {
+        err = "Guardrails: write denied";
+        return false;
+    }
     if (path.has_parent_path()) {
         std::filesystem::create_directories(path.parent_path(), ec);
         if (ec) {
@@ -122,6 +127,20 @@ bool SnapshotManager::atomic_write_file(const std::filesystem::path& path,
     const std::filesystem::path tmp =
         path.parent_path() / ("." + path.filename().string() + ".helix_tmp." + std::to_string(seq));
 
+#ifdef _WIN32
+    HANDLE file = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) { err = "cannot create exclusive temporary file"; return false; }
+    DWORD written = 0;
+    bool ok = content.size() <= MAXDWORD &&
+        WriteFile(file, content.data(), static_cast<DWORD>(content.size()), &written, nullptr) &&
+        written == content.size();
+    CloseHandle(file);
+    if (!ok) {
+        DeleteFileW(tmp.c_str());
+        err = "failed writing temporary file";
+        return false;
+    }
+#else
     {
         std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
         if (!ofs) {
@@ -139,6 +158,7 @@ bool SnapshotManager::atomic_write_file(const std::filesystem::path& path,
             return false;
         }
     }
+#endif
 
 #ifdef _WIN32
     const std::wstring wtmp = tmp.wstring();
@@ -244,6 +264,10 @@ bool SnapshotManager::rollback_transaction(TransactionId tx_id, RollbackReport& 
     // Roll back in reverse order; preserve any file modified externally since the agent wrote it.
     for (auto it = tx->entries.rbegin(); it != tx->entries.rend(); ++it) {
         const FileSnapshotEntry& e = *it;
+        if (!guardrails::writable(e.path.parent_path(), e.path)) {
+            report.conflicts.push_back({e.path, "Guardrails: restore denied", e.written_hash, {}});
+            continue;
+        }
         std::string cur_hash, cur_bytes;
         const bool exists_now = hash_file_on_disk(e.path, cur_hash, cur_bytes);
 

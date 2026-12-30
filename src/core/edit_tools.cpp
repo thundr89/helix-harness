@@ -1,3 +1,4 @@
+#include "helix/guardrails.hpp"
 #include "helix/edit_tools.hpp"
 
 #include <algorithm>
@@ -40,6 +41,8 @@ ToolOutput EditTools::execute_edit_block(TransactionId tx_id,
                                          const JsonValue& parsed_args,
                                          const std::filesystem::path& resolved_path,
                                          int output_token_limit) const {
+    if (!guardrails::writable(workspace_root_, resolved_path))
+        return {false, "Guardrails: read-only path", false, {}};
     const JsonValue* tv = parsed_args.get("target");
     const JsonValue* rv = parsed_args.get("replacement");
     if (!tv || !tv->is_string() || tv->s.empty() || !rv || !rv->is_string()) {

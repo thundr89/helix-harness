@@ -65,6 +65,7 @@ struct View : State {
         for (int i = 0; i < 11; ++i)
             editorFonts[i] = load("consola", float(i + 14), chars);
         mono = editorFonts[4];
+        selectedFolder = root;
         expanded = {root / "src", root / "include", root / "include/helix"};
     }
     void theme() {
@@ -276,7 +277,11 @@ struct View : State {
         ui::TextDisabled("Applied immediately. Windows may ask for approval.");
         ui::TextDisabled("Restart the affected app if needed.");
     }
-    enum class Page { Agent, Editor, Backend, General };
+    enum class Page { Agent, Editor, Backend, Skills, Guardrails, General };
+    optional<helix::Skills> catalog;
+    vector<string> skillNames, originalSkills;
+    string skillQuery, skillTask;
+    void skillPage();
     Page settingsPage = Page::Agent;
     Preferences draftSettings;
     bool settingsRequested = false;
@@ -322,20 +327,45 @@ struct View : State {
     bool changeWorkspace(const fs::path &path, bool create) {
         if (!switchWorkspace(path, create))
             return false;
+        selectedFolder = root;
         expanded = {root / "src", root / "include", root / "include/helix"};
         filter.clear();
         findOpen = findFocus = scroll = false;
         focus = true;
         return true;
     }
+    enum class CreateKind { Workspace, File, Folder };
+    CreateKind creating = CreateKind::Workspace;
+    fs::path selectedFolder;
+    bool createItem(const fs::path &target) {
+        if (creating == CreateKind::Workspace)
+            return changeWorkspace(target, true);
+        const bool folder = creating == CreateKind::Folder;
+        if (!workspace::createItem(root, target, folder)) {
+            if (!guardrails::within(root, target) || !guardrails::writable(root, target)) {
+                MessageBoxW(win, L"Choose a writable folder inside the workspace.", L"Guardrails", MB_ICONWARNING);
+                return false;
+            }
+            MessageBoxW(win, L"Could not create this item. Check the name, permissions and existing files.",
+                        L"Explorer", MB_ICONWARNING);
+            return false;
+        }
+        selectedFolder = folder ? target : target.parent_path();
+        for (auto dir = selectedFolder; !dir.empty() && dir != root && dir != dir.root_path(); dir = dir.parent_path())
+            expanded.insert(dir);
+        if (!folder) open(target);
+        return true;
+    }
     void newWorkspaceDialog() {
+        const bool project = creating == CreateKind::Workspace;
+        const bool file = creating == CreateKind::File;
         ui::PushStyleVar(ImGuiStyleVar_WindowPadding, {20, 18});
-        if (ui::BeginPopupModal("New workspace", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            ui::TextUnformatted("Workspace name");
+        if (ui::BeginPopupModal(project ? "New workspace" : file ? "New file" : "New folder", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ui::TextUnformatted(project ? "Workspace name" : file ? "File name" : "Folder name");
             if (ui::IsWindowAppearing())
                 ui::SetKeyboardFocusHere();
             ui::SetNextItemWidth(400);
-            bool enter = ui::InputTextWithHint("##name", "My project", &workspaceName,
+            bool enter = ui::InputTextWithHint("##name", project ? "My project" : file ? "main.cpp" : "src", &workspaceName,
                                                ImGuiInputTextFlags_EnterReturnsTrue);
             ui::Spacing();
             ui::TextUnformatted("Create in");
@@ -351,9 +381,9 @@ struct View : State {
             bool valid = workspace::validName(name.native());
             ui::Spacing();
             if (!workspaceName.empty() && !valid)
-                ui::TextDisabled("Enter a valid Windows folder name.");
+                ui::TextDisabled("Enter a valid Windows name.");
             else
-                ui::TextDisabled("A new folder will be created for this workspace.");
+                ui::TextDisabled("%s", project ? "A new folder will be created for this workspace." : "Existing items will not be overwritten.");
             ui::Spacing();
             if (ui::Button("Cancel", {100, 32}) || ui::IsKeyPressed(ImGuiKey_Escape))
                 ui::CloseCurrentPopup();
@@ -361,8 +391,8 @@ struct View : State {
             ui::BeginDisabled(!valid);
             ui::PushStyleColor(ImGuiCol_Button, tint);
             ui::PushStyleColor(ImGuiCol_Text, accent);
-            if ((ui::Button("Create workspace", {185, 32}) || enter) && valid &&
-                changeWorkspace(workspaceParent / name, true))
+            if ((ui::Button(project ? "Create workspace" : file ? "Create file" : "Create folder", {185, 32}) || enter) && valid &&
+                createItem(workspaceParent / name))
                 ui::CloseCurrentPopup();
             ui::PopStyleColor(2);
             ui::EndDisabled();
@@ -376,6 +406,7 @@ struct View : State {
         text(left - 65, 80, "Ctrl+N", accent, caption);
         ui::BeginDisabled(llm.busy);
         if (button("newWorkspace", 12, 109, left - 24, "\uE8F4", "New workspace")) {
+            creating = CreateKind::Workspace;
             workspaceParent = root.parent_path();
             workspaceName.clear();
             ui::OpenPopup("New workspace");
@@ -490,15 +521,21 @@ struct View : State {
         if (ide && button("active", x + 43, row, 33, "\uE8A5", "", false, "Attach selection or active file"))
             attachDoc();
         float m = x + (ide ? 79 : 47);
-        if (hit("choose", m, row, 144, 32))
+        bool compact = w < 490;
+        if (button("skills", m, row, compact ? 33.f : 83.f, "\uE82D", compact ? "" : "Skills",
+                   Skills::requested(c.draft), "Choose skills   Ctrl+K"))
+            showSettings(Page::Skills);
+        m += compact ? 36 : 86;
+        float modelWidth = min(144.f, x + w - m - 53);
+        if (hit("choose", m, row, modelWidth, 32))
             showSettings(Page::Backend);
         text(m + 7, row + 8,
              provider().displayName(model().model), ink,
-             caption, 108);
-        text(m + 117, row + 10, "\uE70D", muted, icon);
-        if (w > 410 && button("think", m + 148, row, 112, "\uEA80", "Think", thinking, "Toggle thinking"))
+             caption, modelWidth - 30);
+        text(m + modelWidth - 20, row + 10, "\uE70D", muted, icon);
+        if (w > 490 && button("think", m + 148, row, 92, "\uEA80", "Think", thinking, "Toggle thinking"))
             thinking = !thinking;
-        if (w > 530)
+        if (w > 570)
             text(x + w - 144, row + 8, "Ctrl+Enter", muted, caption);
         bool click =
             hit("send", x + w - 48, row, 34, 34, llm.busy ? "Stop   Esc" : "Send   Ctrl+Enter", false);
@@ -598,7 +635,7 @@ struct View : State {
              it != end && !ec; it.increment(ec)) {
             auto f = it->path();
             auto name = shortName(f);
-            if (name.starts_with(".") || name == "build" || it->is_symlink(ec))
+            if (name == ".git" || name == ".helix_tool_logs" || name == ".helix_traces" || guardrails::link(f))
                 continue;
             entries.emplace_back(!it->is_directory(ec), f);
         }
@@ -607,8 +644,9 @@ struct View : State {
             float y = 158.f + row++ * 29 - ui::GetScrollY(), x = 21.f + level * 14.f;
             bool openDir = expanded.contains(f);
             if (y > 126 && y < H - 28) {
-                bool selected = file && !docs.empty() && docs[active]->path == f;
+                bool selected = file ? !docs.empty() && docs[active]->path == f : selectedFolder == f;
                 if (hit(utf(f), 7, y, left - 21, 28, "", !selected)) {
+                    selectedFolder = file ? f.parent_path() : f;
                     if (file)
                         open(f);
                     else if (openDir)
@@ -629,6 +667,30 @@ struct View : State {
     }
     void explorer() {
         text(19, 73, "Explorer", ink, bold);
+        auto addButton = [&](float x, bool folder) {
+            bool pressed = hit(folder ? "newFolder" : "newFile", x, 64, 32, 32, folder ? "New folder" : "New file");
+            if (folder) {
+                rect(x+7, 75, 16, 11, muted, 2, true);
+                dl->AddLine({x+8, 73}, {x+14, 73}, muted, 1.5f);
+            } else {
+                rect(x+9, 72, 12, 15, muted, 2, true);
+                dl->AddLine({x+12, 77}, {x+18, 77}, muted);
+            }
+            dl->AddCircleFilled({x+22, 85}, 6, panel);
+            dl->AddLine({x+18, 85}, {x+26, 85}, ink, 1.5f);
+            dl->AddLine({x+22, 81}, {x+22, 89}, ink, 1.5f);
+            return pressed;
+        };
+        bool newFile = addButton(left - 118, false);
+        bool newFolder = addButton(left - 82, true);
+        if (newFile || newFolder) {
+            creating = newFile ? CreateKind::File : CreateKind::Folder;
+            workspaceName.clear();
+            workspaceParent = selectedFolder.empty() ? root : selectedFolder;
+            ui::OpenPopup(newFile ? "New file" : "New folder");
+        }
+        if (hit("rootFolder", 8, 108, left - 16, 32, "Select workspace root"))
+            selectedFolder = root;
         if (button("openFile", left - 46, 64, 32, "\uE8E5", "", false, "Open file   Ctrl+O"))
             open(pick(win));
         text(20, 119, "\uE8DA", muted, icon);
@@ -690,7 +752,9 @@ struct View : State {
         auto &d = *docs[active];
         auto &e = d.editor;
         text(left + 14, 108, utf(d.path.lexically_relative(root)), muted, caption, w - 143);
-        if (button("save", right - 84, 100, 78, "\uE74E", "Save", false, "Save   Ctrl+S"))
+        if (e.IsReadOnly())
+            text(right - 86, 108, "Read-only", muted, caption);
+        else if (button("save", right - 84, 100, 78, "\uE74E", "Save", false, "Save   Ctrl+S"))
             d.save(win);
         if (button("searchCode", right - 120, 100, 32, "\uE721", "", false, "Find   Ctrl+F")) {
             findOpen = !findOpen;
@@ -754,6 +818,8 @@ struct View : State {
         if (io.KeyCtrl && !ui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
             if (ui::IsKeyPressed(ImGuiKey_Comma, false))
                 showSettings(ide ? Page::Editor : Page::Agent);
+            if (ui::IsKeyPressed(ImGuiKey_K, false))
+                showSettings(Page::Skills);
             if (ide && ui::IsKeyPressed(ImGuiKey_F, false))
                 findOpen = findFocus = true;
             if (ui::IsKeyPressed(ImGuiKey_B, false))

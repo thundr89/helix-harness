@@ -1,3 +1,4 @@
+#include "helix/guardrails.hpp"
 #include "helix/permission_manager.hpp"
 
 #include <algorithm>
@@ -49,32 +50,21 @@ PermissionManager::PermissionManager(std::filesystem::path workspace_root, Profi
 bool PermissionManager::resolve_workspace_path(const std::string& rel_or_abs,
                                                std::filesystem::path& out_path,
                                                std::string& err) const {
-    std::error_code ec;
-    std::filesystem::path candidate = rel_or_abs.empty()
-                                          ? workspace_root_
-                                          : std::filesystem::path(rel_or_abs);
-    if (candidate.is_relative()) {
+    err = "Guardrails: path outside workspace or temporary storage, or unsafe link.";
+    if (rel_or_abs.find('\0') != std::string::npos) return false;
+    std::filesystem::path candidate;
+    try {
+        candidate = std::filesystem::path(std::u8string_view(
+            reinterpret_cast<const char8_t*>(rel_or_abs.data()), rel_or_abs.size()));
+    } catch (const std::filesystem::filesystem_error&) { return false; }
+    const bool relative = candidate.is_relative();
+    if (relative) {
+        if (candidate.has_root_path()) return false;
         candidate = workspace_root_ / candidate;
     }
-    candidate = std::filesystem::weakly_canonical(candidate, ec);
-    if (ec) {
-        err = "cannot canonicalize path: " + ec.message();
-        return false;
-    }
-
-    // Strict prefix check using lexically_relative (works across Windows drive letters too)
-    const auto rel = candidate.lexically_relative(workspace_root_);
-    if (rel.empty()) {
-        // Different root/drive on Windows
-        err = "path escapes workspace root";
-        return false;
-    }
-    for (const auto& part : rel) {
-        if (part == "..") {
-            err = "path escapes workspace root";
-            return false;
-        }
-    }
+    if (!guardrails::within(workspace_root_, candidate) &&
+        (relative || !guardrails::within(guardrails::temp(), candidate))) return false;
+    err.clear();
     out_path = candidate;
     return true;
 }
@@ -108,9 +98,10 @@ PermissionResult PermissionManager::check_tool(const ParsedToolCall& call, const
             return res;
         }
         std::string perr;
-        if (!resolve_workspace_path(pv->s, res.resolved_path, perr)) {
+        if (!resolve_workspace_path(pv->s, res.resolved_path, perr) ||
+            !guardrails::writable(workspace_root_, res.resolved_path)) {
             res.decision = PermissionDecision::Deny;
-            res.reason = "write outside workspace is forbidden: " + perr;
+            res.reason = perr.empty() ? "Guardrails: read-only path" : perr;
             return res;
         }
         res.decision = PermissionDecision::Allow;
@@ -118,25 +109,9 @@ PermissionResult PermissionManager::check_tool(const ParsedToolCall& call, const
         return res;
     }
 
-    // Pre-approved HELIX actions from profile
-    if (call.name == "helix_action") {
-        const JsonValue* av = parsed_args.get("action");
-        const std::string action = (av && av->is_string()) ? av->s : "";
-        const auto& allowed = profile_.allowed_helix_actions;
-        if (std::find(allowed.begin(), allowed.end(), action) != allowed.end()) {
-            res.decision = PermissionDecision::Allow;
-            res.reason = "profile-approved helix_action";
-        } else {
-            res.decision = PermissionDecision::RequireApproval;
-            res.reason = "helix_action '" + action + "' is not pre-approved in profile " + profile_.name;
-        }
-        return res;
-    }
-
-    // Arbitrary shell execution always requires explicit user approval
-    if (call.name == "run_cmd") {
-        res.decision = PermissionDecision::RequireApproval;
-        res.reason = "arbitrary shell execution requires user approval";
+    // Neither approval nor a profile confines a child process to writable roots.
+    if (call.name == "run_cmd" || call.name == "helix_action") {
+        res.reason = "Guardrails: unsandboxed command execution is disabled";
         return res;
     }
 

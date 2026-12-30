@@ -45,6 +45,8 @@ A fogaskerék az aktív nézet beállításait nyitja meg. Az üzenetmező alatt
 | Agent Window | Eszközhasználat, projektprofil, gondolkodás, lépések, időkeret, tokenlimitek, hőmérséklet |
 | IDE | Betűméret, tabulátorszélesség, szintaxiskiemelés, szóközjelölés és az Agent panel |
 | Backends | Motor, modell, kontextusméret és a kiválasztott motor saját paraméterei |
+| Skills | Helyi skillek keresése és kiválasztása az aktuális üzenethez |
+| Guardrails | A munkaterület írási állapota, védett helyek, ideiglenes mappa és sandbox |
 | General | Sötét téma, oldalsáv, teljesítménymutatók és a RivaTuner kijelzése |
 
 A **Save changes** menti a változtatásokat, a **Cancel** elveti őket. Az RTSS-kapcsolók és az **Unload model now** azonnal hatnak. A modellbetöltést érintő változás után a következő kérés tölti be újra a modellt. A megjelenítés módosítása nem üríti a VRAM-ot. Az alapértelmezett Basalt-konfiguráció 32k kontextust, FP8 KV-t, teljes KV-foglalást, 7-es spekulatív ablakot és 1024 MiB tartalékot használ.
@@ -54,6 +56,27 @@ Jelenleg csak a Basalt van regisztrálva. Új motorhoz az ILlmBackend implement�
 A fogaskerék menüben az Agent mode (Tools) bekapcsolásával az AgentCore a kiválasztott projektprofil eszközeit és jóváhagyási szabályait használja. Kikapcsolt állapotban a Chat only mód a beszélgetéssel és a kézzel csatolt szöveggel dolgozik. Az IDE Attach editor gombja a kijelölést vagy annak hiányában az aktív fájl teljes aktuális szövegét csatolja. A csatolási limit 48 000 bájt, az IDE UTF-8 szövegfájlokat nyit meg 1 MiB-ig. Ha a fájl időközben változott a lemezen, a mentés leáll. Másold ki a módosításaidat, majd nyisd újra a fájlt az összevetéshez.
 
 A helyi beállítások és a beszélgetések a csatolt szöveggel együtt a %LOCALAPPDATA%\HelixUI mappába kerülnek, titkosítás nélkül. Az előzményeket a bal oldalsávban törölheted. Egyszerre egy példány használata javasolt.
+
+## Guardrails és az IDE fájlkezelése
+
+Az Explorer fejlécén az **Új fájl** és **Új mappa** ikon a kijelölt könyvtárban hoz létre egy elemet. A munkaterület nevére kattintva a gyökér választható ki. A **Browse...** másik projektmappát választ. A létrehozás nem ír felül meglévő fájlt. Az új fájl szerkesztőfülön nyílik meg.
+
+A Windows, a két Program Files könyvtár, a Users és az AppData csak olvasható, akkor is, ha valamelyik alkönyvtáruk a megnyitott projekt. Az IDE a munkaterületen kívüli fájlokat az engedélyezett ideiglenes tárhely kivételével csak olvasásra nyitja meg. A HELIX saját beállításait és előzményeit továbbra is az alkalmazás kezeli a saját LocalAppData könyvtárában.
+
+Az agent a modellhívás előtt szűrt eszközlistát kap. A fájlművelet előtt a HELIX ellenőrzi a konkrét útvonalat is. Az agent a munkaterület és az abszolút útvonallal megadott ideiglenes tárhely fájljaihoz fér hozzá. Csak olvasható workspace esetén szerkesztőeszközt sem kap. Ilyenkor a naplók a `%TEMP%\HelixSandbox` alatt különülnek el. A shell és a build parancsok az agentből nem indíthatók. A szabályok a HELIX műveleteire vonatkoznak, a Windows jogosultságait nem módosítják.
+
+## Skillek
+
+Az Agent Window és az IDE üzenetmezőjénél a **Skills** gomb vagy a **Ctrl+K** nyitja meg a keresőt. Jelölj ki egy vagy több skillt, majd kattints az **Apply** gombra. A nevüket közvetlenül az üzenet elejére is írhatod, például `$review Nézd át a módosításokat.` vagy `$review $review-security Ellenőrizd a jogosultságkezelést.` A CLI-ben a `/skills` listáz, modell betöltése nélkül pedig a `helix_agent_cli --list-skills --workspace <mappa>` használható.
+
+Saját skillhez hozz létre egy UTF-8 kódolású `.helix/skills/nev/SKILL.md` fájlt a projektben vagy a felhasználói mappádban, majd kattints a **Refresh** gombra. A Markdown szöveg elé opcionálisan `---` sorok közé tett `name` és `description` mezők kerülhetnek. A név alapértelmezésben a könyvtár neve.
+
+Azonos névnél az első találat érvényes. A teljes elérési út a sor fölé húzott egérrel ellenőrizhető. Idegen projektben kiválasztás előtt nézd meg a forrást.
+
+1. A munkaterületen a keresés sorrendje `.helix/skills`, `.agents/skills`, `.codex/skills`, `.opencode/skills`, `.claude/skills`, `skills`.
+2. A felhasználói mappában a sorrend `.helix/skills`, `.agents/skills`, `.codex/skills`, `.config/opencode/skills`, `.gemini/antigravity/skills`, `.claude/skills`.
+
+A HELIX csak az adott kéréshez és annak eszközlépéseihez illeszti be a kiválasztott útmutatókat. Az előzményekben a hivatkozás marad. A fájlonkénti és az összesített korlát 64 KiB. Ha a motor támogatja a tokenszámlálást, a bemenetnek a beállított válaszkerettel együtt bele kell férnie a kontextusba. A skill betöltése nem futtat szkripteket, nem tölti be automatikusan a hivatkozott fájlokat, és nem ad új eszközjogokat.
 
 ## Fordítás
 

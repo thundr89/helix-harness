@@ -21,6 +21,8 @@ add_library(helix_core STATIC
     src/backend/gemma4_dialect.cpp
     src/backend/qwen35_dialect.cpp
     src/core/tool_schema.cpp
+    src/core/skills.cpp
+    src/core/guardrails.cpp
     src/core/permission_manager.cpp
     src/core/read_tools.cpp
     src/core/snapshot_manager.cpp
@@ -34,9 +36,17 @@ target_include_directories(helix_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 target_compile_features(helix_core PUBLIC cxx_std_20)
+if(WIN32)
+    target_link_libraries(helix_core PUBLIC shell32 ole32 uuid user32)
+    add_executable(helix_guardrails_test EXCLUDE_FROM_ALL tests/guardrails_test.cpp)
+    target_link_libraries(helix_guardrails_test PRIVATE helix_core)
+endif()
 if(MSVC)
     target_compile_options(helix_core PRIVATE /W4 /utf-8 /Zc:__cplusplus)
 endif()
+
+add_executable(helix_skills_test EXCLUDE_FROM_ALL tests/skills_test.cpp)
+target_link_libraries(helix_skills_test PRIVATE helix_core)
 
 # ---- helix_backend_basalt (in-process Basalt ModelAdapter/ModelSession) --
 add_library(helix_backend_basalt STATIC

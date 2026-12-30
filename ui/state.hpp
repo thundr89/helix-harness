@@ -1,5 +1,7 @@
 #pragma once
 #include <helix/agent_core.hpp>
+#include <helix/skills.hpp>
+#include <helix/guardrails.hpp>
 #include "preferences.hpp"
 #include <TextEditor.h>
 #include <condition_variable>
@@ -42,6 +44,7 @@ struct Document {
     fs::path path;
     string original;
     TextEditor editor;
+    fs::path workspaceRoot;
     bool dirty = false;
     Document(fs::path p, string bytes) : path(p), original(bytes) {
         if (bytes.starts_with("\xef\xbb\xbf"))
@@ -83,6 +86,10 @@ struct Document {
     bool save(HWND win) {
         if (!dirty)
             return true;
+        if (!guardrails::writable(workspaceRoot, path)) {
+            MessageBoxW(win, L"This file is read-only.", L"Guardrails", MB_ICONWARNING);
+            return false;
+        }
         if (!fs::exists(path) || readFile(path) != original) {
             MessageBoxW(win, L"The file changed on disk. Save cancelled to protect external edits.", L"Helix",
                         MB_ICONWARNING);
@@ -321,7 +328,7 @@ struct Runtime {
         error.clear();
         metrics = {};
         ++id;
-        worker = thread([this, input = move(input), ws, profileName, thinking] {
+        worker = thread([this, input = move(input), ws, profileName, thinking]() mutable {
             try {
                 ensureLoaded(ws, profileName);
                 if (!stop) {
@@ -330,6 +337,14 @@ struct Runtime {
                     p.max_tokens = request.chatTokens;
                     p.temperature = request.temperature;
                     p.max_thinking_tokens = min(1500, p.max_tokens - 128);
+                    if (!input.empty() && Skills::requested(input.back().content)) {
+                        string expanded, issue;
+                        if (!Skills(ws).expand(input.back().content, expanded, issue))
+                            throw runtime_error(issue);
+                        input.back().content = move(expanded);
+                        if (!check_skill_budget(*engine, input, {}, p, issue))
+                            throw runtime_error(issue);
+                    }
                     auto r = engine->generate_stream(
                         id, input, {}, p,
                         [this](const StreamEvent &e) {
@@ -485,6 +500,8 @@ struct State : Preferences {
         error_code ec;
         if (!folder.is_absolute())
             return fail(L"Choose an absolute folder path.");
+        if (create && !guardrails::writable(folder, folder))
+            return fail(L"Guardrails: the selected location is read-only.");
         if (!create) {
             folder = fs::canonical(folder, ec);
             if (ec || !fs::is_directory(folder, ec))
@@ -549,6 +566,8 @@ struct State : Preferences {
                 (bytes.empty() || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
                                                       int(bytes.size()), nullptr, 0))) {
                 docs.push_back(make_unique<Document>(path, bytes));
+                docs.back()->workspaceRoot = root;
+                docs.back()->editor.SetReadOnly(!guardrails::writable(root, path));
                 active = int(docs.size()) - 1;
                 ide = true;
                 return;

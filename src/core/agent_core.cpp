@@ -1,4 +1,7 @@
+#include "helix/guardrails.hpp"
 #include "helix/agent_core.hpp"
+#include "helix/skills.hpp"
+#include <algorithm>
 
 #include <chrono>
 
@@ -8,6 +11,13 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+std::filesystem::path log_root(const std::filesystem::path& workspace) {
+    if (guardrails::writable(workspace, workspace)) return workspace;
+    const auto sandbox = guardrails::sandbox();
+    if (sandbox.empty() || !guardrails::writable({}, sandbox)) return workspace;
+    return sandbox / std::to_string(std::filesystem::hash_value(workspace));
+}
+
 }  // namespace
 
 AgentCore::AgentCore(ILlmBackend& backend,
@@ -16,17 +26,25 @@ AgentCore::AgentCore(ILlmBackend& backend,
     : backend_(backend),
       validator_(builtin_helix_tools()),
       perm_(workspace_root, std::move(profile)),
-      read_tools_(perm_.workspace_root(), perm_.workspace_root() / ".helix_tool_logs"),
+      read_tools_(perm_.workspace_root(), log_root(perm_.workspace_root()) / ".helix_tool_logs"),
       edit_tools_(perm_.workspace_root(), snapshots_),
-      shell_tools_(perm_.workspace_root(), perm_.workspace_root() / ".helix_tool_logs"),
-      trace_logger_(perm_.workspace_root() / ".helix_traces" / "session.jsonl"),
+      trace_logger_(log_root(perm_.workspace_root()) / ".helix_traces" / "session.jsonl"),
       tool_schemas_(validator_.tool_schemas()) {
     reset();
 }
 
 void AgentCore::reset() {
     messages_.clear();
-    messages_.push_back(Message{Role::System, perm_.profile().system_prompt, {}, {}});
+    const bool can_edit = guardrails::writable(perm_.workspace_root(), perm_.workspace_root());
+    tool_schemas_ = validator_.tool_schemas();
+    std::erase_if(tool_schemas_, [can_edit](const ToolSchema& tool) {
+        return tool.name != "read_lines" && tool.name != "list_dir" && tool.name != "search_code" &&
+               !(can_edit && tool.name == "edit_block");
+    });
+    auto system = perm_.profile().system_prompt + "\nGuardrails: no shell or build commands. "
+        "Windows, Program Files and user profiles are read-only except temporary storage. ";
+    system += can_edit ? "Only edit workspace or temporary files." : "This workspace is read-only.";
+    messages_.push_back(Message{Role::System, std::move(system), {}, {}});
     backend_.reset_session();
 }
 
@@ -49,7 +67,7 @@ bool AgentCore::undo_last_turn(RollbackReport& report, std::string& err) {
 
 std::optional<int64_t> AgentCore::measure_base_overhead(bool enable_thinking) const {
     std::vector<Message> probe = {
-        {Role::System, perm_.profile().system_prompt, {}, {}},
+        messages_.front(),
         {Role::User, "hi", {}, {}},
     };
     return backend_.count_tokens(probe, tool_schemas_, enable_thinking);
@@ -80,7 +98,31 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
         return r;
     };
 
+    const auto turn_index = messages_.size();
+    const bool uses_skills = Skills::requested(user_text);
+    std::string expanded;
+    if (uses_skills && !Skills(perm_.workspace_root()).expand(user_text, expanded, result.error)) {
+        result.stop_reason = "error";
+        return finalize_and_log(std::move(result));
+    }
     messages_.push_back(Message{Role::User, user_text, {}, {}});
+    // Keep instructions in every tool step of this turn, but never in saved conversation history.
+    struct RestorePrompt {
+        std::vector<Message>& messages;
+        size_t index;
+        std::string& original;
+        ~RestorePrompt() {
+            if (index < messages.size() && !original.empty()) messages[index].content.swap(original);
+        }
+    } restore{messages_, turn_index, expanded};
+    if (uses_skills) {
+        messages_.back().content.swap(expanded);
+        if (!check_skill_budget(backend_, messages_, tool_schemas_, base_sampling, result.error)) {
+            messages_.pop_back();
+            result.stop_reason = "error";
+            return finalize_and_log(std::move(result));
+        }
+    }
 
     for (int step = 1; step <= budget.max_steps; ++step) {
         if (cancel_requested_.load(std::memory_order_acquire)) {
@@ -204,6 +246,9 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
         const ValidationResult vr = validator_.validate(call);
         if (!vr.ok) {
             tout = ToolOutput{false, "validation_error: " + vr.error, false, {}};
+        } else if (std::none_of(tool_schemas_.begin(), tool_schemas_.end(),
+                                [&](const auto& t) { return t.name == call.name; })) {
+            tout = {false, "Guardrails: tool unavailable for this workspace", false, {}};
         } else {
             const PermissionResult pr = perm_.check_tool(call, vr.parsed_args);
             bool allowed = (pr.decision == PermissionDecision::Allow);
@@ -246,22 +291,6 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                                 tool_loop_reason = osc.reason;
                                 if (cb.on_loop_detected) cb.on_loop_detected(osc.reason);
                             }
-                        }
-                    }
-                } else if (call.name == "run_cmd" || call.name == "helix_action") {
-                    const int limit = vr.matched_spec ? vr.matched_spec->output_token_limit : 1500;
-                    const ShellExecResult sr = (call.name == "run_cmd")
-                                                   ? shell_tools_.execute_run_cmd(call.call_id, vr.parsed_args, limit)
-                                                   : shell_tools_.execute_helix_action(call.call_id, vr.parsed_args, limit);
-                    tout = sr.tool_output;
-                    ++result.tool_calls_executed;
-                    if (sr.exit_code == 0 && !sr.timed_out) {
-                        loop_guard_.clear_cmd_error();
-                    } else if (!sr.error_signature.empty()) {
-                        const auto clv = loop_guard_.record_cmd_error(sr.error_signature);
-                        if (clv.triggered) {
-                            tool_loop_reason = clv.reason;
-                            if (cb.on_loop_detected) cb.on_loop_detected(clv.reason);
                         }
                     }
                 }

@@ -33,7 +33,7 @@ class PermissionManager {
 public:
     PermissionManager(std::filesystem::path workspace_root, ProfileConfig profile);
 
-    /// Validates that `rel_or_abs` resolves strictly inside `workspace_root_`.
+    /// Validates that `rel_or_abs` stays in the workspace or explicitly names a temporary path.
     bool resolve_workspace_path(const std::string& rel_or_abs,
                                 std::filesystem::path& out_path,
                                 std::string& err) const;

@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <helix/guardrails.hpp>
 #include <shobjidl.h>
 #include <wrl/client.h>
 #include <filesystem>
@@ -51,6 +52,20 @@ inline bool validName(const std::wstring &name) {
     return stem != L"CON" && stem != L"PRN" && stem != L"AUX" && stem != L"NUL" &&
            !(stem.size() == 4 && (stem.starts_with(L"COM") || stem.starts_with(L"LPT")) &&
              std::wstring_view(L"0123456789¹²³").find(stem.back()) != std::wstring_view::npos);
+}
+
+// Only single new entries are accepted. Never truncate an existing file.
+inline bool createItem(const fs::path &root, const fs::path &target, bool folder) {
+    if (!validName(target.filename().native()) || !helix::guardrails::within(root, target) ||
+        !helix::guardrails::writable(root, target))
+        return false;
+    if (folder)
+        return CreateDirectoryW(target.c_str(), nullptr) != 0;
+    HANDLE h = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return false;
+    CloseHandle(h);
+    return true;
 }
 
 // Keep history outside the project. Preserve the existing TOOL history at its original path.

@@ -1,3 +1,4 @@
+#include "helix/guardrails.hpp"
 #include "helix/trace_logger.hpp"
 
 #include <chrono>
@@ -57,6 +58,10 @@ TraceLogger::TraceLogger(std::filesystem::path trace_file) : trace_file_(std::mo
 
 bool TraceLogger::log_turn(const TraceRecord& rec, std::string& err) const {
     std::error_code ec;
+    if (!guardrails::writable(trace_file_.parent_path(), trace_file_)) {
+        err = "Guardrails: trace path is read-only";
+        return false;
+    }
     if (trace_file_.has_parent_path()) {
         std::filesystem::create_directories(trace_file_.parent_path(), ec);
     }

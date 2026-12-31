@@ -12,6 +12,7 @@
 #include "helix/web_tools.hpp"
 
 #include <atomic>
+#include <set>
 #include <functional>
 #include <string>
 #include <vector>
@@ -98,6 +99,7 @@ private:
     TraceLogger trace_logger_;
     std::vector<ToolSchema> tool_schemas_;
     std::vector<Message> messages_;
+    std::set<std::string> missing_programs_;
     std::atomic<RequestId> next_req_id_{1};
     std::atomic<RequestId> active_req_id_{0};
     std::atomic<bool> cancel_requested_{false};

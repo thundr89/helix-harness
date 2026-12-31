@@ -35,6 +35,7 @@ AgentCore::AgentCore(ILlmBackend& backend,
 
 void AgentCore::reset() {
     messages_.clear();
+    missing_programs_.clear();
     const bool can_edit = guardrails::writable(perm_.workspace_root(), perm_.workspace_root());
     tool_schemas_ = validator_.tool_schemas();
     std::erase_if(tool_schemas_, [can_edit](const ToolSchema& tool) {
@@ -320,6 +321,8 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                 tout = {false, "Skipped: request up to eight reads or a single modifying action per step.", false, {}};
             } else if (!vr.ok) {
                 tout = ToolOutput{false, "validation_error: " + vr.error, false, {}};
+            } else if (call.name == "run_cmd" && missing_programs_.contains(ShellTools::program(vr.parsed_args))) {
+                tout = {false, "Program already confirmed missing in this session. Use a different tool.", false, {}};
             } else if (std::none_of(turn_tools.begin(), turn_tools.end(),
                                     [&](const auto& t) { return t.name == call.name; })) {
                 tout = {false, "Guardrails: tool unavailable for this workspace", false, {}};
@@ -368,6 +371,12 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                         auto run = ShellTools(perm_.workspace_root()).execute(call.name, vr.parsed_args,
                             vr.matched_spec->output_token_limit, cancel_requested_, end);
                         tout = std::move(run.tool_output);
+                        if (!run.missing_program.empty() && missing_programs_.insert(run.missing_program).second) {
+                            const auto note = "\nUnavailable in the sandbox: " + run.missing_program +
+                                ". Do not retry it. Use a different tool or report the missing dependency.";
+                            messages_.front().content += note;
+                            tout.content += note;
+                        }
                         if (run.launched) ++result.tool_calls_executed;
                         if (tout.ok) loop_guard_.clear_cmd_error();
                         else if (auto v = loop_guard_.record_cmd_error(run.error_signature); v.triggered) {

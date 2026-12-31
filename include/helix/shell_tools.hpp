@@ -9,7 +9,7 @@ namespace helix {
 struct ShellExecResult {
     bool launched = false, timed_out = false, cancelled = false;
     int exit_code = -1;
-    std::string raw_output, error_signature;
+    std::string raw_output, error_signature, missing_program;
     ToolOutput tool_output;
 };
 
@@ -17,6 +17,7 @@ class ShellTools {
   public:
     using Clock = std::chrono::steady_clock;
     explicit ShellTools(std::filesystem::path workspace) : root_(std::move(workspace)) {}
+    static std::string program(const JsonValue& args);
     static bool available(const std::filesystem::path &workspace, bool build);
     // Validation is shared by the approval gate and the process launcher.
     static std::string invalid(const std::string &tool, const JsonValue &args);

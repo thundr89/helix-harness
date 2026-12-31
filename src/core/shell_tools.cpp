@@ -2,6 +2,7 @@
 #include "helix/guardrails.hpp"
 #include <algorithm>
 #include <fstream>
+#include <sstream>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -140,7 +141,7 @@ wstring paths(initializer_list<fs::path> values) {
     }
     return out;
 }
-vector<wchar_t> environment(const fs::path &box) {
+vector<wchar_t> environment(const fs::path &box, wstring* searchPath = nullptr) {
     auto &t = tools();
     auto temp = box / "tmp", home = box / "home";
     auto inc = t.sdk / "Include" / t.sdkVersion, lib = t.sdk / "Lib" / t.sdkVersion;
@@ -173,6 +174,7 @@ vector<wchar_t> environment(const fs::path &box) {
             vars[L"VULKAN_SDK"] = t.vulkan.native();
         }
     }
+    if (searchPath) *searchPath = vars.at(L"PATH");
     vector<wchar_t> block;
     for (auto &[key, value] : vars) {
         auto pair = key + L"=" + value;
@@ -460,6 +462,24 @@ void run(const Box &box, const fs::path &exe, const wstring &arguments, const at
 #endif
 } // namespace
 
+// Only simple leading executable names are cached. Shell builtins, paths,
+// pipelines and script bodies do not prove that a program is missing.
+string ShellTools::program(const JsonValue& args) {
+    auto line = field(args,"cmd");
+    auto first = line.find_first_not_of(" @");
+    if (first == string::npos || line.find_first_of("&|<>()%;") != string::npos) return {};
+    auto name = line.substr(first, line.find_first_of(" ", first) - first);
+    if (name.size() > 96 || name.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.+") != string::npos) return {};
+    for (auto& ch : name) ch = char(tolower(static_cast<unsigned char>(ch)));
+    if (name.ends_with(".exe")) name.resize(name.size()-4);
+    static const set<string> builtins = {"assoc","break","call","cd","chdir","cls","color","copy","date",
+        "del","dir","echo","endlocal","erase","exit","for","ftype","goto","if","md","mkdir","mklink",
+        "move","path","pause","popd","prompt","pushd","rd","rem","ren","rename","rmdir","set","setlocal",
+        "shift","start","time","title","type","ver","verify","vol"};
+    return name.empty() || name.front()=='.' || builtins.contains(name) ? string{} : name;
+}
+
 bool ShellTools::available(const fs::path &root, bool build) {
 #ifdef _WIN32
     try {
@@ -590,6 +610,24 @@ ShellExecResult ShellTools::execute(const string &tool, const JsonValue &args, i
                 throw runtime_error("Invalid UTF-8 command.");
             text.resize(n);
             run(box, t.cmd, L"/d /s /c \"" + text + L"\"", cancel, end, result);
+            auto name = program(args);
+            if (result.exit_code != 0 && !name.empty() && !cancel && Clock::now() < end) {
+                wstring path;
+                environment(box.path, &path);
+                wistringstream dirs((box.path / "src").native() + L";" + path);
+                wstring dir;
+                bool absent = true;
+                while (absent && getline(dirs, dir, L';')) {
+                    for (auto ext : {"", ".exe", ".cmd", ".bat", ".com"}) {
+                        error_code ec;
+                        if (fs::exists(fs::path(dir) / (name + ext), ec) || ec) {
+                            absent = false;
+                            break;
+                        }
+                    }
+                }
+                if (absent) result.missing_program = name;
+            }
         } else {
             auto action = field(args, "action"), target = field(args, "target");
             const bool wantExport = args.get("export_artifacts") && args.get("export_artifacts")->is_bool() &&

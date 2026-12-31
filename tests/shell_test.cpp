@@ -93,6 +93,10 @@ int main() {
     cancel.join();
     stop = false;
     check(r.cancelled && !r.tool_output.ok, "cancel", r);
+    r = shell("helix_missing_0973 --version");
+    check(r.missing_program == "helix_missing_0973","confirmed missing in sandbox",r);
+    r = shell("cmd.exe /d /c exit 2");
+    check(r.missing_program.empty() && !r.tool_output.ok,"failed program is still present",r);
     r = shell("echo recovered");
     check(r.tool_output.ok && r.raw_output.find("recovered") != string::npos, "recovery", r);
 

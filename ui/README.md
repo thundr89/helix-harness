@@ -36,7 +36,7 @@ Nyisd meg a repó gyökerét, majd használd az **Explorer → Git** gombot vagy
 - Az **Internal** a beépített libgit2 könyvtárat használja. Ez az alapértelmezés. A commit helyi és aláíratlan, Git-hookokat nem futtat.
 - Az **External** a Program Files alatti Git for Windows git.exe programját indítja. Csak megbízható repóban használd, ahol a Git beállításait, szűrőit és hookjait is ismered.
 
-A **Refresh** a lemezre mentett állapotot olvassa be. Kattints egy fájlra a diff megtekintéséhez, a **+** vagy **−** gombra a teljes fájl stage vagy unstage műveletéhez. A **Commit staged** jóváhagyás után az index összes előkészített módosítását rögzíti. A panel a legutóbbi 30 commitot mutatja. Kapcsolt worktree és védett Git-metaadatok esetén csak olvasás érhető el. A műveleteket a felhasználó indítja, a modell nem kap új eszközt. Távoli szinkronizálás nincs.
+A **Refresh** a lemezre mentett állapotot olvassa be. Kattints egy fájlra a diff megtekintéséhez, a **+** vagy **−** gombra a teljes fájl stage vagy unstage műveletéhez. A **Commit staged** jóváhagyás után az index összes előkészített módosítását rögzíti. A panel a legutóbbi 30 commitot mutatja. Kapcsolt worktree és védett Git-metaadatok esetén csak olvasás érhető el. A műveleteket a felhasználó indítja a panelből; a modell a `git_change` eszközzel Ugyanazakat kérheti, de csak pontos előnézet és felhasználói jóváhagyás után ír, hálózati művelet nélkül. Távoli szinkronizálás nincs.
 
 ## Basalt és FFmpeg
 

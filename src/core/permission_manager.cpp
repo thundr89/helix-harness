@@ -1,3 +1,4 @@
+#include "helix/git_tools.hpp"
 #include "helix/guardrails.hpp"
 #include "helix/permission_manager.hpp"
 
@@ -105,6 +106,22 @@ PermissionResult PermissionManager::check_tool(const ParsedToolCall& call, const
         }
         res.decision = PermissionDecision::Allow;
         res.reason = "read-only Git inspection";
+        return res;
+    }
+
+    // Local Git change to the selected repository (TOOL-04). The preview shows
+    // the exact target and resulting change; approval gates the write, and
+    // execute() re-validates everything before touching the index or refs.
+    if (call.name == "git_change") {
+        const auto pv = GitChangeTools::preview(workspace_root_, parsed_args);
+        if (!pv.ok) {
+            res.decision = PermissionDecision::Deny;
+            res.reason = pv.error;
+            return res;
+        }
+        res.decision = PermissionDecision::RequireApproval;
+        res.reason = pv.text +
+                     "\nLocal only: no network, no push, no history rewrite, no forced ref updates.\n";
         return res;
     }
 

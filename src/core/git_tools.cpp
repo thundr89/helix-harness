@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
+#include <optional>
 #include <cwchar>
 #include <cwctype>
 #include <fstream>
@@ -1474,6 +1475,810 @@ ToolOutput GitTools::execute(const ParsedToolCall& call, const JsonValue& parsed
     ToolOutput raw = inspect(op->s, path, rev, limit, start_line, backend, cancel, deadline);
     if (!raw.ok) return raw;
     return apply_budget(raw.content, call.call_id, output_token_limit, workspace_root_, log_dir_);
+}
+
+// ---------------------------------------------------------------------------
+// TOOL-04: Git changes - stage, unstage, commit, branch creation.
+//
+// libgit2 only, in-process at the workspace root. git.exe is never used for
+// mutations, there is no network code path (no push/fetch/pull), and refs are
+// only ever created - never moved, deleted or force-updated. Destructive and
+// network Git actions stay behind the separately gated shell tool.
+//
+// Every request is validated twice: preview() renders the exact target and
+// resulting change for the approval dialog (read-only), and execute()
+// re-validates and re-checks repository state before mutating anything.
+
+GitChangeTools::GitChangeTools(std::filesystem::path workspace_root)
+    : workspace_root_(std::move(workspace_root)) {}
+
+namespace {
+
+struct ChangeJob {
+    std::string operation;  // stage|unstage|commit|branch
+    std::vector<std::string> paths;
+    std::string message;  // commit only
+    std::string branch;   // branch only
+    std::string rev = "HEAD";
+};
+
+bool has_control_char(std::string_view s) {
+    return std::any_of(s.begin(), s.end(),
+                       [](unsigned char c) { return c < 0x20 || c == 0x7f; });
+}
+
+std::string trimmed_copy(std::string_view s) {
+    size_t b = 0, e = s.size();
+    while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
+    return std::string(s.substr(b, e - b));
+}
+
+// Validates and normalizes one git_change request. `err` explains the first
+// problem found; the model gets it verbatim (mirrors GitTools::execute()).
+std::optional<ChangeJob> normalize_change(const fs::path& workspace_root,
+                                          const JsonValue& args, std::string& err) {
+    static const std::vector<std::string> kOps = {"stage", "unstage", "commit", "branch"};
+    ChangeJob job;
+    const JsonValue* op = args.get("operation");
+    if (op == nullptr || !op->is_string() ||
+        std::find(kOps.begin(), kOps.end(), op->s) == kOps.end()) {
+        err = "invalid or missing operation";
+        return std::nullopt;
+    }
+    job.operation = op->s;
+    const bool wants_paths = job.operation == "stage" || job.operation == "unstage";
+
+    const JsonValue* pv = args.get("paths");
+    const JsonValue* mv = args.get("message");
+    const JsonValue* bv = args.get("branch");
+    const JsonValue* rv = args.get("rev");
+
+    // Strict operation/argument pairing: a stray argument means the model is
+    // confused about what it asked for; say so instead of guessing.
+    if (!wants_paths && pv != nullptr && !pv->s.empty()) {
+        err = "paths applies to stage/unstage only";
+        return std::nullopt;
+    }
+    if (job.operation != "commit" && mv != nullptr && !mv->s.empty()) {
+        err = "message applies to commit only";
+        return std::nullopt;
+    }
+    if (job.operation != "branch" && bv != nullptr && !bv->s.empty()) {
+        err = "branch applies to the branch operation only";
+        return std::nullopt;
+    }
+    if (job.operation != "branch" && rv != nullptr) {
+        err = "rev applies to the branch operation only";
+        return std::nullopt;
+    }
+
+    if (wants_paths) {
+        if (pv == nullptr || !pv->is_string() || pv->s.find('\0') != std::string::npos) {
+            err = "stage/unstage requires a non-empty paths string";
+            return std::nullopt;
+        }
+        // Newline-separated workspace-relative paths.
+        size_t at = 0;
+        while (true) {
+            const auto nl = pv->s.find('\n', at);
+            const std::string part = trimmed_copy(std::string_view(pv->s).substr(
+                at, nl == std::string::npos ? std::string::npos : nl - at));
+            const bool last = nl == std::string::npos;
+            if (part.empty()) {
+                if (!last) {
+                    err = "empty path in paths";
+                    return std::nullopt;
+                }
+                break;
+            }
+            if (has_control_char(part)) {
+                err = "path contains a control character";
+                return std::nullopt;
+            }
+            if (part.starts_with('-')) {
+                err = "path must not start with '-'";
+                return std::nullopt;
+            }
+            fs::path p = wide_of(part);
+            if (p.has_root_path()) {
+                err = "path must be workspace-relative";
+                return std::nullopt;
+            }
+            p = p.lexically_normal();
+            const std::string generic = u8(p.generic_u8string());
+            if (generic.starts_with("..") || generic == ".git" || generic.starts_with(".git/")) {
+                err = "path must stay inside the workspace and away from .git";
+                return std::nullopt;
+            }
+            const fs::path full = workspace_root / p;
+            if (!guardrails::within(workspace_root, full)) {
+                err = "path outside the workspace";
+                return std::nullopt;
+            }
+            if (std::find(job.paths.begin(), job.paths.end(), generic) == job.paths.end())
+                job.paths.push_back(generic);
+            if (nl == std::string::npos) break;
+            at = nl + 1;
+        }
+        if (job.paths.empty()) {
+            err = "stage/unstage requires at least one path";
+            return std::nullopt;
+        }
+    }
+
+    if (job.operation == "commit") {
+        if (mv == nullptr || !mv->is_string() || mv->s.find('\0') != std::string::npos) {
+            err = "commit requires a message string";
+            return std::nullopt;
+        }
+        job.message = trimmed_copy(mv->s);
+        if (job.message.empty()) {
+            err = "commit message must not be empty";
+            return std::nullopt;
+        }
+        if (job.message.size() > 65536) {
+            err = "commit message too large (64 KiB limit)";
+            return std::nullopt;
+        }
+    }
+
+    if (job.operation == "branch") {
+        if (bv == nullptr || !bv->is_string() || bv->s.find('\0') != std::string::npos) {
+            err = "branch requires a name string";
+            return std::nullopt;
+        }
+        job.branch = trimmed_copy(bv->s);
+        if (job.branch.empty()) {
+            err = "branch name must not be empty";
+            return std::nullopt;
+        }
+        if (job.branch.size() > 512 || job.branch.starts_with('-') ||
+            job.branch.starts_with("refs/") || has_control_char(job.branch) ||
+            job.branch.find_first_of("~^:?*[\\") != std::string::npos ||
+            job.branch.find("..") != std::string::npos ||
+            job.branch.find("@{") != std::string::npos ||
+            job.branch.front() == '/' || job.branch.back() == '/' ||
+            job.branch.back() == '.' || job.branch.find("//") != std::string::npos ||
+            job.branch.ends_with(".lock")) {
+            err = "invalid branch name";
+            return std::nullopt;
+        }
+        int valid = 0;
+        const std::string full = "refs/heads/" + job.branch;
+        if (git_reference_name_is_valid(&valid, full.c_str()) != 0 || valid != 1) {
+            err = "invalid branch name";
+            return std::nullopt;
+        }
+        if (rv != nullptr) {
+            if (!rv->is_string() || rv->s.empty()) {
+                err = "rev must be a non-empty string";
+                return std::nullopt;
+            }
+            if (rv->s.size() > 512 || rv->s[0] == '-' || has_control_char(rv->s)) {
+                err = "unsafe revision specifier";
+                return std::nullopt;
+            }
+            job.rev = rv->s;
+        }
+    }
+    return job;
+}
+
+// Repository context shared by preview() and execute(): opened at the
+// workspace root, no search upwards, and refusing in-progress operations.
+struct ChangeRepo {
+    RepoHandle handle;
+    git_repository* r = nullptr;
+    bool unborn = false;
+    RefPtr head;          // valid when !unborn
+    CommitPtr parent;     // HEAD commit, valid when !unborn
+    TreePtr head_tree_obj;  // HEAD's tree, valid when !unborn
+    std::string branch;
+    std::string err;
+
+    bool open(const fs::path& root) {
+        if (handle.bad) {
+            err = "libgit2 could not initialize";
+            return false;
+        }
+        const int rc = git_repository_open_ext(&handle.repo, utf8_of(root).c_str(),
+                                               GIT_REPOSITORY_OPEN_NO_SEARCH, nullptr);
+        if (rc < 0) {
+            err = "workspace is not a Git repository: " + libgit2_err();
+            return false;
+        }
+        r = handle.repo;
+        std::error_code ec;
+        const char* wd = git_repository_workdir(r);
+        if (wd == nullptr || !fs::equivalent(root, wide_of(wd), ec)) {
+            err = "workspace is not the repository root";
+            return false;
+        }
+        if (git_repository_state(r) != GIT_REPOSITORY_STATE_NONE) {
+            err = "a Git operation is in progress; finish or abort it first";
+            return false;
+        }
+        const int hrc = git_repository_head(&head.p, r);
+        if (hrc == GIT_EUNBORNBRANCH) {
+            unborn = true;
+            // Name the branch HEAD will point at once the first commit lands.
+            RefPtr sym;
+            if (git_reference_lookup(&sym.p, r, "HEAD") == 0 &&
+                git_reference_type(sym.p) == GIT_REFERENCE_SYMBOLIC) {
+                const char* target = git_reference_symbolic_target(sym.p);
+                const std::string t = target != nullptr ? target : "";
+                constexpr std::string_view prefix = "refs/heads/";
+                if (t.starts_with(prefix)) branch = t.substr(prefix.size());
+            }
+            if (branch.empty()) branch = "(unnamed)";
+            return true;
+        }
+        if (hrc < 0) {
+            err = "cannot read HEAD: " + libgit2_err();
+            return false;
+        }
+        const char* name = git_reference_shorthand(head.p);
+        branch = name != nullptr ? name : "HEAD";
+        if (git_commit_lookup(&parent.p, r, git_reference_target(head.p)) < 0) {
+            err = "cannot read the HEAD commit: " + libgit2_err();
+            return false;
+        }
+        if (git_commit_tree(&head_tree_obj.p, parent.p) < 0) {
+            err = "cannot read the HEAD tree: " + libgit2_err();
+            return false;
+        }
+        return true;
+    }
+
+    git_tree* head_tree() const { return head_tree_obj.p; }
+};
+
+// Index entry positions whose path equals `path` or lies under it. One scan
+// per call; the index is free of conflicts by the time this runs.
+std::vector<size_t> index_positions_under(git_index* index, const std::string& path) {
+    std::vector<size_t> out;
+    const size_t count = git_index_entrycount(index);
+    out.reserve(std::min<size_t>(count, 64));
+    for (size_t i = 0; i < count; ++i) {
+        const git_index_entry* e = git_index_get_byindex(index, i);
+        if (e == nullptr || e->path == nullptr) continue;
+        const std::string ep(e->path);
+        if (ep == path || (ep.size() > path.size() && ep.starts_with(path + "/")))
+            out.push_back(i);
+    }
+    return out;
+}
+
+// Expands one requested path to the regular files it covers (the path itself
+// when it is a file; every regular file under it when it is a directory).
+// Bounded; .git trees are never descended into.
+bool expand_stage_path(const fs::path& root, const std::string& path,
+                       std::vector<std::string>& files, std::string& err) {
+    const fs::path full = root / wide_of(path);
+    std::error_code ec;
+    // Probe existence first: MSVC's status queries report a nonexistent path
+    // as an error, which must not be confused with a real failure such as a
+    // permission problem. A path that is simply gone stays a request so a
+    // tracked deletion can be staged; execute() and preview() judge by index
+    // state and reject untracked-and-missing paths.
+    const bool exists = fs::exists(full, ec);
+    if (ec) {
+        err = "cannot inspect '" + path + "': " + ec.message();
+        return false;
+    }
+    if (!exists) {
+        files.push_back(path);
+        return true;
+    }
+    const bool is_file = fs::is_regular_file(full, ec);
+    const bool is_dir = fs::is_directory(full, ec);
+    if (ec) {
+        err = "cannot inspect '" + path + "': " + ec.message();
+        return false;
+    }
+    if (is_file) {
+        files.push_back(path);
+        return true;
+    }
+    if (is_dir) {
+        constexpr size_t kMaxFiles = 5000;
+        for (auto it = fs::recursive_directory_iterator(full, fs::directory_options::skip_permission_denied, ec);
+             it != fs::recursive_directory_iterator(); it.increment(ec)) {
+            if (ec) {
+                err = "cannot scan '" + path + "': " + ec.message();
+                return false;
+            }
+            const auto& entry = *it;
+            if (entry.is_directory()) {
+                if (entry.path().filename() == ".git")
+                    it.disable_recursion_pending();  // never descend into .git trees
+                continue;
+            }
+            if (!entry.is_regular_file()) continue;
+            if (files.size() >= kMaxFiles) {
+                err = "more than 5000 files under '" + path + "'; stage narrower paths";
+                return false;
+            }
+            files.push_back(rel_posix(entry.path(), root));
+        }
+        return true;
+    }
+    // Exists but neither a regular file nor a directory: kept as a request;
+    // execute() and preview() judge it by index state.
+    files.push_back(path);
+    return true;
+}
+
+// Word for the change one file undergoes when staged, computed from the
+// index position and status flags before the index write so the approval
+// text and the result agree.
+std::string stage_change_word(git_repository* r, git_index* index, const std::string& path) {
+    size_t at = 0;
+    if (git_index_find(&at, index, path.c_str()) != 0)
+        return "new file";  // not tracked yet: staging records it as new
+    unsigned int flags = 0;
+    const int rc = git_status_file(&flags, r, path.c_str());
+    if (rc < 0) return "staged";
+    if (flags & GIT_STATUS_WT_DELETED) return "deleted file";
+    if (flags & GIT_STATUS_WT_MODIFIED) return "modified file";
+    if (flags & GIT_STATUS_WT_TYPECHANGE) return "type change";
+    if (flags & (GIT_STATUS_INDEX_NEW | GIT_STATUS_INDEX_MODIFIED |
+                 GIT_STATUS_INDEX_DELETED | GIT_STATUS_INDEX_TYPECHANGE))
+        return "already staged";
+    return "no change";
+}
+
+std::string subject_first_line(std::string_view s) {
+    const auto nl = s.find('\n');
+    std::string out(s.substr(0, nl == std::string::npos ? s.size() : nl));
+    if (out.size() > 120) {
+        out.resize(119);
+        out += "...";
+    }
+    return out;
+}
+
+// Short label for one staged change (HEAD -> index).
+std::string delta_word(int status) {
+    switch (status) {
+        case GIT_DELTA_ADDED: return "A";
+        case GIT_DELTA_DELETED: return "D";
+        case GIT_DELTA_MODIFIED: return "M";
+        case GIT_DELTA_RENAMED: return "R";
+        case GIT_DELTA_COPIED: return "C";
+        case GIT_DELTA_TYPECHANGE: return "T";
+        case GIT_DELTA_UNMODIFIED: return " ";
+        default: return "?";
+    }
+}
+
+std::string diff_path(const git_diff_delta* d) {
+    if (d->new_file.path != nullptr) return d->new_file.path;
+    return d->old_file.path != nullptr ? d->old_file.path : "";
+}
+
+// HEAD -> index diff: what a commit would actually record.
+int staged_diff(ChangeRepo& repo, git_index* index, DiffPtr& out) {
+    git_diff_options opts = GIT_DIFF_OPTIONS_INIT;
+    opts.flags |= GIT_DIFF_INCLUDE_TYPECHANGE;
+    return git_diff_tree_to_index(&out.p, repo.r, repo.head_tree(), index, &opts);
+}
+
+}  // namespace
+
+ChangePreview GitChangeTools::preview(const fs::path& workspace_root, const JsonValue& args) {
+    ChangePreview pv;
+    std::string nerr;
+    const auto job = normalize_change(workspace_root, args, nerr);
+    if (!job) {
+        pv.error = nerr;
+        return pv;
+    }
+    // Writable-workspace precondition, same rule as the other write tools.
+    if (!guardrails::writable(workspace_root, workspace_root)) {
+        pv.error = "Guardrails: read-only workspace";
+        return pv;
+    }
+    ChangeRepo repo;
+    if (!repo.open(workspace_root)) {
+        pv.error = repo.err;
+        return pv;
+    }
+
+    Owned<git_index, git_index_free> index;
+    const bool index_op = job->operation == "stage" || job->operation == "unstage" ||
+                          job->operation == "commit";
+    if (index_op) {
+        if (git_repository_index(&index.p, repo.r) < 0) {
+            pv.error = "cannot open the index: " + libgit2_err();
+            return pv;
+        }
+        if (git_index_has_conflicts(index.p)) {
+            pv.error = "the index has unresolved merge conflicts; resolve them first";
+            return pv;
+        }
+    }
+
+    if (job->operation == "stage") {
+        std::vector<std::string> files;
+        for (const auto& path : job->paths) {
+            std::string eerr;
+            if (!expand_stage_path(workspace_root, path, files, eerr)) {
+                pv.error = eerr;
+                return pv;
+            }
+        }
+        if (files.empty()) {
+            pv.error = "none of the requested paths exist in the workspace";
+            return pv;
+        }
+        std::string text = "stage " + std::to_string(files.size()) + " file(s):\n";
+        constexpr size_t kShown = 20;
+        size_t would_stage = 0;
+        for (size_t i = 0; i < files.size() && i < kShown; ++i) {
+            std::error_code ec;
+            const fs::path full = workspace_root / wide_of(files[i]);
+            const bool exists = fs::exists(full, ec);
+            if (ec) {
+                pv.error = "cannot inspect '" + files[i] + "'";
+                return pv;
+            }
+            if (!exists) {
+                size_t at = 0;
+                if (git_index_find(&at, index.p, files[i].c_str()) != 0) {
+                    pv.error = "'" + files[i] + "' is not tracked and does not exist";
+                    return pv;
+                }
+                // Tracked but gone from the worktree: the removal gets staged.
+                text += "  " + files[i] + ": deleted file -> removal staged\n";
+                ++would_stage;
+                continue;
+            }
+            const std::string word = stage_change_word(repo.r, index.p, files[i]);
+            text += "  " + files[i] + ": " +
+                    (word == "no change" ? std::string("unchanged (staging is a no-op)")
+                                         : word + " -> staged") + "\n";
+            if (word != "no change")
+                ++would_stage;
+        }
+        if (files.size() > kShown)
+            text += "  (+" + std::to_string(files.size() - kShown) + " more)\n";
+        // Mirror execute(): an all-unchanged request is refused, not approved.
+        if (would_stage == 0) {
+            pv.error = "nothing to stage";
+            return pv;
+        }
+        pv.ok = true;
+        pv.text = text;
+        return pv;
+    }
+
+    if (job->operation == "unstage") {
+        std::string text = "unstage:\n";
+        size_t shown = 0, hidden = 0, total = 0;
+        for (const auto& path : job->paths) {
+            const auto positions = index_positions_under(index.p, path);
+            if (positions.empty()) {
+                text += "  " + path + ": nothing staged\n";
+                continue;
+            }
+            std::vector<std::string> seen;
+            for (const size_t pos : positions) {
+                const git_index_entry* e = git_index_get_byindex(index.p, pos);
+                if (e == nullptr || e->path == nullptr) continue;
+                const std::string ep(e->path);
+                if (std::find(seen.begin(), seen.end(), ep) == seen.end()) {
+                    seen.push_back(ep);
+                    git_tree_entry* te = nullptr;
+                    const bool in_head = repo.head_tree() != nullptr &&
+                                        git_tree_entry_bypath(&te, repo.head_tree(), ep.c_str()) == 0;
+                    // Only entries that actually differ from HEAD are "staged".
+                    const bool differs = !in_head ||
+                        !git_oid_equal(&e->id, git_tree_entry_id(te));
+                    if (te != nullptr) git_tree_entry_free(te);
+                    if (!differs) {
+                        text += "  " + ep + ": matches HEAD (nothing to unstage)\n";
+                        continue;
+                    }
+                    ++total;
+                    if (shown < 20) {
+                        ++shown;
+                        text += in_head
+                                    ? "  " + ep + ": staged change -> restored to the HEAD version\n"
+                                    : "  " + ep + ": staged new file -> removed from the index (untracked again)\n";
+                    } else {
+                        ++hidden;
+                    }
+                }
+            }
+        }
+        if (total == 0) {
+            pv.error = "nothing is staged for the requested paths";
+            return pv;
+        }
+        if (hidden > 0)
+            text += "  (+" + std::to_string(hidden) + " more)\n";
+        pv.ok = true;
+        pv.text = text;
+        return pv;
+    }
+
+    if (job->operation == "commit") {
+        DiffPtr diff;
+        if (staged_diff(repo, index.p, diff) < 0) {
+            pv.error = "cannot read the staged changes: " + libgit2_err();
+            return pv;
+        }
+        const size_t total = git_diff_num_deltas(diff.p);
+        if (total == 0) {
+            pv.error = "nothing staged";
+            return pv;
+        }
+        std::string text = "commit on " +
+                           (repo.unborn ? std::string("unborn branch '") : std::string("branch '")) +
+                           repo.branch + "':\n";
+        constexpr size_t kShown = 20;
+        const size_t shown = std::min(total, kShown);
+        for (size_t i = 0; i < shown; ++i) {
+            const git_diff_delta* d = git_diff_get_delta(diff.p, i);
+            if (d == nullptr) continue;
+            text += "  " + delta_word(d->status) + " " + diff_path(d) + "\n";
+        }
+        if (total > kShown)
+            text += "  (+" + std::to_string(total - kShown) + " more)\n";
+        const size_t lines = std::count(job->message.begin(), job->message.end(), '\n') + 1;
+        text += "  message subject: \"" + subject_first_line(job->message) + "\" (" +
+                std::to_string(lines) + " line(s))\n";
+        pv.ok = true;
+        pv.text = text;
+        return pv;
+    }
+
+    // branch
+    ObjPtr obj;
+    const int rc = git_revparse_single(&obj.p, repo.r, job->rev.c_str());
+    if (rc < 0) {
+        pv.error = "cannot resolve '" + job->rev + "': " + libgit2_err();
+        return pv;
+    }
+    ObjPtr peeled;
+    if (git_object_peel(&peeled.p, obj.p, GIT_OBJECT_COMMIT) < 0) {
+        pv.error = "'" + job->rev + "' is not a commit";
+        return pv;
+    }
+    CommitPtr commit;
+    if (git_commit_lookup(&commit.p, repo.r, git_object_id(peeled.p)) < 0) {
+        pv.error = "cannot read the commit for '" + job->rev + "'";
+        return pv;
+    }
+    const std::string full = "refs/heads/" + job->branch;
+    RefPtr existing;
+    const int lrc = git_reference_lookup(&existing.p, repo.r, full.c_str());
+    if (lrc == 0) {
+        pv.error = "branch '" + job->branch +
+                   "' already exists; this tool never moves or deletes refs";
+        return pv;
+    }
+    if (lrc != GIT_ENOTFOUND) {
+        pv.error = "cannot check for an existing branch: " + libgit2_err();
+        return pv;
+    }
+    const char* summary = git_commit_summary(commit.p);
+    pv.ok = true;
+    pv.text = "create branch '" + job->branch + "' at " + oid12(*git_commit_id(commit.p)) +
+              (summary != nullptr ? " (\"" + std::string(summary) + "\")" : std::string()) +
+              "\n  HEAD stays on '" + repo.branch + "'; no checkout is performed.\n";
+    return pv;
+}
+
+ToolOutput GitChangeTools::execute(const ParsedToolCall& call, const JsonValue& parsed_args,
+                                   int output_token_limit, const std::atomic<bool>* cancel,
+                                   Clock::time_point deadline) const {
+    std::string nerr;
+    const auto job = normalize_change(workspace_root_, parsed_args, nerr);
+    if (!job) return {false, "error: " + nerr, false, {}};
+    if (!guardrails::writable(workspace_root_, workspace_root_))
+        return {false, "error: Guardrails: read-only workspace", false, {}};
+    if (cancel != nullptr && cancel->load(std::memory_order_acquire))
+        return {false, "error: cancelled", false, {}};
+    if (deadline <= Clock::now())
+        return {false, "error: deadline reached", false, {}};
+
+    ChangeRepo repo;
+    if (!repo.open(workspace_root_)) return {false, "error: " + repo.err, false, {}};
+
+    Owned<git_index, git_index_free> index;
+    const bool index_op = job->operation == "stage" || job->operation == "unstage" ||
+                          job->operation == "commit";
+    if (index_op) {
+        if (git_repository_index(&index.p, repo.r) < 0)
+            return {false, "error: cannot open the index: " + libgit2_err(), false, {}};
+        if (git_index_has_conflicts(index.p))
+            return {false, "error: the index has unresolved merge conflicts; resolve them first",
+                    false, {}};
+    }
+
+    const auto stopped = [&] {
+        if (cancel != nullptr && cancel->load(std::memory_order_acquire)) return true;
+        return deadline <= Clock::now();
+    };
+    const auto stop_msg = [&] {
+        return cancel != nullptr && cancel->load(std::memory_order_acquire)
+                   ? std::string("error: cancelled")
+                   : std::string("error: deadline reached");
+    };
+
+    std::string text;
+
+    if (job->operation == "stage") {
+        std::vector<std::string> files;
+        for (const auto& path : job->paths) {
+            std::string eerr;
+            if (!expand_stage_path(workspace_root_, path, files, eerr))
+                return {false, "error: " + eerr, false, {}};
+            if (stopped()) return {false, stop_msg(), false, {}};
+        }
+        size_t staged = 0;
+        std::string lines;
+        for (const auto& file : files) {
+            const fs::path full = workspace_root_ / wide_of(file);
+            std::error_code ec;
+            if (fs::is_regular_file(full, ec)) {
+                const std::string word = stage_change_word(repo.r, index.p, file);
+                if (word == "no change")
+                    continue;  // worktree already matches the index: nothing to record
+                const int rc = git_index_add_bypath(index.p, file.c_str());
+                if (rc < 0)
+                    return {false, "error: cannot stage '" + file + "': " + libgit2_err(),
+                            false, {}};
+                lines += "  " + file + ": " + word + " -> staged\n";
+                ++staged;
+            } else {
+                // Deleted from the worktree: stage the removal (git add semantics).
+                const auto positions = index_positions_under(index.p, file);
+                if (positions.empty())
+                    return {false, "error: '" + file + "' is not tracked and does not exist",
+                            false, {}};
+                const int rc = git_index_remove(index.p, file.c_str(), 0);
+                if (rc < 0)
+                    return {false, "error: cannot stage the deletion of '" + file + "': " +
+                                      libgit2_err(),
+                            false, {}};
+                lines += "  " + file + ": deleted file -> removal staged\n";
+                ++staged;
+            }
+            if (stopped()) return {false, stop_msg(), false, {}};
+        }
+        if (staged == 0)
+            return {false, "error: nothing to stage", false, {}};
+        if (git_index_write(index.p) < 0)
+            return {false, "error: cannot write the index: " + libgit2_err(), false, {}};
+        text = "staged " + std::to_string(staged) + " path(s):\n" + lines +
+               "Index updated. Unrelated staged work is untouched.\n";
+    } else if (job->operation == "unstage") {
+        size_t total = 0;
+        std::string lines;
+        for (const auto& path : job->paths) {
+            if (stopped()) return {false, stop_msg(), false, {}};
+            const auto positions = index_positions_under(index.p, path);
+            std::vector<std::string> removed;
+            for (const size_t pos : positions) {
+                const git_index_entry* e = git_index_get_byindex(index.p, pos);
+                if (e != nullptr && e->path != nullptr) {
+                    const std::string ep(e->path);
+                    if (std::find(removed.begin(), removed.end(), ep) == removed.end())
+                        removed.push_back(ep);
+                }
+            }
+            for (const auto& ep : removed) {
+                // Entries that already match HEAD were never staged: skip them.
+                size_t at = 0;
+                const git_index_entry* ie = nullptr;
+                if (git_index_find(&at, index.p, ep.c_str()) == 0)
+                    ie = git_index_get_byindex(index.p, at);
+                git_tree_entry* te = nullptr;
+                const bool in_head = repo.head_tree() != nullptr &&
+                                    git_tree_entry_bypath(&te, repo.head_tree(), ep.c_str()) == 0;
+                if (in_head && ie != nullptr && git_oid_equal(&ie->id, git_tree_entry_id(te))) {
+                    git_tree_entry_free(te);
+                    continue;
+                }
+                const int rc = git_index_remove(index.p, ep.c_str(), 0);
+                if (rc < 0 && rc != GIT_ENOTFOUND)
+                    return {false, "error: cannot unstage '" + ep + "': " + libgit2_err(),
+                            false, {}};
+                if (in_head) {
+                    // Tracked at HEAD: put the HEAD version back into the index.
+                    git_index_entry ientry{};
+                    ientry.id = *git_tree_entry_id(te);
+                    ientry.mode = static_cast<uint32_t>(git_tree_entry_filemode(te));
+                    ientry.path = ep.c_str();
+                    const int arc = git_index_add(index.p, &ientry);
+                    git_tree_entry_free(te);
+                    if (arc < 0)
+                        return {false, "error: cannot restore '" + ep + "': " + libgit2_err(),
+                                false, {}};
+                    lines += "  " + ep + ": restored to the HEAD version\n";
+                } else {
+                    if (te != nullptr) git_tree_entry_free(te);
+                    lines += "  " + ep + ": removed from the index (untracked again)\n";
+                }
+                ++total;
+            }
+        }
+        if (total == 0)
+            return {false, "error: nothing is staged for the requested paths", false, {}};
+        if (git_index_write(index.p) < 0)
+            return {false, "error: cannot write the index: " + libgit2_err(), false, {}};
+        text = "unstaged " + std::to_string(total) + " entr(y/ies):\n" + lines +
+               "Index updated. Unrelated staged work is untouched.\n";
+    } else if (job->operation == "commit") {
+        Owned<git_signature, git_signature_free> sig;
+        const int src = git_signature_default(&sig.p, repo.r);
+        if (src == GIT_ENOTFOUND)
+            return {false, "error: git user.name/user.email is not configured; "
+                           "set it with git config",
+                    false, {}};
+        if (src < 0)
+            return {false, "error: cannot read the commit identity: " + libgit2_err(), false, {}};
+        DiffPtr diff;
+        if (staged_diff(repo, index.p, diff) < 0)
+            return {false, "error: cannot read the staged changes: " + libgit2_err(), false, {}};
+        const size_t changed = git_diff_num_deltas(diff.p);
+        if (changed == 0)
+            return {false, "error: nothing staged (the index matches HEAD)", false, {}};
+        git_oid tree_oid;
+        if (git_index_write_tree(&tree_oid, index.p) < 0)
+            return {false, "error: cannot build the commit tree: " + libgit2_err(), false, {}};
+        TreePtr tree;
+        if (git_tree_lookup(&tree.p, repo.r, &tree_oid) < 0)
+            return {false, "error: cannot read the commit tree: " + libgit2_err(), false, {}};
+        git_oid id;
+        const int crc = git_commit_create_v(&id, repo.r, "HEAD", sig.p, sig.p, nullptr,
+                                            job->message.c_str(), tree.p,
+                                            repo.parent.p != nullptr ? 1 : 0, repo.parent.p);
+        if (crc < 0)
+            return {false, "error: commit failed: " + libgit2_err(), false, {}};
+        text = "created commit " + oid12(id) + " on '" + repo.branch + "' (" +
+               std::to_string(changed) + " file(s) changed):\n  message subject: \"" +
+               subject_first_line(job->message) + "\"\n";
+    } else {  // branch
+        ObjPtr obj;
+        const int rc = git_revparse_single(&obj.p, repo.r, job->rev.c_str());
+        if (rc < 0)
+            return {false, "error: cannot resolve '" + job->rev + "': " + libgit2_err(),
+                    false, {}};
+        ObjPtr peeled;
+        if (git_object_peel(&peeled.p, obj.p, GIT_OBJECT_COMMIT) < 0)
+            return {false, "error: '" + job->rev + "' is not a commit", false, {}};
+        CommitPtr commit;
+        if (git_commit_lookup(&commit.p, repo.r, git_object_id(peeled.p)) < 0)
+            return {false, "error: cannot read the commit for '" + job->rev + "': " +
+                               libgit2_err(),
+                    false, {}};
+        const std::string full = "refs/heads/" + job->branch;
+        RefPtr existing;
+        const int lrc = git_reference_lookup(&existing.p, repo.r, full.c_str());
+        if (lrc == 0)
+            return {false, "error: branch '" + job->branch +
+                               "' already exists; this tool never moves or deletes refs",
+                    false, {}};
+        if (lrc != GIT_ENOTFOUND)
+            return {false, "error: cannot check for an existing branch: " + libgit2_err(),
+                    false, {}};
+        RefPtr created;
+        const int brc = git_branch_create(&created.p, repo.r, job->branch.c_str(), commit.p, 0);
+        if (brc < 0)
+            return {false, "error: cannot create branch '" + job->branch + "': " + libgit2_err(),
+                    false, {}};
+        const char* summary = git_commit_summary(commit.p);
+        text = "created branch '" + job->branch + "' at " + oid12(*git_commit_id(commit.p)) +
+               (summary != nullptr ? " (\"" + std::string(summary) + "\")" : std::string()) +
+               "\nHEAD stays on '" + repo.branch + "'; no checkout was performed.\n";
+    }
+
+    return apply_budget(text, call.call_id, output_token_limit, workspace_root_, {});
 }
 
 }  // namespace helix

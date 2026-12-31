@@ -100,6 +100,7 @@ private:
     SnapshotManager snapshots_;
     ReadTools read_tools_;
     GitTools git_tools_;
+    GitChangeTools git_change_;
     WebTools web_tools_;
     EditTools edit_tools_;
     LoopGuard loop_guard_;

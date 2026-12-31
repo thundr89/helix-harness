@@ -28,6 +28,7 @@ AgentCore::AgentCore(ILlmBackend& backend,
       perm_(workspace_root, std::move(profile)),
       read_tools_(perm_.workspace_root(), log_root(perm_.workspace_root()) / ".helix_tool_logs"),
       git_tools_(perm_.workspace_root(), log_root(perm_.workspace_root()) / ".helix_tool_logs"),
+      git_change_(perm_.workspace_root()),
       edit_tools_(perm_.workspace_root(), snapshots_),
       trace_logger_(log_root(perm_.workspace_root()) / ".helix_traces" / "session.jsonl"),
       tool_schemas_(validator_.tool_schemas()) {
@@ -44,7 +45,9 @@ void AgentCore::reset() {
     std::erase_if(tool_schemas_, [can_edit](const ToolSchema& tool) {
         return tool.name != "read_lines" && tool.name != "list_dir" && tool.name != "search_code" &&
                tool.name != "web_search" && tool.name != "git_inspect" &&
-               !(can_edit && (tool.name == "download_file" || tool.name == "edit_block" || tool.name == "run_cmd" || tool.name == "helix_action"));
+               !(can_edit && (tool.name == "download_file" || tool.name == "edit_block" ||
+                              tool.name == "run_cmd" || tool.name == "helix_action" ||
+                              tool.name == "git_change"));
     });
     auto system = perm_.profile().system_prompt +
         "\nGuardrails: if available, shell and build each require approval and run in a fresh temporary "
@@ -413,6 +416,12 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                         const auto deadline = t0 + std::chrono::duration_cast<Clock::duration>(
                             std::chrono::duration<double>(budget.max_wall_seconds));
                         tout = git_tools_.execute(call, vr.parsed_args, limit, &cancel_requested_, deadline);
+                        ++result.tool_calls_executed;
+                    } else if (call.name == "git_change") {
+                        const int limit = vr.matched_spec ? vr.matched_spec->output_token_limit : 400;
+                        const auto deadline = t0 + std::chrono::duration_cast<Clock::duration>(
+                            std::chrono::duration<double>(budget.max_wall_seconds));
+                        tout = git_change_.execute(call, vr.parsed_args, limit, &cancel_requested_, deadline);
                         ++result.tool_calls_executed;
                     } else if (call.name == "run_cmd" || call.name == "helix_action") {
                         const auto end = t0 + std::chrono::duration_cast<Clock::duration>(

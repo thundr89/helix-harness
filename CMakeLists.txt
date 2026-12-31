@@ -70,6 +70,14 @@ if(MSVC)
     target_compile_options(helix_git_test PRIVATE /utf-8 /W4)
 endif()
 
+# TOOL-04: libgit2 write-side semantics on fixture repositories
+# (stage/unstage/commit/branch, guards, cancellation, conflict handling).
+add_executable(helix_git_change_test EXCLUDE_FROM_ALL tests/git_change_test.cpp)
+target_link_libraries(helix_git_change_test PRIVATE helix_core libgit2package)
+if(MSVC)
+    target_compile_options(helix_git_change_test PRIVATE /utf-8 /W4)
+endif()
+
 add_executable(helix_skills_test EXCLUDE_FROM_ALL tests/skills_test.cpp)
 target_link_libraries(helix_skills_test PRIVATE helix_core)
 

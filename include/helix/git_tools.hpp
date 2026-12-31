@@ -55,4 +55,40 @@ private:
     std::filesystem::path log_dir_;
 };
 
+/// Approval preview for one git_change request: the exact target and the
+/// change it will make. Empty `error` with ok=false means the request is
+/// invalid; `text` is what the approval dialog shows.
+struct ChangePreview {
+    bool ok = false;
+    std::string text;
+    std::string error;
+};
+
+/// TOOL-04: the write side of the selected repository - stage, unstage,
+/// commit and branch creation. Writes run in-process through libgit2 only;
+/// git.exe is never used for mutations, there is no network path (no push,
+/// fetch or pull), and refs are only ever created, never moved or deleted
+/// (force and history rewriting stay behind the separately gated shell).
+/// Every operation requires approval; ChangePreview builds the exact
+/// target-and-changes description for the approval dialog.
+class GitChangeTools {
+public:
+    explicit GitChangeTools(std::filesystem::path workspace_root);
+
+    ToolOutput execute(const ParsedToolCall& call,
+                       const JsonValue& parsed_args,
+                       int output_token_limit,
+                       const std::atomic<bool>* cancel = nullptr,
+                       std::chrono::steady_clock::time_point deadline =
+                           std::chrono::steady_clock::time_point::max()) const;
+
+    /// Validates one request and renders the approval preview (exact target
+    /// and resulting change). Read-only: never mutates the repository.
+    static ChangePreview preview(const std::filesystem::path& workspace_root,
+                                 const JsonValue& parsed_args);
+
+private:
+    std::filesystem::path workspace_root_;
+};
+
 }  // namespace helix

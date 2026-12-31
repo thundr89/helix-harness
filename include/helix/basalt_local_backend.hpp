@@ -47,6 +47,8 @@ public:
                               std::string& err) const;
 
 private:
+    BackendStatus generate_locked(RequestId, const std::vector<Message>&, const std::vector<ToolSchema>&,
+                                  const SamplingParams&, StreamCallback, RequestMetrics*);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

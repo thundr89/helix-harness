@@ -16,8 +16,8 @@ Alapág `feat/runtime-multimodal-sandbox`, ellenőrzött kiinduló commit `d89cc
 
 ## Ellenőrzött eredmények
 
-1. A Release build a gemma4, qwen35 és qwen4exp architektúrákat tartalmazza. A Qwen4 a szomszédos basalt.exe és qwen4exp-40x256.prof fájlokat használja, helyi csöveken kommunikál. A Gemma és a Qwen3.5 alkalmazáson belül fut. A 35B és a 12B két külön próbában ténylegesen kiolvasta az 5743 értéket. A Qwen4 próba 32 768 tokenes kapacitással, 7-es draft ablakkal, kikapcsolt thinkinggel történt. A rövid munka nem igazol teljes kontextusos terhelést. A 35B útvonal jelenleg szöveges eszközhívást ad, kép és kényszerített grammar nélkül.
-2. Az RTX 5070 Ti-n a közvetlen 35B betöltéskor 9,5 GiB szakértői súly került VRAM-ba, 7,3 GiB RAM-ba. A HELIX próba alatt a legkisebb megfigyelt szabad VRAM 1161 MiB volt. Betöltés után a mérés 207,5 W és 54 °C értéket mutatott. A szülő CUDA-lekérdezése tévesen mintegy 14 GiB-ot mutatott szabadnak, ezért a kártyaszintű mérés NVML-t használ. Egyetlen GPU-n ellenőrizve.
+1. A Release build a gemma4, qwen35 és qwen4exp architektúrákat tartalmazza. Mindhárom modell alkalmazáson belül fut. A Qwen4 mellé a qwen4exp-40x256.prof adatfájl szükséges. A 35B és a 12B két külön próbában ténylegesen kiolvasta az 5743 értéket. A Qwen4 próba 32 768 tokenes kapacitással, 7-es draft ablakkal, kikapcsolt thinkinggel történt. A rövid munka nem igazol teljes kontextusos terhelést. A 35B útvonal szöveges eszközhívást és JSON-sémát támogat. A képfeldolgozás ezen az útvonalon ki van kapcsolva.
+2. Az RTX 5070 Ti-n a közvetlen 35B betöltéskor 9,5 GiB szakértői súly került VRAM-ba, 7,3 GiB RAM-ba. A korábbi, külön folyamatot használó HELIX próba alatt a legkisebb megfigyelt szabad VRAM 1161 MiB volt. Betöltés után a mérés 207,5 W és 54 °C értéket mutatott. A szülő CUDA-lekérdezése tévesen mintegy 14 GiB-ot mutatott szabadnak, ezért a kártyaszintű mérés NVML-t használ. Egyetlen GPU-n ellenőrizve.
 3. A download_file HTTPS próbája 15 347 bájtot töltött le. A felülírást tiltó, megszakítási és útvonaltesztek sikeresek. A méretkorlát 64 MiB, minden letöltéshez jóváhagyás szükséges.
 4. A shell teszt megkülönbözteti a hiányzó parancsot a hibakóddal kilépő programtól. A gyorsítótár egy munkamenetre szól, összetett parancsláncoknál nincs találgatás.
 5. A Guardrails lapon kapcsolható a PowerShell. A próba az első shellképes kör elején fut. A gépen a cmd tartalékág működött. A sikeres ps1 indítás másik házirenddel még ellenőrizendő. Ez shellválasztás, az izolációt továbbra is az AppContainer biztosítja. A 17 shellteszt a CUDA buildet és az exportot is lefedte.
@@ -25,3 +25,32 @@ Alapág `feat/runtime-multimodal-sandbox`, ellenőrzött kiinduló commit `d89cc
 7. A [CPU-fordító](../translation/README.md) mindkét irányát, valamint a C++ folyamatindítást és a kódblokk megtartását teszteltük. Az előnézet használata opcionális. A GUI gombjai manuális ellenőrzésre várnak.
 
 A jogosultsági tesztek 46/46, az artifact tesztek 31/31, a helyi eszköztesztek 58/58 eredménnyel futottak le. A skilltesztekben nem volt hiba. A külső Basalt módosított állapota a tárolt 9B patchnek felel meg, mindkét stabil patch-azonosító f9da7e49dc448c4c54b6388b4e63545b24ce791b.
+
+## Qwen4 natív indítása
+
+A HELIX az adapter saját run függvényét hívja egy dedikált szálon. A statikus linkeléskor a run_session belépési pontot a HELIX biztosítja a konzolos kiszolgáló helyett. A Basalt ezen a szálon tartja életben a modellt a kiszolgálás teljes idejére. A HELIX ugyanitt végzi a generálást és a resetet. A Qwen4 minden egytokenes ablak után is megkapja a decode_kept hívást. Ez a bekötés belső Basalt interfészhez kötődik, ezért frissítéskor ellenőrizni kell a szimbólumot és az életciklust.
+
+Az első betöltési kísérletben 2036 MiB maradt lefoglalva. A teljes CUDA-kontextus törlése felszabadította a memóriát, de érvénytelenítette a Basalt által a folyamat élettartamára tárolt CUDA-erőforrásokat. A következő Qwen4-indítás így hibára futott. A végleges útvonal megtartja a kontextust. A HELIX CMake a weights, sessions, token_path és vision betöltőegységek fordításához hozzáadja a qwen4_allocations.hpp fejlécet. Ez a betöltő névterében követi a nyers foglalásokat. Leállításkor a CUDA-allokáció azonosítója alapján ellenőrzi, hogy még az eredeti foglalás él-e. A submodule forrásfájljai változatlanok a korábbi 9B patchhez képest.
+
+A Qwen4 egyidejűleg egy HELIX-backenddel és az első CUDA-eszközzel működik. Külön folyamat hiányában a motor végzetes hibája az alkalmazást is leállíthatja. A rövid fájlolvasási tesztben a második kérés a prompt 94 százalékát használta újra. A 35B egyik mérése sem igazolja a teljes kontextus melletti terhelhetőséget.
+
+A hardvert igénylő teszt futtatása a worktree gyökeréből, a helyi modellcsomagokkal
+
+~~~powershell
+cmake --build build --config Release --target helix_qwen4_test
+$m = 'E:/basalt-v0.11.0-windows-x64/bin/models'
+./build/Release/helix_qwen4_test.exe "$m/Qwen4-35B-A3B-NVFP4.basalt" "$m/Qwen3.5-9B-NVFP4.basalt" "$m/Qwen4-35B-A3B-NVFP4.basalt" "$m/Qwen4-35B-A3B-NVFP4.basalt"
+~~~
+
+### Modellváltási próba
+
+Az RTX 5070 Ti-n ugyanazon folyamatban mind a négy betöltés, a generálás előtti és közbeni megszakítás, a reset utáni válasz és a három Qwen4 JSON-séma próba sikerült. A 35B betöltése alatt egy második backend indítását a HELIX elutasította.
+
+| Betöltés | Draft | KV | Szabad VRAM előtte | Szabad VRAM ürítés után |
+|---|---:|---|---:|---:|
+| Qwen4 35B | 7 | teljes | 15 037 MiB | 14 555 MiB |
+| Qwen3.5 9B | 7 | teljes | 14 555 MiB | 14 549 MiB |
+| Qwen4 35B | 0 | teljes | 14 549 MiB | 14 213 MiB |
+| Qwen4 35B | 7 | dinamikus | 14 213 MiB | 13 877 MiB |
+
+A mérés a cudaMemGetInfo eredményét mutatja. A teszt hibaküszöbe betöltésenként 1 GiB. Az ismételt 35B-betöltéseknél a szabad memória mindkétszer 336 MiB-tal csökkent. A különbség oka és hosszabb távú alakulása nyitott kérdés. A dinamikus KV-ra váltás a mért különbséget nem szüntette meg. A natív működés igazolt, a gyakori modellváltás memóriakezelése további vizsgálatot igényel.

@@ -53,13 +53,23 @@ endif()
 add_executable(helix_skills_test EXCLUDE_FROM_ALL tests/skills_test.cpp)
 target_link_libraries(helix_skills_test PRIVATE helix_core)
 
+# Qwen4 standalone serving returns before the CLI's raw allocation cleanup.
+# Select the HELIX allocator only for these host-side loader translation units.
+foreach(loader IN ITEMS weights sessions token_path vision)
+    set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/basalt/src/models/qwen4exp/load/${loader}.cpp"
+        TARGET_DIRECTORY model_qwen4exp APPEND PROPERTY COMPILE_OPTIONS
+        "/FI${CMAKE_CURRENT_SOURCE_DIR}/src/backend/qwen4_allocations.hpp")
+endforeach()
+
 # ---- helix_backend_basalt (in-process Basalt ModelAdapter/ModelSession) --
 add_library(helix_backend_basalt STATIC
     src/backend/basalt_local_backend.cpp
+    src/backend/qwen4_native.cpp
 )
 target_include_directories(helix_backend_basalt PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+target_link_libraries(model_qwen4exp PRIVATE CUDA::cuda_driver)
 target_link_libraries(helix_backend_basalt
     PUBLIC
         helix_core
@@ -69,6 +79,7 @@ target_link_libraries(helix_backend_basalt
         grammar
         core
         platform
+        CUDA::cuda_driver
         CUDA::cudart_static
 )
 if(MSVC)
@@ -115,11 +126,13 @@ endif()
 basalt_embed_manifest(helix_agent_cli)
 
 function(helix_attach_qwen4 target)
-    add_dependencies(${target} basalt)
     add_custom_command(TARGET ${target} POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:basalt>" "$<TARGET_FILE_DIR:${target}>/basalt.exe"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/third_party/basalt/data/profiles/qwen4exp-40x256.prof" "$<TARGET_FILE_DIR:${target}>/qwen4exp-40x256.prof")
 endfunction()
+add_executable(helix_qwen4_test EXCLUDE_FROM_ALL tests/qwen4_native_test.cpp)
+target_link_libraries(helix_qwen4_test PRIVATE helix_backend_basalt CUDA::cudart_static)
+basalt_embed_manifest(helix_qwen4_test)
+helix_attach_qwen4(helix_qwen4_test)
 helix_attach_qwen4(helix_agent_cli)
 helix_attach_qwen4(helix_0b_cli)
 helix_attach_qwen4(helix_0c_cli)

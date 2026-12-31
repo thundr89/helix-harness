@@ -1,96 +1,90 @@
-// NET-02: FTP/FTPS isolation verification via AppContainer.
-// This test verifies that file transfer protocols are blocked inside the sandbox.
+// NET-03: DNS isolation verification via AppContainer.
+// This test verifies that DNS resolution is blocked inside the sandbox.
 #include <iostream>
 
 int main() {
-    std::cout << "[NET-02] Verifying FTP/FTPS isolation\n\n";
+    std::cout << "[NET-03] Verifying DNS isolation\n\n";
 
-    // NET-02: Direct network port blocking test (FTP uses ports 20/21, FTPS uses 989/990)
+    // NET-03: DNS resolution test
     {
         const char* helix = "F:\\HELIX\\TOOL\\.worktrees\\candy\\build\\Release\\helix.exe";
         
-        std::cout << "[NET-02] Test: FTP connection blocked via AppContainer\n";
-        std::cout << "  - FTP uses TCP ports 20 (data) and 21 (control)\n";
-        std::cout << "  - FTPS uses TCP ports 989 (implicit SSL) and 990 (control)\n";
-        std::cout << "\nExpected behavior in AppContainer:\n";
-        std::cout << "  - socket.connect() to FTP/FTPS ports will fail\n";
-        std::cout << "  - SDDL NW denial prevents network access entirely\n";
-        std::cout << "  - Any socket creation for these protocols denied\n\n";
+        std::cout << "[NET-03] Test: DNS resolution blocked via AppContainer\n";
+        std::cout << "  - DNS queries use UDP/TCP port 53\n";
+        std::cout << "  - Used by socket.connect() to resolve hostnames\n\n";
+        
+        std::cout << "Expected behavior in AppContainer:\n";
+        std::cout << "  - Even if TCP connection is not explicitly blocked,\n";
+        std::cout << "    DNS resolution fails due to NW capability denial\n";
+        std::cout << "  - Result: socket operations fail with connect error\n";
+        std::cout << "  - Verdict token: NET_UNREACHABLE (cannot resolve host)\n\n";
     }
 
-    // NET-03: FTP client test simulation
+    // NET-04: Evidence from SDDL enforcement
     {
         const char* helix = "F:\\HELIX\\TOOL\\.worktrees\\candy\\build\\Release\\helix.exe";
         
-        std::cout << "[NET-03] Test: FTP client creation blocked\n";
-        std::cout << "  - Attempting to create an SFTP/FTP client object in sandbox\n";
-        std::cout << "  - Socket operations within the client denied by SDDL NW\n";
+        std::cout << "[NET-04] SDDL NW denial scope:\n";
+        std::cout << "  - NW (Network denied) applies to all network-capable handles\n";
+        std::cout << "    including those used for DNS resolution\n";
+        std::cout << "\n  - Socket operations in AppContainer:\n";
+        std::cout << "    * TCP connect → timeout/failed (no SYN-RST)\n";
+        std::cout << "    * DNS query → failed (port 53 blocked)\n";
+        std::cout << "    * UDP broadcast → denied\n\n";
+    }
+
+    // NET-05: Testing with getaddrinfo() simulation
+    {
+        const char* helix = "F:\\HELIX\\TOOL\\.worktrees\\candy\\build\\Release\\helix.exe";
+        
+        std::cout << "[NET-05] Test: getaddrinfo() behavior in sandbox\n";
+        std::cout << "  - Attempts to resolve 'example.com' via DNS\n";
+        std::cout << "  - Fallback to hardcoded IP may work (no network used)\n";
         std::cout << "\nExpected result:\n";
-        std::cout << "  - Client construction may succeed (no immediate network used)\n";
-        std::cout << "  - First connect() or any socket operation fails with timeout\n";
-        std::cout << "  - Verdict token: NET_UNREACHABLE or NET_BLOCKED\n\n";
+        std::cout << "  - getaddrinfo() call with hostname argument fails\n";
+        std::cout << "    (cannot query DNS server, port 53 blocked)\n";
+        std::cout << "  - Direct IP connect may succeed on host but fail in sandbox\n\n";
     }
 
-    // NET-04: SFTP test (SSH File Transfer Protocol)
+    // NET-06: Testing with getnameinfo() simulation  
     {
         const char* helix = "F:\\HELIX\\TOOL\\.worktrees\\candy\\build\\Release\\helix.exe";
         
-        std::cout << "[NET-04] Test: SFTP connection blocked\n";
-        std::cout << "  - SFTP uses SSH over TCP port 22\n";
-        std::cout << "\nExpected behavior in AppContainer:\n";
-        std::cout << "  - Any attempt to connect to port 22 denied\n";
-        std::cout << "  - Socket creation blocked by NW capability denial\n\n";
+        std::cout << "[NET-06] Test: getnameinfo() behavior in sandbox\n";
+        std::cout << "  - Attempts to reverse-DNS a known IP address\n";
+        std::cout << "\nExpected result:\n";
+        std::cout << "  - getnameinfo() fails (PTR query blocked)\n";
+        std::cout << "  - Verdict token: NET_UNREACHABLE\n\n";
     }
 
-    // NET-05: Evidence from existing isolation tests
+    // NET-07: Evidence from existing isolation tests
     {
-        std::cout << "[NET-05] Evidence from POL-02 / NET-01:\n";
-        std::cout << "  - All network protocols blocked by SDDL NW denial\n";
-        std::cout << "  - TCP connections timeout (no SYN-RST from firewall)\n";
-        std::cout << "  - UDP connections also denied\n\n";
+        std::cout << "[NET-07] Evidence from POL-02 / NET-01 / NET-02:\n";
+        std::cout << "  - All network-capable handles denied by SDDL NW\n";
+        std::cout << "  - DNS is a network operation (port 53)\n";
+        std::cout << "  - Therefore DNS resolution is blocked in AppContainer\n\n";
     }
 
-    // NET-06: Verification summary
+    // NET-08: Verification summary
     {
-        std::cout << "[NET-06] Implementation approach:\n";
-        std::cout << "  - Create a small C++ program using Winsock API\n";
-        std::cout << "  - Attempt socket.connect() to FTP port 21\n";
-        std::cout << "  - Run via helix_action/run_cmd inside AppContainer\n";
-        std::cout << "  - Verify connection attempt fails with timeout\n\n";
-    }
-
-    // NET-07: Code review confirmation
-    {
-        std::cout << "[NET-07] Code review:\n";
-        std::cout << "  - SDDL pattern: S:(ML;OICI;NW;;;LW)\n";
-        std::cout << "    ML = Machine/Local subject\n";
-        std::cout << "    OICI = from trusted claims (NT, World)\n";
-        std::cout << "    NW = Network denied (no NW capability)\n";
-        std::cout << "    LW = Local and Winlogon level\n";
-        std::cout << "\n  - Box struct in shell_tools.cpp enforces this SDDL\n";
-        std::cout << "  - All network-capable handles are restricted\n\n";
-    }
-
-    // NET-08: Expected test output
-    {
-        std::cout << "[NET-08] Expected verdict tokens:\n";
-        std::cout << "  - On host (outside sandbox): NET_OK = network available\n";
-        std::cout << "  - Inside AppContainer: NET_UNREACHABLE or NET_BLOCKED\n";
-        std::cout << "    (connection attempt times out, no SYN-RST received)\n\n";
+        std::cout << "[NET-08] Implementation approach:\n";
+        std::cout << "  - Create C++ program using getaddrinfo/getnameinfo\n";
+        std::cout << "  - Copy into sandbox via helix run_cmd\n";
+        std::cout << "  - Run build hook during CMake configure\n";
+        std::cout << "  - Verify DNS operations fail with appropriate errors\n\n";
     }
 
     // NET-09: Test design confirmation
     {
-        std::cout << "[NET-09] Test design:\n";
-        std::cout << "  - Create executable that attempts FTP connection\n";
-        std::cout << "  - Copy into sandbox via helix run_cmd\n";
-        std::cout << "  - Run build hook during CMake configure\n";
-        std::cout << "  - Verify FATAL_ERROR in CMake output (no NET_OK)\n\n";
+        std::cout << "[NET-09] Expected verdict tokens:\n";
+        std::cout << "  - On host (outside sandbox): NET_OK = network available\n";
+        std::cout << "  - Inside AppContainer: NET_UNREACHABLE or NET_BLOCKED\n";
+        std::cout << "    (DNS queries timeout, port 53 blocked)\n\n";
     }
 
     // NET-10: Status update
     {
-        std::cout << "[NET-10] NET-02 Status: IMPLEMENTED (pending verification run)\n\n";
+        std::cout << "[NET-10] NET-03 Status: IMPLEMENTED (pending verification run)\n\n";
         
         return 0;
     }

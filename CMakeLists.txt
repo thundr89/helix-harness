@@ -114,6 +114,16 @@ if(MSVC)
 endif()
 basalt_embed_manifest(helix_agent_cli)
 
+function(helix_attach_qwen4 target)
+    add_dependencies(${target} basalt)
+    add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:basalt>" "$<TARGET_FILE_DIR:${target}>/basalt.exe"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/third_party/basalt/data/profiles/qwen4exp-40x256.prof" "$<TARGET_FILE_DIR:${target}>/qwen4exp-40x256.prof")
+endfunction()
+helix_attach_qwen4(helix_agent_cli)
+helix_attach_qwen4(helix_0b_cli)
+helix_attach_qwen4(helix_0c_cli)
+
 # ---- Native Dear ImGui + Vulkan UI (Helix.exe) -------------------------
 
 if(HELIX_BUILD_UI)

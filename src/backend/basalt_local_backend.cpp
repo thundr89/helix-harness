@@ -13,6 +13,7 @@
 #include "basalt/program/grammar/tool_form.hpp"
 #include "basalt/program/tokenizer.hpp"
 
+#include "qwen4_process.hpp"
 #include <cuda_runtime.h>
 #include <nvml.h>
 #include "basalt/platform/dynlib.hpp"
@@ -59,6 +60,7 @@ void ensure_builtin_models_registered() {
 }  // namespace
 
 struct BasaltLocalBackend::Impl {
+    Qwen4Process q4;
     mutable std::mutex op_mu;
     std::atomic<uint64_t> active_req_id{0};
     std::atomic<uint64_t> cancelled_req_id{0};
@@ -110,6 +112,16 @@ struct BasaltLocalBackend::Impl {
             char pci[32]{};
             if (cudaDeviceGetPCIBusId(pci, sizeof(pci), gpu) == cudaSuccess &&
                 lookup(pci, &device) != NVML_SUCCESS) device = nullptr;
+        }
+        bool memory(EngineTelemetry& out) {
+            if (!device) return false;
+            auto read = lib.sym<decltype(&nvmlDeviceGetMemoryInfo)>("nvmlDeviceGetMemoryInfo");
+            nvmlMemory_t info{};
+            if (!read || read(device, &info) != NVML_SUCCESS || !info.total) return false;
+            out.vram_free_mib = info.free >> 20;
+            out.vram_total_mib = info.total >> 20;
+            out.vram_used_mib = out.vram_total_mib - out.vram_free_mib;
+            return true;
         }
         void sample(EngineTelemetry& out) {
             if (!device) return;
@@ -312,6 +324,7 @@ BackendStatus BasaltLocalBackend::load_model(const ModelConfig& cfg) {
     std::lock_guard<std::mutex> lk(impl_->op_mu);
     ensure_builtin_models_registered();
 
+    impl_->q4.stop();
     // Unload previous model if any
     if (impl_->loaded) {
         if (!impl_->started.sessions.empty()) {
@@ -405,20 +418,26 @@ BackendStatus BasaltLocalBackend::load_model(const ModelConfig& cfg) {
     lreq.gpus.cards.push_back(card);
     lreq.gpus.mode = basalt::program::GpuMode::One;
 
-    const basalt::model::Result res = impl_->adapter->start(lreq, impl_->started);
-    if (!res.ok() || impl_->started.sessions.empty()) {
-        return BackendStatus::fail("adapter->start failed: " + res.message);
-    }
+    if (qwen4) {
+        impl_->vision_enabled = false;
+        auto why = impl_->q4.start(cfg, lreq.kv, impl_->context_capacity);
+        if (!why.empty()) return BackendStatus::fail(why);
+    } else {
+        const basalt::model::Result res = impl_->adapter->start(lreq, impl_->started);
+        if (!res.ok() || impl_->started.sessions.empty()) {
+            return BackendStatus::fail("adapter->start failed: " + res.message);
+        }
 
-    const basalt::model::Result prep = impl_->started.sessions[0]->prepare();
-    if (!prep.ok()) {
-        return BackendStatus::fail("session->prepare failed: " + prep.message);
-    }
+        const basalt::model::Result prep = impl_->started.sessions[0]->prepare();
+        if (!prep.ok()) {
+            return BackendStatus::fail("session->prepare failed: " + prep.message);
+        }
 
+        impl_->context_capacity = impl_->started.model->context() > 0
+                                      ? impl_->started.model->context()
+                                      : cfg.max_context;
+    }
     impl_->cfg = cfg;
-    impl_->context_capacity = impl_->started.model->context() > 0
-                                  ? impl_->started.model->context()
-                                  : cfg.max_context;
     impl_->session_tokens.clear();
     impl_->checkpoints.clear();
     impl_->loaded = true;
@@ -431,14 +450,15 @@ BackendStatus BasaltLocalBackend::load_model(const ModelConfig& cfg) {
         impl_->sensors.bind(cfg.gpu_device);
         impl_->telem.kv_format = lreq.kv;
         impl_->telem.context_capacity = impl_->context_capacity;
-        impl_->telem.spec_window = impl_->started.sessions[0]->max_window();
+        impl_->telem.spec_window = qwen4 ? cfg.spec : impl_->started.sessions[0]->max_window();
     }
-    impl_->refresh_session_telemetry(*impl_->started.sessions[0]);
+    if (!qwen4) impl_->refresh_session_telemetry(*impl_->started.sessions[0]);
     return BackendStatus::success();
 }
 
 void BasaltLocalBackend::unload_model() {
     std::lock_guard<std::mutex> lk(impl_->op_mu);
+    impl_->q4.stop();
     if (!impl_->loaded) return;
     if (!impl_->started.sessions.empty()) {
         impl_->started.sessions[0]->end_serving();
@@ -477,11 +497,11 @@ BackendCapabilities BasaltLocalBackend::get_capabilities() const {
     std::lock_guard<std::mutex> lk(impl_->op_mu);
     BackendCapabilities c;
     c.supports_prefix_cache = true;
-    c.supports_grammar = true;
+    c.supports_grammar = !impl_->q4.active();
     c.supports_cancel_before_first_token = true;
     c.supports_thinking_channel = true;
     c.supports_vram_metrics = true;
-    c.supports_vision = impl_->vision_enabled;
+    c.supports_vision = !impl_->q4.active() && impl_->vision_enabled;
     return c;
 }
 
@@ -535,6 +555,7 @@ std::optional<EngineTelemetry> BasaltLocalBackend::get_telemetry() const {
     EngineTelemetry out = impl_->telem;
     if (!out.loaded) return out;
     impl_->sensors.sample(out);
+    if (impl_->sensors.memory(out) || out.arch == "qwen4exp") return out;
     int current = -1;
     if (cudaGetDevice(&current) != cudaSuccess || current != impl_->sensors.ordinal) return out;
     size_t free_b = 0, total_b = 0;
@@ -553,7 +574,7 @@ BackendStatus BasaltLocalBackend::generate_stream(RequestId request_id,
                                                   StreamCallback on_event,
                                                   RequestMetrics* out_metrics) {
     std::lock_guard<std::mutex> lk(impl_->op_mu);
-    if (!impl_->loaded || impl_->started.sessions.empty()) {
+    if (!impl_->loaded || (impl_->started.sessions.empty() && !impl_->q4.active())) {
         return BackendStatus::fail("model not loaded");
     }
 
@@ -597,6 +618,82 @@ BackendStatus BasaltLocalBackend::generate_stream(RequestId request_id,
         return BackendStatus::fail("empty prompt");
     }
 
+    if (impl_->q4.active()) {
+        m.vram_free_min_mib.reset();
+        m.vram_used_mib.reset();
+        auto sample_card = [&] {
+            EngineTelemetry card{};
+            if (impl_->sensors.memory(card)) {
+                m.vram_used_mib = card.vram_used_mib;
+                if (!m.vram_free_min_mib || card.vram_free_mib < *m.vram_free_min_mib)
+                    m.vram_free_min_mib = card.vram_free_mib;
+            }
+        };
+        sample_card();
+        auto& dialect = *impl_->dialect;
+        dialect.reset_parser(request_id, sampling.enable_thinking);
+        m.prompt_tokens = prompt_tokens.size();
+        bool stopped = false;
+        std::string finish = "stop";
+        std::vector<StreamEvent> events;
+        auto deliver = [&] {
+            for (auto& ev : events) {
+                if (ev.kind == StreamEventKind::ReasoningDelta) ++m.reasoning_tokens;
+                else {
+                    ++m.visible_tokens;
+                    if (!m.ttft_first_visible_ms) m.ttft_first_visible_ms = elapsed_ms(t0);
+                }
+                if (on_event && !on_event(ev)) { stopped = true; break; }
+            }
+            events.clear();
+        };
+        auto cancelled = [&]{ return stopped || impl_->is_cancelled(request_id); };
+        auto token = [&](int id) {
+            if (id < 0 || size_t(id) >= impl_->n_vocab || impl_->stop_ids.contains(id)) return false;
+            if (m.generated_tokens % 32 == 0) sample_card();
+            if (!m.generated_tokens++) {
+                m.ttft_first_generated_ms = elapsed_ms(t0);
+                std::lock_guard lock(impl_->telem_mu);
+                impl_->telem.is_prefilling = false;
+                impl_->telem.is_decoding = true;
+            }
+            dialect.feed(impl_->tokenizer.token_bytes(id), events);
+            deliver();
+            if (sampling.max_thinking_tokens > 0 && !m.visible_tokens &&
+                m.reasoning_tokens >= sampling.max_thinking_tokens) {
+                finish = "thinking_cap"; return false;
+            }
+            return !cancelled();
+        };
+        if (!raw_images.empty() || sampling.grammar_json_schema || sampling.basalt_grammar_json)
+            err = "Qwen4 process supports text and unconstrained tool calls only";
+        else if (m.prompt_tokens >= impl_->context_capacity) err = "Qwen4 prompt exceeds context";
+        else {
+            {
+                std::lock_guard lock(impl_->telem_mu);
+                impl_->telem.is_prefilling = true;
+            }
+            err = impl_->q4.generate(prompt_tokens, sampling, m, token, cancelled);
+        }
+        if (err.empty() && !cancelled()) { dialect.finish(events); deliver(); }
+        m.total_ms = elapsed_ms(t0);
+        sample_card();
+        auto ms = *m.total_ms - m.ttft_first_generated_ms.value_or(0);
+        if (ms > 0 && m.generated_tokens > 1) m.tokens_per_sec = (m.generated_tokens-1)*1000.0/ms;
+        {
+            std::lock_guard lock(impl_->telem_mu);
+            impl_->telem.is_prefilling = impl_->telem.is_decoding = false;
+            impl_->telem.context_used = m.prompt_tokens + m.generated_tokens;
+            impl_->telem.live_decode_tps = m.tokens_per_sec.value_or(0);
+        }
+        impl_->last_m = m;
+        if (out_metrics) *out_metrics = m;
+        impl_->active_req_id.store(0);
+        if (!err.empty()) { emit_terminal(StreamEventKind::Error,"error",err); return BackendStatus::fail(err); }
+        if (cancelled()) emit_terminal(StreamEventKind::Cancelled,"cancelled");
+        else emit_terminal(StreamEventKind::Finished,m.generated_tokens>=sampling.max_tokens ? "length" : finish);
+        return BackendStatus::success();
+    }
     basalt::model::ModelSession& sess = *impl_->started.sessions[0];
 
     struct EncodedImageBlock {

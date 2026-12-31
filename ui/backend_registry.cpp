@@ -23,7 +23,7 @@ const std::vector<Provider> &providers() {
     static const std::vector<Provider> entries{
         {"basalt",
          "Basalt",
-         "Gemma 4 model pack",
+         "Gemma 4 / Qwen 3.5 / Qwen 4 model pack",
          L"Basalt models\0*.basalt\0",
          R"(E:\basalt-v0.11.0-windows-x64\bin\models\Gemma-4-12B-it-NVFP4-F8.basalt)",
          {{"kv", "KV precision", {"fp8", "fp16", "nvfp4"}},

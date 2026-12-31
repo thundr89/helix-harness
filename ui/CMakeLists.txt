@@ -42,6 +42,7 @@ endfunction()
 
 add_executable(Helix WIN32 main.cpp)
 configure_ui(Helix)
+helix_attach_qwen4(Helix)
 add_custom_command(TARGET Helix POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/THIRD_PARTY.txt" "$<TARGET_FILE_DIR:Helix>/"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libgit2/COPYING" "$<TARGET_FILE_DIR:Helix>/libgit2-COPYING.txt")

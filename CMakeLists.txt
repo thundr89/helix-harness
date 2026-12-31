@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.30)
 
 set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "Blackwell sm_120" FORCE)
-set(BASALT_MODELS "gemma4;qwen35" CACHE STRING "Models built into Basalt" FORCE)
+set(BASALT_MODELS "gemma4;qwen35;qwen4exp" CACHE STRING "Models built into Basalt" FORCE)
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 
 project(helix_tool VERSION 0.1.0 LANGUAGES C CXX CUDA)

@@ -318,12 +318,13 @@ BackendStatus BasaltLocalBackend::load_model(const ModelConfig& cfg) {
     // Select dialect by architecture
     const std::string arch = impl_->adapter->arch();
     const bool is_qwen35 = (arch == "qwen35" || arch == "qwen35moe");
+    const bool qwen4 = arch == "qwen4exp";
     if (arch == "gemma4") {
         impl_->dialect = std::make_unique<Gemma4Dialect>();
-    } else if (is_qwen35) {
-        impl_->dialect = std::make_unique<Qwen35Dialect>();
+    } else if (is_qwen35 || qwen4) {
+        impl_->dialect = std::make_unique<Qwen35Dialect>(qwen4);
     } else {
-        impl_->dialect = std::make_unique<Gemma4Dialect>();
+        return BackendStatus::fail("Unsupported chat protocol: " + arch);
     }
 
     // Build LoadRequest for single GPU
@@ -344,7 +345,7 @@ BackendStatus BasaltLocalBackend::load_model(const ModelConfig& cfg) {
     lreq.vision = cfg.enable_vision && has_mmproj && impl_->image_pad_id >= 0;
     impl_->vision_enabled = lreq.vision;
     // Qwen 3.5 supports int8/fp16/nvfp4 KV (not fp8); map default fp8 -> int8 automatically.
-    lreq.kv = (is_qwen35 && (cfg.kv_format.empty() || cfg.kv_format == "fp8"))
+    lreq.kv = ((is_qwen35 || qwen4) && (cfg.kv_format.empty() || cfg.kv_format == "fp8"))
                   ? std::string("int8")
                   : cfg.kv_format;
     lreq.kv_floor = cfg.kv_pool_full ? basalt::core::kKvFloorFull : 0;

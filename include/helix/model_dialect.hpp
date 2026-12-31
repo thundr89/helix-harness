@@ -66,7 +66,11 @@ private:
 /// Qwen 3.5 dialect (`<|im_start|>`, `<|im_end|>`, `<think>\n...\n</think>`, `<tool_call>\n<function=NAME>...`).
 class Qwen35Dialect final : public IModelDialect {
 public:
-    std::string_view name() const override { return "qwen35"; }
+    explicit Qwen35Dialect(bool qwen4 = false) : qwen4_(qwen4) {}
+    std::string_view name() const override { return qwen4_ ? "qwen4" : "qwen35"; }
+private:
+    bool qwen4_;
+public:
 
     std::string render_prompt(const std::vector<Message>& messages,
                               const std::vector<ToolSchema>& tools,

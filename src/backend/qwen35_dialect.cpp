@@ -132,7 +132,26 @@ std::string Qwen35Dialect::render_prompt(const std::vector<Message>& messages,
         ++idx;
     }
 
-    if (!tools.empty()) {
+    // Qwen4 effort and schemas share the first system turn. Client instructions
+    // are a separate turn. The XML call body and streaming parser are shared.
+    if (qwen4_) {
+        out += "<|im_start|>system\nReasoning effort is set to ";
+        out += enable_thinking ? "low." : "off.";
+        if (!tools.empty()) {
+            out += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                   "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+            for (const auto& t : tools) {
+                out += "{\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(t.name) +
+                       "\",\"description\":\"" + json_escape(t.description) + "\",\"parameters\":" +
+                       (t.parameters_json_schema.empty() ? "{}" : t.parameters_json_schema) + "}}\n";
+            }
+            out += "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+                   "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+                   "{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+        }
+        out += "<|im_end|>\n";
+        if (!sys_text.empty()) out += "<|im_start|>system\n" + sys_text + "<|im_end|>\n";
+    } else if (!tools.empty()) {
         out += kImStart;
         out += "system\n";
         out += "# Tools\n\nYou have access to the following functions:\n\n<tools>";
@@ -228,7 +247,12 @@ std::string Qwen35Dialect::render_prompt(const std::vector<Message>& messages,
             }
             out += kImStart;
             out += "assistant\n";
-            if (i > last_query_index) {
+            if (qwen4_) {
+                out += "<think>";
+                out.append(reasoning);
+                out += "</think>";
+                out.append(body);
+            } else if (i > last_query_index) {
                 out += "<think>\n";
                 out.append(reasoning);
                 out += "\n</think>\n\n";
@@ -238,7 +262,9 @@ std::string Qwen35Dialect::render_prompt(const std::vector<Message>& messages,
             }
             for (size_t tci = 0; tci < m.tool_calls.size(); ++tci) {
                 const ParsedToolCall& call = m.tool_calls[tci];
-                if (tci == 0) {
+                if (qwen4_) {
+                    out += "<tool_call>\n<function=";
+                } else if (tci == 0) {
                     if (!trim_sv(body).empty()) {
                         out += "\n\n<tool_call>\n<function=";
                     } else {
@@ -276,6 +302,12 @@ std::string Qwen35Dialect::render_prompt(const std::vector<Message>& messages,
             out += kImEnd;
             out += "\n";
         } else if (m.role == Role::Tool) {
+            if (qwen4_) {
+                out += "<|im_start|>tool\n";
+                out.append(content);
+                out += "\n<|im_end|>\n";
+                continue;
+            }
             const bool prev_is_tool = (i > idx) && (messages[i - 1].role == Role::Tool);
             const bool next_is_tool = (i + 1 < messages.size()) && (messages[i + 1].role == Role::Tool);
             if (!prev_is_tool) {
@@ -301,7 +333,9 @@ std::string Qwen35Dialect::render_prompt(const std::vector<Message>& messages,
     // Open assistant generation turn (exact Qwen 3.5 chat_template.jinja)
     out += kImStart;
     out += "assistant\n";
-    if (enable_thinking) {
+    if (qwen4_) {
+        out += enable_thinking ? "<think>" : "<think></think>";
+    } else if (enable_thinking) {
         out += "<think>\n";
     } else {
         out += "<think>\n\n</think>\n\n";

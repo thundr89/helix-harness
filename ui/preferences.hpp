@@ -54,6 +54,17 @@ struct Preferences {
     std::map<std::string, std::string> modelDirs; // CFG-02: default model folder per provider id
     std::vector<CustomProfile> customProfiles;
 
+    struct Mcp {
+        std::string modelPath;
+        std::string workspacePath;
+        std::string cliPath;
+        enum class ConfigType { codex, opencode } config = Mcp::ConfigType::codex;
+        int configIndex = 0; // 0 = codex, 1 = opencode
+    } mcp;
+
+    static const auto &mcpConfigTypes() { return std::vector<const char *>{McpConfigName(0), McpConfigName(1)}; }
+    inline const char* McpConfigName(int i) { return i == 0 ? "codex" : "opencode"; }
+
     const CustomProfile *custom(const std::string &key) const {
         for (const auto &c : customProfiles)
             if (c.id == key)

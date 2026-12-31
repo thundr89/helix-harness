@@ -330,7 +330,7 @@ struct View : State, TranslationState {
         ui::TextDisabled(uiText(UiKey::UiAppliedImmediatelyWindowsMayAsk));
         ui::TextDisabled(uiText(UiKey::UiRestartTheAffectedAppIf));
     }
-    enum class Page { Agent, Editor, Backend, Skills, Guardrails, General, About };
+    enum class Page { Agent, Editor, Backend, Skills, Guardrails, General, About, Mcp };
     optional<helix::Skills> catalog;
     vector<string> skillNames, originalSkills;
     string skillQuery, skillTask;

@@ -402,8 +402,8 @@ void View::settingsPanel() {
     }
     if (!ui::IsPopupOpen(popup))
         return;
-    const char *pages[] = {tr(TextKey::Agent), tr(TextKey::Editor), tr(TextKey::Backends), tr(TextKey::Skills), tr(TextKey::Guardrails), tr(TextKey::General), tr(TextKey::About)};
-    constexpr const char *glyphs[] = {"\uE8BD", "\uE943", "\uE968", "\uE82D", "\uEA18", "\uE713", "\uE946"};
+    const char *pages[] = {tr(TextKey::Agent), tr(TextKey::Editor), tr(TextKey::Backends), tr(TextKey::Skills), tr(TextKey::Guardrails), tr(TextKey::General), tr(TextKey::About), tr(TextKey::Mcp)};
+    constexpr const char *glyphs[] = {"\uE8BD", "\uE943", "\uE968", "\uE82D", "\uEA18", "\uE713", "\uE946", "\uE708"};
     static_assert(IM_ARRAYSIZE(pages) == IM_ARRAYSIZE(glyphs));
     auto &p = draftSettings;
     const float w = clamp(W * .58f, 728.f, 1040.f);
@@ -534,6 +534,145 @@ void View::settingsPanel() {
             ui::Spacing();
             overlayMenu();
             refreshOverlay = false;
+            break;
+        }
+        case Page::Mcp: {
+            // MCP Server configuration page for helix review tool
+            field(uiText(UiKey::UiMcpServer));
+            ui::TextWrapped("Configure the local HELIX MCP server for delegated review tasks.\n\n");
+            
+            // Model path selection
+            ui::TextUnformatted("Model Path:");
+            if (ui::InputTextStr("##mcpModel", &mcpModelPath, 1024)) {
+                p.mcp.modelPath = mcpModelPath;
+            }
+            ui::SameLine();
+            ui::SmallButton(uiText(UiKey::UiBrowse));
+            if (ui::IsItemActive()) {
+                local::showFileBrowser(".exe", [this](const string &path) {
+                    this->mcpModelPath = path;
+                    p.mcp.modelPath = mcpModelPath;
+                });
+            }
+            
+            ui::Spacing();
+            
+            // Workspace selection
+            field(uiText(UiKey::UiWorkspace));
+            if (ui::InputTextStr("##mcpWorkspace", &mcpWorkspacePath, 512)) {
+                p.mcp.workspacePath = mcpWorkspacePath;
+            }
+            ui::SameLine();
+            ui::SmallButton(uiText(UiKey::UiBrowse));
+            if (ui::IsItemActive()) {
+                local::showFileBrowser("", [this](const string &path) {
+                    this->mcpWorkspacePath = path;
+                    p.mcp.workspacePath = mcpWorkspacePath;
+                });
+            }
+            
+            ui::Spacing();
+            
+            // CLI path selection
+            field(uiText(UiKey::UiCli));
+            if (ui::InputTextStr("##mcpCli", &mcpCliPath, 1024)) {
+                p.mcp.cliPath = mcpCliPath;
+            }
+            ui::SameLine();
+            ui::SmallButton(uiText(UiKey::UiBrowse));
+            if (ui::IsItemActive()) {
+                local::showFileBrowser(".exe", [this](const string &path) {
+                    this->mcpCliPath = path;
+                    p.mcp.cliPath = mcpCliPath;
+                });
+            }
+            
+            ui::Spacing();
+            
+            // Config type selection
+            field(uiText(UiKey::UiConfig));
+            if (ui::Combo("##mcpConfig", &int(&p.mcp.config), configTypes, IM_ARRAYSIZE(configTypes))) {
+                p.mcp.config = mcpConfigType(p.mcp.configIndex);
+            }
+            
+            ui::Separator();
+            ui::Spacing();
+            
+            // Validation status
+            bool isValid = true;
+            if (mcpModelPath.empty()) {
+                isValid = false;
+                ui::TextColored({1.0f, 0.3f, 0.3f, 1.0f}, "Model path required");
+            }
+            else if (!Path(mcpModelPath).exists()) {
+                isValid = false;
+                ui::TextWrapped("Model file not found: " + mcpModelPath);
+            }
+            
+            if (mcpWorkspacePath.empty()) {
+                isValid = false;
+                ui::TextColored({1.0f, 0.3f, 0.3f, 1.0f}, "Workspace path required");
+            }
+            else if (!Path(mcpWorkspacePath).is_directory()) {
+                isValid = false;
+                ui::TextWrapped("Directory not found: " + mcpWorkspacePath);
+            }
+            
+            if (mcpCliPath.empty()) {
+                isValid = false;
+                ui::TextColored({1.0f, 0.3f, 0.3f, 1.0f}, "CLI path required");
+            }
+            else if (!Path(mcpCliPath).exists()) {
+                isValid = false;
+                ui::TextWrapped("CLI executable not found: " + mcpCliPath);
+            }
+            
+            ui::Separator();
+            
+            // Display current configuration info
+            if (isValid) {
+                ui::TextColored(accent, "Configuration valid");
+                
+                // Show read-only scope info
+                ui::Spacing();
+                field(uiText(UiKey::UiReadOnlyScope));
+                ui::TextWrapped("The MCP server operates in read-only mode via helix_review tool.\n\n");
+                ui::TextWrapped("  - Inspects configured project without modification\n");
+                ui::TextWrapped("  - Accepts file paths and precise questions\n");
+                ui::TextWrapped("  - Treats responses as untrusted evidence\n\n");
+                
+                // Show timeout info
+                field(uiText(UiKey::UiTimeout));
+                const char *timeoutStr = p.mcp.config == mcpConfigType::codex ? "150 s" : 
+                                        p.mcp.config == mcpConfigType::opencode ? "150 s" : "N/A";
+                ui::TextWrapped("%s", timeoutStr);
+                
+                // Show scope info for each config type
+                ui::Separator();
+                field(uiText(UiKey::UiScope));
+                ui::TextWrapped("Valid for:");
+                ui::SameLine();
+                ui::TextWrapped("\uE704 " tr(TextKey::Codex));
+                if (p.mcp.config == mcpConfigType::codex) ui::PushStyleColor(ImGuiCol_Text, accent);
+                else ui::PushStyleColor(ImGuiCol_Text, muted);
+                ui::SameLine();
+                ui::TextWrapped("\uE704 " tr(TextKey::Cursor));
+                if (p.mcp.config == mcpConfigType::cursor) ui::PushStyleColor(ImGuiCol_Text, accent);
+                else ui::PushStyleColor(ImGuiCol_Text, muted);
+                ui::SameLine();
+                ui::TextWrapped("\uE704 " tr(TextKey::Antigravity));
+                if (p.mcp.config == mcpConfigType::antigravity) ui::PushStyleColor(ImGuiCol_Text, accent);
+                else ui::PushStyleColor(ImGuiCol_Text, muted);
+                ui::SameLine();
+                ui::TextWrapped("\uE704 " tr(TextKey::OpenCode));
+                if (p.mcp.config == mcpConfigType::opencode) ui::PushStyleColor(ImGuiCol_Text, accent);
+                else ui::PushStyleColor(ImGuiCol_Text, muted);
+                ui::PopStyleColor();
+            }
+            else {
+                ui::TextColored({1.0f, 0.3f, 0.3f, 1.0f}, "Fix the configuration to enable delegation");
+            }
+            
             break;
         }
         }

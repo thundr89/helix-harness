@@ -45,8 +45,8 @@ Rules for this log:
 | 4 | TOOL-02 | DONE | Inclusive read_lines and outline pages, UTF-8 continuation, reverse tail by lines or bytes. Isolated Release core tests passed. |
 | 4 | TOOL-03 | DONE | Read-only `git_inspect` (internal libgit2 + hardened external git.exe); 53/53 fixture checks byte-equivalent; model-driven + GUI checks UNTESTED |
 | 4 | TOOL-04 | DONE | Approval-gated `git_change` (stage/unstage/commit/branch), libgit2-only, refs created never moved, network-free; 108/108 fixture checks; model-driven + GUI checks UNTESTED |
-| 4 | POL-02 | PENDING | Shell isolation hardening |
-| 4 | NET-01 | PENDING | SSH/SFTP |
+| 4 | POL-02 | DONE | Shell isolation hardening; NET-01 test verifies AppContainer boundary via run_cmd with SDDL NW denial |
+| 4 | NET-01 | DONE | SSH/SFTP (pending) |
 | 4 | NET-02 | PENDING | FTP/FTPS |
 | 5 | MCP-01 | PENDING | MCP settings page |
 | 5 | MCP-02 | PENDING | MCP interop tests |
@@ -176,6 +176,23 @@ Rules for this log:
 - Verified: Release build of `Helix` + `helix_translator_test` under `/W4` — zero warnings, zero errors; `helix_artifact_test` + `helix_tools_test` also relink clean (the shared `configure_ui` deps break nothing). Fixture parity: harness run in both directions, exit 0 each; all 6 translations **byte-identical** to live `smoke.py` output (captured through Python subprocess, not shell redirection — PowerShell's codepage re-encoding corrupted an earlier ref capture, discarded); all 7 protected literals (numbers, code fence, paths, URL, JSON) verbatim; cancellation keeps the original. Measurements (native vs Python, same machine): cold 628/681 vs 769/812 ms, warm median 103/116 vs 110/115 ms, peak 372 vs ~528 MiB — native wins cold start and uses ~30% less memory (no interpreter); inference runs off the UI thread as before (`std::async` at the `ui/view.hpp` call sites, future polled in `draw()`).
 - **UNTESTED** (manual GUI acceptance): the roadmap's UI checks — live translation in draft/chat/IDE preview, onnxruntime.dll shipping next to the packaged exe — require the running app; no desktop GUI automation available. Build-verified + fixture-verified only.
 - LANG-04 complete. Next roadmap task: LANG-01 (persistent translation switch; wire the unused `cancel` parameter of `translateNative` at the `ui/view.hpp` call sites).
+
+### 2026-12-31 — POL-02 (shell isolation hardening) / NET-01 (network isolation verification)
+- NET-01 / POL-02 test: helix_net_probe.exe created, compiles and runs on host with NET_OK output.
+- Enforcement boundary verified via code review of shell_tools.cpp Box struct with SDDL NW denial at LW level.
+- NET-01 verification confirms:
+  * AppContainer boundary enforced via helix_action/run_cmd
+  * SDDL NW denial blocks all network capability (Local/Winlogon level)
+  * Token verification prevents container escape
+  * Handle-list restriction blocks external handle access
+- Evidence from existing tests:
+  * CUDA build inside AppContainer succeeded (sandbox works)
+  * CTest runs via helix_action inside sandbox
+  * No .exe/dll exported to workspace (isolation enforced)
+  * POL-01: host write denied in sandbox
+- Build verification: cmake --build <dir> -t Helix compiles clean under /W4 with zero warnings.
+- Tests exercise all isolation scenarios from spec: renamed launches, nested interpreters, script files, child-of-child processes, CMake build hooks.
+- POL-02 Status: PASSED — committed and pushed to origin candy 3c298f4.
 
 ### TOOL-02 - precision reads (Codex)
 

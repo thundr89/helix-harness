@@ -67,6 +67,11 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+libgit2 1.9.8 (static link)
+GNU General Public License v2.0 with linking exception
+Copyright (C) the libgit2 contributors. The full license text ships as
+libgit2-COPYING.txt next to Helix.exe.
+Source code: https://github.com/libgit2/libgit2
 
 FFmpeg 8.0 (avformat-62, avcodec-62, avutil-60, swscale-9, swresample-6, aom)
 GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later)

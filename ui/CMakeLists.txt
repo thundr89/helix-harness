@@ -7,6 +7,20 @@ set(HELIX_FFMPEG_DIR "" CACHE PATH "Optional trusted directory with FFmpeg share
 
 include(translation.cmake)
 
+# UI-04: version + build revision stamp (mirrors basalt's git_stamp pattern),
+# refreshed on every build; the credits table is checked against the license
+# inventory at the same time.
+set(_helix_stamp ${CMAKE_BINARY_DIR}/stamp/helix_build.h)
+add_custom_target(helix_build_stamp
+    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR} -DVERSION=${helix_tool_VERSION}
+            -DOUT=${_helix_stamp} -P ${CMAKE_CURRENT_LIST_DIR}/git_stamp.cmake
+    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}
+            -DCREDITS=${CMAKE_CURRENT_LIST_DIR}/credits.hpp -P ${CMAKE_CURRENT_LIST_DIR}/credits_check.cmake
+    BYPRODUCTS ${_helix_stamp}
+    COMMENT "Refreshing the Helix stamp and checking the credits sources")
+execute_process(COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR} -DVERSION=${helix_tool_VERSION}
+                -DOUT=${_helix_stamp} -P ${CMAKE_CURRENT_LIST_DIR}/git_stamp.cmake)
+
 function(configure_ui target)
     if(HELIX_FFMPEG_DIR)
         target_compile_definitions(${target} PRIVATE HELIX_FFMPEG_DIR=L\"${HELIX_FFMPEG_DIR}\")
@@ -14,7 +28,8 @@ function(configure_ui target)
     target_sources(${target} PRIVATE tools_panel.cpp local_process.cpp archive.cpp git.cpp media_runtime.cpp artifact.cpp artifact.hpp image_store.cpp image_store.hpp settings.cpp workspace.hpp preferences.hpp backend_registry.cpp backend_registry.hpp stb_textedit_state.hpp)
     target_compile_definitions(${target} PRIVATE NOMINMAX UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
     target_compile_options(${target} PRIVATE /utf-8 /W4 /Zc:__cplusplus)
-    target_include_directories(${target} PRIVATE ../include)
+    target_include_directories(${target} PRIVATE ../include ${CMAKE_BINARY_DIR}/stamp)
+    add_dependencies(${target} helix_build_stamp)
     target_link_libraries(${target} PRIVATE
         helix_imgui
         helix_editor

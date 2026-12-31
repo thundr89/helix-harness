@@ -1,5 +1,7 @@
 #include <windows.h>
 #include "view.hpp"
+#include "helix_build.h"
+#include "credits.hpp"
 
 namespace {
 void field(const char *label) {
@@ -299,6 +301,36 @@ void backendPage(Preferences &p, HWND owner) {
     for (const auto &option : provider.options)
         choice(i18n::message(option.label.c_str()), config.values.at(option.key), option.choices);
 }
+
+// UI-04: build configuration for the About page and clipboard diagnostics.
+constexpr const char *buildConfig() {
+#ifdef NDEBUG
+    return "Release";
+#else
+    return "Debug";
+#endif
+}
+
+// UI-04: copyable diagnostics — version and build facts only. Never add paths,
+// workspace names or file contents here.
+string diagnostics(helix::i18n::Language language) {
+    string d = "Helix " HELIX_VERSION "\n";
+    d += "Build: " HELIX_BUILD_GIT;
+    d += HELIX_BUILD_DIRTY ? " (local changes)\n" : " (clean)\n";
+    d += "Configuration: ";
+    d += buildConfig();
+    d += "\nDear ImGui: ";
+    d += ui::GetVersion();
+    d += "\nUI language: ";
+    d += language == helix::i18n::Language::Hungarian ? "Magyar\n" : "English\n";
+#ifdef HELIX_NATIVE_TRANSLATOR
+    d += "Offline translation: built in\n";
+#else
+    d += "Offline translation: not built in\n";
+#endif
+    d += "Platform: Windows x64\n";
+    return d;
+}
 } // namespace
 
 void View::skillPage() {
@@ -453,12 +485,31 @@ void View::settingsPanel() {
             }
             ui::TextWrapped(uiText(UiKey::UiSkillsCannotGrantPermission));
             break;
-        case Page::About:
-            ui::TextUnformatted("Helix");
+        case Page::About: {
+            ui::Text("Helix %s", HELIX_VERSION);
+            ui::TextDisabled("build %s, %s, %s", HELIX_BUILD_GIT,
+                             HELIX_BUILD_DIRTY ? uiText(UiKey::UiBuildDirty) : uiText(UiKey::UiBuildClean),
+                             buildConfig());
             ui::TextWrapped("%s", tr(TextKey::AboutDescription));
+            ui::Separator();
+            const string copyLabel = uiText(UiKey::UiCopyDiagnostics);
+            if (ui::Button(copyLabel.c_str(), {max(150.f, width(body, copyLabel) + 28.f), 32}))
+                ui::SetClipboardText(diagnostics(p.uiLanguage).c_str());
+            ui::PushTextWrapPos(0.f);
+            ui::TextDisabled("%s", uiText(UiKey::UiDiagnosticsScope));
+            ui::PopTextWrapPos();
             ui::SeparatorText(tr(TextKey::AboutCredits));
+            for (const auto &c : credits::components) {
+                ui::Text("%s", c.name);
+                ui::TextDisabled("%s · %s · %s", c.author, c.license, c.link);
+                if (c.note && *c.note)
+                    ui::TextDisabled("%s", c.note);
+                ui::Spacing();
+            }
+            ui::Separator();
             ui::TextWrapped("%s", tr(TextKey::AboutFiles));
             break;
+        }
         case Page::General: {
             const char *languages[] = {"English", "Magyar"};
             int selected = p.uiLanguage == helix::i18n::Language::Hungarian ? 1 : 0;

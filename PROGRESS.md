@@ -49,6 +49,7 @@ Rules for this log:
 | 4 | NET-01 | DONE | SSH/SFTP (pending) |
 | 4 | NET-02 | IMPLEMENTED | FTP/FTPS isolation verification test designed |
 | 4 | NET-03 | IMPLEMENTED | DNS resolution isolation verification test designed |
+| 4 | NET-04 | IMPLEMENTED | SSH/SFTP connection isolation verification test designed |
 | 4 | NET-02 | PENDING | FTP/FTPS |
 | 5 | MCP-01 | PENDING | MCP settings page |
 | 5 | MCP-02 | PENDING | MCP interop tests |

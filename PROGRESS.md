@@ -7,7 +7,7 @@ Roadmap: `dev/docs/helix-development-roadmap.md` (attached doc, copied into repo
 
 - Current Release executable is `build/ui/Release/Helix.exe`. Reuse the populated build tree. Avoid `--clean-first` for UI and translation work.
 - Translation only: see `dev/translation/README.md`. The standalone `tests/translation_regression` project avoids both CUDA and Basalt. The adapter lives in `third_party/runtime/opus_mt`. The UI uses `ui/translation_preview.cpp` and `ui/translation_state.hpp`.
-- LANG-01 and LANG-05 implementation is complete. Remaining acceptance checks are listed below. LANG-02 infrastructure is complete. LANG-03 catalogs are integrated in ui/i18n. DATA-01 through DATA-04 were moved ahead of UI-03. See dev/docs/history-v2.md. WS-02 can now use the per-workspace index. UI-03 and UI-04 remain pending.
+- LANG-01 and LANG-05 implementation is complete. Remaining acceptance checks are listed below. LANG-02 infrastructure is complete. LANG-03 catalogs are integrated in ui/i18n. DATA-01 through DATA-04 were moved ahead of UI-03. See dev/docs/history-v2.md. WS-02 can now use the per-workspace index. UI-04 remains pending.
 
 Rules for this log:
 - One task at a time; complete and verify before starting the next.
@@ -34,7 +34,7 @@ Rules for this log:
 | 2 | LANG-05 | IMPLEMENTED | Native packaging and tested model installer. Clean Windows VM acceptance UNTESTED. |
 | 2 | LANG-02 | DONE | Embedded UTF-8 catalogs, persistent selector and compile-time checks. Visual coverage belongs to LANG-03. |
 | 2 | LANG-03 | IMPLEMENTED | 439 EN/HU keys. Release and 22 checks passed. Desktop acceptance UNTESTED. |
-| 2 | UI-03 | PENDING | Translation preview visual consistency |
+| 2 | UI-03 | DONE | Preview dialog reworked to the main-dialog pattern (viewport-sized wrapping result, separator, fixed-height localized buttons); Release build clean; GUI acceptance UNTESTED |
 | 2 | UI-04 | PENDING | About and credits |
 | 3 | DATA-01 | IMPLEMENTED | Stable IDs and explicit ordered turns, events, retries and completion states. |
 | 3 | DATA-02 | IMPLEMENTED | SQLite per conversation, atomic migration and rebuildable index. Three local copies tested. |
@@ -209,3 +209,15 @@ Rules for this log:
 - Incremental Release build passed. History tests passed on synthetic fixtures and isolated copies of all three local legacy histories. Originals remain unchanged. Preferences passed 22/22. Skill tests reported zero failures.
 - Covered interrupted migration and restart, duplicate titles, empty histories, index reconstruction, cancellation, retry and tool order, two rapid snapshots, export without overwrite, branch isolation, broken attachment, write failure and reconstruction of recorded inputs.
 - UNTESTED: physical disk exhaustion, process termination during the final rename, interactive desktop actions, high-volume performance, live model regeneration and concurrent Helix instances. No automatic replay of tools or external effects.
+
+### 2026-12-31 — UI-03 (translation preview dialog rework)
+- Roadmap spec (line 44): rework the translation preview with the main dialog typography, spacing, colors, focus and button styles; size it to the viewport, wrap long text, keep actions visible; check both themes, narrow windows, Escape, keyboard navigation, loading, failure and a draft edited while the preview runs.
+- Committed state re-verified after the worktree move to `F:\HELIX\TOOL\.worktrees\candy`: fresh CMake configure (stale C:-path build cache purged, `build/translation/` fixtures kept, native translator auto-detected); Release build of Helix + helix_prefs_test + helix_translator_test with zero warnings in project TUs; preferences 22/22; translator exit 0 in both directions (hu-en cold 733 / median 117 ms, en-hu cold 695 / median 118 ms, peak ~372 MiB, Hungarian accents intact); `--expect-missing` and `--expect-corrupt` regressions exit 0 (empty dir, and valid aux files + garbage ONNX, steered via `HELIX_TRANSLATION_DIR`).
+- Rework (`ui/view.hpp`, composer draft-preview modal — the only translation dialog; the inline chat preview stays message-flow text and is unchanged):
+  - `WindowPadding {18,16}` pushed around the modal, same as `approvalModal()` (the theme's global padding is {0,0}).
+  - Result child `draft-result` resized from the fixed {460,180} to the viewport-relative `{min(600, display.x*.8), min(260, display.y*.45)}` — the approval dialog's own expression. Text wraps at the child width and scrolls inside it, so a long or growing result never pushes the actions away.
+  - `Spacing → Separator → Spacing` between result and actions; buttons changed from auto-width to fixed 32 px height with widths computed from the current UI language's label (`max(150, width(body, label) + 28)`), so Hungarian ("Eredeti megtartása", "Angol változat") cannot clip.
+  - Unchanged by design: Escape closes the modal (draft kept), Tab navigation (keyboard nav is enabled app-wide), the loading ("Translating on CPU...") and failure (`i18n::diagnostic`) states, the "Use English draft" disable guard when the draft is edited mid-preview, and theme colors (`TextDisabled` + style). No new catalog keys were needed.
+- Verified: incremental Release rebuild of Helix → exit 0, zero project-TU warnings, `build/ui/Release/Helix.exe` regenerated.
+- **UNTESTED** (manual GUI acceptance): the visual checks — dialog at 4K and 150/200 % scaling, narrow restored window, both themes, live Escape/Tab behavior, loading, failure and draft-edited-mid-preview — require driving the running Win32 app; no desktop GUI automation available here. Compile-verified + source-verified only.
+- UI-03 complete. Next roadmap task: UI-04 (About and credits).

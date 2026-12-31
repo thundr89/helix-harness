@@ -818,18 +818,32 @@ struct View : State, TranslationState {
             }
         } else if (w > 570)
             text(x + w - 144, row + 8, "Ctrl+Enter", muted, caption);
+        // UI-03: the preview dialog follows the main-dialog pattern (approvalModal):
+        // the same window padding, a viewport-sized result area that wraps long text
+        // and scrolls inside itself, and fixed-height buttons after a separator so
+        // the actions stay visible while the result loads, fails or grows.
+        ui::PushStyleVar(ImGuiStyleVar_WindowPadding, {18, 16});
         if (ui::BeginPopupModal(uiText(UiKey::UiEnglishPreview), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
             ui::TextDisabled(uiText(UiKey::UiCheckBeforeSendingTechnicalLines));
-            ui::BeginChild("draft-result", {460, 180});
-            ui::PushTextWrapPos(0);
+            ui::Spacing();
+            const auto display = ui::GetIO().DisplaySize;
+            ui::BeginChild("draft-result", {std::min(600.f, display.x * .8f),
+                                            std::min(260.f, display.y * .45f)});
+            ui::PushTextWrapPos(0.f);
             ui::TextUnformatted(draftTask.valid() ? uiText(UiKey::UiTranslatingOnCPU) :
                                 draftError.empty() ? draftEnglish.c_str() : i18n::diagnostic(draftError).c_str());
             ui::PopTextWrapPos();
             ui::EndChild();
-            if (ui::Button(uiText(UiKey::UiKeepOriginal))) ui::CloseCurrentPopup();
+            ui::Spacing();
+            ui::Separator();
+            ui::Spacing();
+            const string keep = uiText(UiKey::UiKeepOriginal);
+            const string use = uiText(UiKey::UiUseEnglishDraft);
+            if (ui::Button(keep.c_str(), {std::max(150.f, width(body, keep) + 28.f), 32}))
+                ui::CloseCurrentPopup();
             ui::SameLine();
             ui::BeginDisabled(draftEnglish.empty() || draftOriginal != c.draft || draftEnglish == c.draft);
-            if (ui::Button(uiText(UiKey::UiUseEnglishDraft))) {
+            if (ui::Button(use.c_str(), {std::max(150.f, width(body, use) + 28.f), 32})) {
                 c.draft = draftEnglish;
                 focus = true;
                 ui::CloseCurrentPopup();
@@ -837,6 +851,7 @@ struct View : State, TranslationState {
             ui::EndDisabled();
             ui::EndPopup();
         }
+        ui::PopStyleVar();
         bool click =
             hit("send", x + w - 48, row, 34, 34, llm.busy ? uiText(UiKey::UiStopEsc) : uiText(UiKey::UiSendCtrlEnter), false);
         dl->AddCircleFilled({x + w - 31, row + 17}, 17, llm.busy ? rgb(0xc04659) : rgb(0x7154df), 40);

@@ -193,6 +193,17 @@ int main() {
         check(agent.run_user_turn("next", {}, one, {}).ok && backend.last_thinking,
               "thinking setting retained for next turn");
     }
+    {
+        Probe backend;
+        AgentCore worker(backend, ws, get_builtin_profile("General"));
+        ExecutionBudget budget;
+        budget.local_read_only = true;
+        backend.batch = {{"x","web_search",R"({"query":"forbidden"})"},
+                         {"y","run_cmd",R"({"cmd":"echo forbidden"})"}};
+        auto delegated = worker.run_user_turn("$unknown read", {}, budget, {});
+        check(delegated.ok && !backend.shell && !backend.edit && delegated.tool_calls_executed == 0,
+              "MCP local reads only, no skill expansion");
+    }
     fs::remove_all(temp);
     std::cout << "Skill tests failed: " << failures << "\n";
     return failures ? 1 : 0;

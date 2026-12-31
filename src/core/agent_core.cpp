@@ -114,6 +114,8 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
     const auto t0 = Clock::now();
     auto turn_tools = tool_schemas_;
     std::erase_if(turn_tools, [&](const ToolSchema& t) {
+        if (budget.local_read_only)
+            return t.name != "read_lines" && t.name != "list_dir" && t.name != "search_code";
         if (t.name == "download_file") return !cb.on_approval_request;
         if (t.name != "run_cmd" && t.name != "helix_action") return false;
         const bool build = t.name == "helix_action";
@@ -137,6 +139,7 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
         }
         if (ps_active_) t.description = "Run one Windows PowerShell line in a disposable copy. Requires approval.";
     }
+    ReadTools delegate_reads(perm_.workspace_root(), {});
     std::vector<std::string> tool_events;
     auto finalize_and_log = [&](AgentTurnResult r) -> AgentTurnResult {
         TraceRecord tr;
@@ -155,12 +158,12 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
         tr.tx_id = r.tx_id;
         tr.metrics = r.last_metrics;
         std::string terr;
-        trace_logger_.log_turn(tr, terr);
+        if (!budget.local_read_only) trace_logger_.log_turn(tr, terr);
         return r;
     };
 
     const auto turn_index = messages_.size();
-    const bool uses_skills = Skills::requested(user_text);
+    const bool uses_skills = !budget.local_read_only && Skills::requested(user_text);
     std::string expanded;
     if (uses_skills && !Skills(perm_.workspace_root()).expand(user_text, expanded, result.error)) {
         result.stop_reason = "error";
@@ -353,6 +356,9 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                 tout = {false, "Guardrails: tool unavailable for this workspace", false, {}};
             } else {
                 auto pr = perm_.check_tool(call, vr.parsed_args);
+                if (budget.local_read_only &&
+                    !guardrails::within(perm_.workspace_root(), pr.resolved_path))
+                    pr = {PermissionDecision::Deny, "Outside delegated workspace.", {}};
                 if (call.name == "run_cmd") {
                     auto name = ShellTools::program(vr.parsed_args);
                     if (name == "powershell" || name == "pwsh")
@@ -386,7 +392,7 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                         tout = ToolOutput{false, "loop_guard_blocked: " + tlv.reason, false, {}};
                     } else if (call.name == "read_lines" || call.name == "search_code" || call.name == "list_dir") {
                         const int limit = vr.matched_spec ? vr.matched_spec->output_token_limit : 1000;
-                        tout = read_tools_.execute(call, vr.parsed_args, pr.resolved_path, limit);
+                        tout = (budget.local_read_only ? delegate_reads : read_tools_).execute(call, vr.parsed_args, pr.resolved_path, limit);
                         ++result.tool_calls_executed;
                     } else if (call.name == "download_file") {
                         const auto end = t0 + std::chrono::duration_cast<Clock::duration>(

@@ -21,6 +21,7 @@ namespace helix {
 
 struct ExecutionBudget {
     int max_steps = 8;
+    bool local_read_only = false;
     double max_wall_seconds = 120.0;
     int64_t max_total_tokens = 24000;
 };

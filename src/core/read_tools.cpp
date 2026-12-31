@@ -81,7 +81,7 @@ ToolOutput ReadTools::apply_budget(const std::string& raw,
     // Persist full output to local log directory
     std::error_code ec;
     const auto log_path = log_dir_ / (call_id + ".log");
-    if (call_id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == call_id.npos &&
+    if (!log_dir_.empty() && call_id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == call_id.npos &&
         guardrails::within(log_dir_, log_path) && guardrails::writable(workspace_root_, log_path)) {
         std::filesystem::create_directories(log_dir_, ec);
         std::ofstream ofs(log_path, std::ios::binary | std::ios::trunc);

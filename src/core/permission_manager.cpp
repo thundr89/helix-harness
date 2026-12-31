@@ -102,7 +102,7 @@ PermissionResult PermissionManager::check_tool(const ParsedToolCall& call, const
             !guardrails::writable(workspace_root_, res.resolved_path) ||
             std::filesystem::exists(res.resolved_path, ec) || ec) return res;
         res.decision = PermissionDecision::RequireApproval;
-        res.reason = "Download up to 64 MiB. No redirects or execution.\n" + url->s + "\n" + path->s;
+        res.reason = "Network: one direct public HTTPS download, up to 64 MiB. No redirects or execution.\n" + url->s + "\n" + path->s;
         return res;
     }
     if (call.name == "edit_block") {
@@ -146,7 +146,7 @@ PermissionResult PermissionManager::check_tool(const ParsedToolCall& call, const
         operation += "\n\nTime limit up to " + std::to_string(build ? 180 : timeout ? timeout->i : 60) + " seconds";
         const auto root = workspace_root_.u8string();
         res.decision = PermissionDecision::RequireApproval;
-        res.reason = "Temporary AppContainer copy. Project code may run. Changes discarded.\n" +
+        res.reason = "Temporary AppContainer copy, no network. Project code may run. Changes discarded.\n" +
             std::string(root.begin(), root.end()) + "\n\n" + (build ? "CMake Release / " : "cmd.exe /d /s /c ") + operation;
         return res;
     }

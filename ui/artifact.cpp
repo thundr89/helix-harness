@@ -1,136 +1,30 @@
 #include <windows.h>
 #include "view.hpp"
-#include <wincodec.h>
-#include <wrl/client.h>
+#include "image_store.hpp"
 #include <cmath>
-#include <map>
 
 namespace {
-using Microsoft::WRL::ComPtr;
 bool validUtf8(const string &s) {
     return s.find('\0') == s.npos &&
            (s.empty() ||
             MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), int(s.size()), nullptr, 0) > 0);
 }
-// Decoded textures outlive Artifact::clear() so chat re-parses during
-// streaming reuse the GPU upload instead of decoding every frame.
-struct PicCache {
-    struct Entry {
-        uintmax_t size = 0;
-        fs::file_time_type mtime{};
-        std::shared_ptr<imgui_window::Texture> tex;
-        unsigned width = 0, height = 0;
-    };
-    std::map<fs::path, Entry> entries;
-    uint64_t pixels = 0;
-
-    bool find(const fs::path &path, uintmax_t size, fs::file_time_type mtime, unsigned &w, unsigned &h,
-              std::shared_ptr<imgui_window::Texture> &out) const {
-        auto it = entries.find(path);
-        if (it == entries.end() || it->second.size != size || it->second.mtime != mtime || !it->second.tex)
-            return false;
-        w = it->second.width;
-        h = it->second.height;
-        out = it->second.tex;
-        return true;
-    }
-    void put(const fs::path &path, uintmax_t size, fs::file_time_type mtime,
-             const std::shared_ptr<imgui_window::Texture> &tex, unsigned w, unsigned h) {
-        const uint64_t px = uint64_t(w) * h;
-        if (auto it = entries.find(path); it != entries.end() && it->second.tex)
-        {
-            pixels -= uint64_t(it->second.width) * it->second.height;
-            entries.erase(it);
-        }
-        while (pixels + px > 16 * 1024 * 1024 && !entries.empty()) {
-            pixels -= uint64_t(entries.begin()->second.width) * entries.begin()->second.height;
-            entries.erase(entries.begin());
-        }
-        entries[path] = Entry{size, mtime, tex, w, h};
-        pixels += px;
-    }
-};
-PicCache pic_cache;
-
+// IDE-03: decoding and the texture cache now live in imgstore, shared with
+// the IDE image viewer. This adapter keeps Artifact's Picture shape; the
+// decoder's specific errors (budget, dimensions) propagate, and generic
+// failures stay empty so each caller keeps its own fallback wording.
 bool decode(Artifact::Picture &pic, const fs::path &path, size_t &budget, const string *data = nullptr) {
-    uintmax_t size = 0;
-    fs::file_time_type mtime{};
-    bool stat_ok = false;
-    if (!data && !path.empty()) {
-        error_code ec;
-        size = fs::file_size(path, ec);
-        mtime = fs::last_write_time(path, ec);
-        stat_ok = !ec;
-        if (stat_ok) {
-            unsigned w, h;
-            std::shared_ptr<imgui_window::Texture> tex;
-            if (pic_cache.find(path, size, mtime, w, h, tex)) {
-                if (uint64_t(w) * h > budget) {
-                    pic.error = "Image memory limit reached.";
-                    return false;
-                }
-                budget -= size_t(w) * h;
-                pic.width = w;
-                pic.height = h;
-                pic.texture = std::move(tex);
-                return true;
-            }
-        }
-    }
-    ComPtr<IWICImagingFactory> factory;
-    ComPtr<IWICBitmapDecoder> decoder;
-    ComPtr<IWICBitmapFrameDecode> frame;
-    ComPtr<IWICFormatConverter> convert;
-    GUID format{};
-    ComPtr<IStream> memory;
-    if (data) {
-        memory.Attach(SHCreateMemStream(reinterpret_cast<const BYTE *>(data->data()), UINT(data->size())));
-        if (!memory)
-            return false;
-    }
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_PPV_ARGS(&factory))) ||
-        FAILED(memory ? factory->CreateDecoderFromStream(memory.Get(), nullptr,
-                                                         WICDecodeMetadataCacheOnDemand, &decoder)
-                      : factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-                                                           WICDecodeMetadataCacheOnDemand, &decoder)) ||
-        FAILED(decoder->GetContainerFormat(&format)) ||
-        !(format == GUID_ContainerFormatPng || format == GUID_ContainerFormatJpeg ||
-          format == GUID_ContainerFormatBmp || format == GUID_ContainerFormatGif) ||
-        FAILED(decoder->GetFrame(0, &frame)) || FAILED(frame->GetSize(&pic.width, &pic.height)) ||
-        !pic.width || !pic.height)
-        return false;
-    if (pic.width > 16384 || pic.height > 16384 || uint64_t(pic.width) * pic.height > 64000000) {
-        pic.error = "Image dimensions exceed the preview limit.";
+    imgstore::Image img;
+    bool ok = data ? imgstore::decodeMemory(*data, img, budget)
+                   : imgstore::decode(path, img, budget);
+    if (!ok) {
+        if (!img.error.empty() && pic.error.empty())
+            pic.error = img.error;
         return false;
     }
-    const double scale = min(1., (double)4096 / max(pic.width, pic.height));
-    UINT w = max(1u, UINT(pic.width * scale)), h = max(1u, UINT(pic.height * scale));
-    if (size_t(w) * h > budget) {
-        pic.error = "Image memory limit reached.";
-        return false;
-    }
-    ComPtr<IWICBitmapScaler> scaler;
-    IWICBitmapSource *src = frame.Get();
-    if (scale < 1) {
-        if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
-            FAILED(scaler->Initialize(src, w, h, WICBitmapInterpolationModeLinear)))
-            return false;
-        src = scaler.Get();
-    }
-    if (FAILED(factory->CreateFormatConverter(&convert)) ||
-        FAILED(convert->Initialize(src, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0,
-                                   WICBitmapPaletteTypeCustom)))
-        return false;
-    vector<BYTE> bytes(w * h * 4);
-    if (FAILED(convert->CopyPixels(nullptr, w * 4, UINT(bytes.size()), bytes.data())))
-        return false;
-    pic.texture = imgui_window::upload_rgba(bytes.data(), w, h);
-    if (!pic.texture)
-        return false;
-    budget -= w * h;
-    if (stat_ok)
-        pic_cache.put(path, size, mtime, pic.texture, pic.width, pic.height);
+    pic.texture = std::move(img.texture);
+    pic.width = img.width;
+    pic.height = img.height;
     return true;
 }
 string trimLine(string s) {
@@ -146,7 +40,7 @@ vector<string> cells(const string &row) {
     return values;
 }
 } // namespace
-void Artifact::releaseCache() { pic_cache = {}; }
+void Artifact::releaseCache() { imgstore::clear(); }
 void Artifact::clear() {
     float saved = width;
     *this = Artifact{};
@@ -156,7 +50,7 @@ void Artifact::clear() {
 }
 void Artifact::picture(const fs::path &root, const fs::path &path, string caption, bool thumb) {
     if (pictures.size() >= 8) {
-        blocks.push_back({Quote, "Only the first eight images are shown."});
+        blocks.push_back({Quote, uiText(UiKey::UiOnlyTheFirstEightImages)});
         return;
     }
     blocks.push_back({Image, move(caption), int(pictures.size()), thumb});
@@ -217,12 +111,12 @@ void Artifact::archived(const fs::path &name, const string &data, bool image) {
         if (!decode(pic, {}, pixelBudget, &data) && pic.error.empty())
             pic.error = "Unable to decode archived image.";
     }
-    title = shortName(name) + " (archive)";
+    title = shortName(name) + uiText(UiKey::ArchiveSuffix);
 }
 void Artifact::reply(const fs::path &root, const string &text) {
     clear();
     visible = true;
-    title = "Agent response";
+    title = uiText(UiKey::UiAgentResponse);
     if (text.size() > 1024 * 1024 || !validUtf8(text)) {
         error = "Cannot preview this response.";
         return;
@@ -243,7 +137,7 @@ void Artifact::parse(const fs::path &root, bool chat) {
     bool table = false;
     while (getline(stream, raw)) {
         if (blocks.size() >= 4096) {
-            blocks.push_back({Quote, "Preview truncated. Copy the original to read the entire document."});
+            blocks.push_back({Quote, uiText(UiKey::UiPreviewTruncatedCopyTheOriginal)});
             break;
         }
         if (!raw.empty() && raw.back() == '\r')
@@ -367,33 +261,33 @@ void View::artifactPanel(float x, float w) {
     rect(x, 54, w, bodyH - 84, panel);
     rect(x, 54, 1, bodyH - 84, line);
     rect(x + 1, 104, w - 1, 1, line);
-    text(x + 18, 71, a.title.empty() ? "Artifact" : a.title, ink, bold, w - 183);
-    if (button("openArt", W - 164, 63, 34, "\uE8E5", "", false, "Open Markdown or image")) {
+    text(x + 18, 71, a.title.empty() ? uiText(UiKey::UiArtifact) : a.title, ink, bold, w - 183);
+    if (button("openArt", W - 164, 63, 34, "\uE8E5", "", false, uiText(UiKey::UiOpenMarkdownOrImage))) {
         auto path = pick(win, L"Markdown and images\0*.md;*.markdown;*.png;*.jpg;*.jpeg;*.bmp;*.gif\0");
         if (!path.empty())
             a.open(root, path);
     }
-    if (!a.file.empty() && button("refreshArt", W - 126, 63, 34, "\uE72C", "", false, "Reload file")) {
+    if (!a.file.empty() && button("refreshArt", W - 126, 63, 34, "\uE72C", "", false, uiText(UiKey::UiReloadFile))) {
         auto path = a.file;
         a.open(root, path);
     }
-    if (!a.markdown.empty() && button("sourceArt", W - 88, 63, 34, "\uE943", "", a.source, "Toggle source")) {
+    if (!a.markdown.empty() && button("sourceArt", W - 88, 63, 34, "\uE943", "", a.source, uiText(UiKey::UiToggleSource))) {
         a.source = !a.source;
         a.resetScroll = true;
     }
-    if (button("closeArt", W - 48, 63, 34, "\uE711", "", false, "Close artifact")) {
+    if (button("closeArt", W - 48, 63, 34, "\uE711", "", false, uiText(UiKey::UiCloseArtifact))) {
         a.clear();
         return;
     }
     if (a.title.empty()) {
         float cx = x + w / 2, cy = bodyH * .44f;
-        const string label = "Preview an artifact";
+        const string label = uiText(UiKey::UiPreviewAnArtifact);
         text(cx - width(heading, label) / 2, cy - 50, label, ink, heading);
-        string sub = "Open Markdown or an image from this workspace.";
+        string sub = uiText(UiKey::UiOpenMarkdownOrAnImage);
         if (width(caption, sub) > w - 24)
-            sub = "Open a local document or image.";
+            sub = uiText(UiKey::UiOpenALocalDocumentOr);
         text(cx - width(caption, sub) / 2, cy - 9, sub, muted, caption);
-        if (button("chooseArt", cx - 60, cy + 32, 120, "\uE8E5", "Open file", true)) {
+        if (button("chooseArt", cx - 60, cy + 32, 120, "\uE8E5", uiText(UiKey::UiOpenFile), true)) {
             auto path = pick(win, L"Markdown and images\0*.md;*.markdown;*.png;*.jpg;*.jpeg;*.bmp;*.gif\0");
             if (!path.empty())
                 a.open(root, path);
@@ -407,7 +301,7 @@ void View::artifactPanel(float x, float w) {
         const float current = a.zoom > 0 ? a.zoom : min({1.f, (w - 48) / pic.width, (bodyH - 203) / pic.height});
         ui::SetCursorScreenPos({W - 158, 112});
         ui::PushFont(caption);
-        if (ui::SmallButton("Fit")) {
+        if (ui::SmallButton(uiText(UiKey::UiFit))) {
             a.zoom = 0;
             a.resetScroll = true;
         }
@@ -451,11 +345,11 @@ void View::renderMarkdown(const Artifact &a, float content, float top) {
         ui::PopFont();
     };
     if (!a.error.empty())
-        wrapped(a.error, body, muted, content);
+        wrapped(i18n::diagnostic(a.error), body, muted, content);
     else if (a.source)
         wrapped(a.markdown, mono, ink, content);
     else if (a.blocks.empty())
-        ui::TextDisabled("Empty document");
+        ui::TextDisabled(uiText(UiKey::UiEmptyDocument));
     else
         for (const auto &block : a.blocks) {
             using A = Artifact;
@@ -500,7 +394,7 @@ void View::renderMarkdown(const Artifact &a, float content, float top) {
             case A::Image: {
                 const auto &pic = a.pictures[block.level];
                 if (!pic.texture) {
-                    wrapped(block.thumb && !s.empty() ? s : pic.error, caption, muted, content);
+                    wrapped(block.thumb && !s.empty() ? s : i18n::diagnostic(pic.error), caption, muted, content);
                     break;
                 }
                 float factor = min(1.f, content / pic.width);

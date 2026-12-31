@@ -6,7 +6,7 @@ void field(const char *label) {
     ui::PushID(label);
     ui::AlignTextToFramePadding();
     ui::TextUnformatted(label);
-    ui::SameLine(200);
+    ui::SameLine(max(200.f, ui::CalcTextSize(label).x + 14.f));
     ui::SetNextItemWidth(-1);
 }
 void slider(const char *label, int &value, int lo, int hi, const char *format = "%d") {
@@ -19,60 +19,190 @@ void slider(const char *label, int &value, int lo, int hi, const char *format = 
 }
 void choice(const char *label, string &value, const vector<string> &items) {
     field(label);
-    if (ui::BeginCombo("##value", value.c_str())) {
+    if (ui::BeginCombo("##value", i18n::message(value.c_str()))) {
         for (auto &item : items)
-            if (ui::Selectable(item.c_str(), value == item))
+            if (ui::Selectable(i18n::message(item.c_str()), value == item))
                 value = item;
         ui::EndCombo();
     }
     ui::PopID();
 }
+void profileEditor(Preferences &p) {
+    field(uiText(UiKey::UiProjectProfile));
+    if (ui::BeginCombo("##value", p.profileLabel(p.profile).c_str())) {
+        for (const char *b : {"HELIX-Engine", "CoD1-GSC", "General"})
+            if (ui::Selectable(b, p.profile == b))
+                p.profile = b;
+        for (const auto &c : p.customProfiles) {
+            ui::PushID(c.id.c_str());
+            if (ui::Selectable(c.name.c_str(), p.profile == c.id))
+                p.profile = c.id;
+            ui::PopID();
+        }
+        ui::EndCombo();
+    }
+    ui::PopID();
+    auto uniqueName = [&](const string &base) {
+        string name = base;
+        for (int n = 2;; ++n) {
+            CustomProfile probe{"", name, "x", {}};
+            if (p.validateProfile(probe).empty())
+                return name;
+            name = base + " " + to_string(n);
+        }
+    };
+    auto nextId = [&]() {
+        int top = 0;
+        for (const auto &c : p.customProfiles)
+            top = max(top, atoi(c.id.c_str() + 7));
+        return "custom:" + to_string(top + 1);
+    };
+    auto *cur = const_cast<CustomProfile *>(p.custom(p.profile));
+    if (ui::Button(uiText(UiKey::UiNewProfile))) {
+        p.customProfiles.push_back({nextId(), uniqueName(uiText(UiKey::UiNewProfile)),
+                                    helix::get_builtin_profile("General").system_prompt, profileActions()});
+        p.profile = p.customProfiles.back().id;
+        return;
+    }
+    ui::SameLine();
+    if (ui::Button(uiText(UiKey::UiClone))) {
+        auto src = p.resolveProfile(p.profile);
+        p.customProfiles.push_back({nextId(), uniqueName(p.profileLabel(p.profile) + uiText(UiKey::CloneSuffix)),
+                                    src.system_prompt, src.allowed_helix_actions});
+        p.profile = p.customProfiles.back().id;
+        return;
+    }
+    if (cur) {
+        ui::SameLine();
+        if (ui::Button(uiText(UiKey::UiDelete))) {
+            const string gone = cur->id;
+            std::erase_if(p.customProfiles, [&](const CustomProfile &c) { return c.id == gone; });
+            p.profile = "HELIX-Engine";
+            return;
+        }
+    }
+    if (!cur) {
+        ui::TextDisabled(uiText(UiKey::UiBuiltInProfileReadOnly));
+        return;
+    }
+    ui::PushID(cur->id.c_str());
+    ui::SetNextItemWidth(-1);
+    ui::InputTextWithHint("##pname", uiText(UiKey::UiProfileName), &cur->name);
+    ui::InputTextMultiline("##pins", &cur->instructions, {-1, 110});
+    ui::TextUnformatted(uiText(UiKey::UiAllowedBuildTargetsNeedApproval));
+    for (const auto &a : profileActions()) {
+        bool on = std::find(cur->actions.begin(), cur->actions.end(), a) != cur->actions.end();
+        if (ui::Checkbox(a.c_str(), &on)) {
+            if (on)
+                cur->actions.push_back(a);
+            else
+                std::erase(cur->actions, a);
+        }
+        ui::SameLine();
+    }
+    ui::NewLine();
+    ui::PopID();
+    const string err = p.validateProfile(*cur);
+    if (!err.empty())
+        ui::TextColored({0.9f, 0.35f, 0.35f, 1.f}, "%s", i18n::diagnostic(err).c_str());
+    ui::TextDisabled(uiText(UiKey::UiProfilesCannotAddPermissionsBeyond));
+}
 void agentPage(Preferences &p) {
-    ui::Checkbox("Agent mode (tools)", &p.agentMode);
-    ui::SameLine(200);
-    ui::Checkbox("Thinking", &p.thinking);
+    ui::Checkbox(uiText(UiKey::UiAgentModeTools), &p.agentMode);
+    ui::SameLine(max(200.f, ui::GetItemRectSize().x + 16.f));
+    ui::Checkbox(uiText(UiKey::UiThinking), &p.thinking);
     ui::BeginDisabled(!p.agentMode);
-    choice("Project profile", p.profile, {"HELIX-Engine", "CoD1-GSC", "General"});
-    slider("Steps per turn", p.steps, 1, 32);
-    slider("Time per turn", p.timeout, 30, 600, "%d s");
-    slider("Tokens per agent step", p.agentTokens, 256, 8192);
+    profileEditor(p);
+    slider(uiText(UiKey::UiStepsPerTurn), p.steps, 1, 32);
+    slider(uiText(UiKey::UiTimePerTurn), p.timeout, 30, 600, uiText(UiKey::UiDS));
+    slider(uiText(UiKey::UiTokensPerAgentStep), p.agentTokens, 256, 8192);
     ui::EndDisabled();
     ui::Spacing();
-    ui::SeparatorText("Generation");
-    slider("Chat response limit", p.chatTokens, 256, 8192, "%d tokens");
-    field("Temperature");
+    ui::SeparatorText(uiText(UiKey::UiGeneration));
+    slider(uiText(UiKey::UiChatResponseLimit), p.chatTokens, 256, 8192, uiText(UiKey::UiDTokens));
+    field(uiText(UiKey::UiTemperature));
     ui::SetNextItemWidth(170);
     ui::SliderFloat("##value", &p.temperature, 0.f, 1.5f, "", ImGuiSliderFlags_AlwaysClamp);
     ui::SameLine();
     ui::Text("%.2f", p.temperature);
     ui::PopID();
-    ui::TextDisabled("Lower values make responses more predictable.");
+    ui::TextDisabled(uiText(UiKey::UiLowerValuesMakeResponsesMore));
 }
 void idePage(Preferences &p, ImFont *font) {
-    slider("Editor font size", p.fontSize, 14, 24, "%d px");
-    slider("Tab width", p.tabSize, 1, 8, "%d spaces");
-    field("Git engine");
+    slider(uiText(UiKey::UiEditorFontSize), p.fontSize, 14, 24, "%d px");
+    slider(uiText(UiKey::UiTabWidth), p.tabSize, 1, 8, uiText(UiKey::UiDSpaces));
+    field(uiText(UiKey::UiGitEngine));
     int engine = p.externalGit ? 1 : 0;
-    if (ui::Combo("##gitEngine", &engine, "Internal (libgit2)\0External (git.exe)\0"))
+    const char *engines[] = {uiText(UiKey::InternalLib), uiText(UiKey::ExternalExe)};
+    if (ui::Combo("##gitEngine", &engine, engines, IM_ARRAYSIZE(engines)))
         p.externalGit = engine == 1;
     ui::PopID();
     if (p.externalGit)
-        ui::TextWrapped("%s", local::gitExe().empty() ? "Git for Windows not found" : utf(local::gitExe()).c_str());
-    ui::TextDisabled("7-Zip: %s", local::sevenZip().empty() ? "Not installed" : "Available");
-    ui::Checkbox("Syntax highlighting", &p.syntax);
-    ui::Checkbox("Show whitespace", &p.whitespace);
-    ui::Checkbox("Show Agent panel in the IDE", &p.sideChat);
+        ui::TextWrapped("%s", local::gitExe().empty() ? uiText(UiKey::UiGitForWindowsNotFound) : utf(local::gitExe()).c_str());
+    ui::TextDisabled("7-Zip: %s", local::sevenZip().empty() ? uiText(UiKey::UiNotInstalled) : uiText(UiKey::UiAvailable));
+    ui::Checkbox(uiText(UiKey::UiSyntaxHighlighting), &p.syntax);
+    ui::Checkbox(uiText(UiKey::UiShowWhitespace), &p.whitespace);
+    ui::Checkbox(uiText(UiKey::UiShowAgentPanelInThe), &p.sideChat);
     ui::Spacing();
-    ui::SeparatorText("Preview");
+    ui::SeparatorText(uiText(UiKey::UiPreview));
     ui::PushFont(font);
     ui::TextUnformatted("void update() {");
     ui::TextUnformatted((string(p.tabSize, p.whitespace ? '.' : ' ') + "render();").c_str());
     ui::TextUnformatted("}");
     ui::PopFont();
 }
+struct ModelScan {
+    string key, error;
+    vector<fs::path> files;
+};
+// Non-recursive beyond depth 2, bounded, permission-safe. Extensions come from the
+// provider's file filter (second string of the first description/pattern pair).
+ModelScan scanModels(const string &key, const fs::path &dir, const wchar_t *filter) {
+    ModelScan result;
+    result.key = key;
+    vector<wstring> exts;
+    if (filter && *filter) {
+        const wchar_t *patterns = filter + wcslen(filter) + 1;
+        wstring all = patterns, one;
+        for (size_t i = 0; i <= all.size(); ++i) {
+            if (i == all.size() || all[i] == L';') {
+                if (one.size() > 1 && one[0] == L'*')
+                    exts.push_back(one.substr(1));
+                one.clear();
+            } else
+                one += all[i];
+        }
+    }
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) {
+        result.error = "Folder not found.";
+        return result;
+    }
+    fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
+    if (ec) {
+        result.error = "Cannot read this folder.";
+        return result;
+    }
+    int visited = 0;
+    for (; it != end && visited < 5000 && result.files.size() < 400; it.increment(ec)) {
+        if (ec)
+            break;
+        ++visited;
+        if (it.depth() >= 2)
+            it.disable_recursion_pending();
+        if (!it->is_regular_file(ec))
+            continue;
+        wstring ext = it->path().extension().wstring();
+        CharLowerBuffW(ext.data(), DWORD(ext.size()));
+        if (exts.empty() || std::find(exts.begin(), exts.end(), ext) != exts.end())
+            result.files.push_back(it->path());
+    }
+    std::sort(result.files.begin(), result.files.end());
+    return result;
+}
 void backendPage(Preferences &p, HWND owner) {
     const auto &list = ui_backend::providers();
-    field("Active backend");
+    field(uiText(UiKey::UiActiveBackend));
     if (ui::BeginCombo("##provider", p.provider().name.c_str())) {
         for (size_t i = 0; i < list.size(); ++i)
             if (ui::Selectable(list[i].name.c_str(), i == p.providerIndex))
@@ -80,18 +210,73 @@ void backendPage(Preferences &p, HWND owner) {
         ui::EndCombo();
     }
     ui::PopID();
-    field("Context window");
+    field(uiText(UiKey::UiContextWindow));
     auto &config = p.model();
-    if (ui::BeginCombo("##context", (to_string(config.context / 1024) + "k tokens").c_str())) {
+    if (ui::BeginCombo("##context", (to_string(config.context / 1024) + uiText(UiKey::UiKTokens)).c_str())) {
         for (int size : {8192, 16384, 32768, 65536})
-            if (ui::Selectable((to_string(size / 1024) + "k tokens").c_str(), config.context == size))
+            if (ui::Selectable((to_string(size / 1024) + uiText(UiKey::UiKTokens)).c_str(), config.context == size))
                 config.context = size;
         ui::EndCombo();
     }
     ui::PopID();
     const auto &provider = p.provider();
-    ui::TextDisabled("%s", provider.modelHint.c_str());
+    ui::TextDisabled("%s", i18n::message(provider.modelHint.c_str()));
     if (provider.fileFilter) {
+        // CFG-02: default model folder + filtered dropdown. A scan only lists files; it
+        // never touches the loaded model. Explicit selection outside the folder is kept
+        // (config.model is only changed by the dropdown or Browse).
+        {
+            string &dir = p.modelDirs[provider.id];
+            std::error_code ec;
+            if (dir.empty() && fs::is_regular_file(fromUtf(config.model), ec))
+                dir = utf(fromUtf(config.model).parent_path());
+            static ModelScan scan;
+            field(uiText(UiKey::UiModelFolder));
+            ui::SetNextItemWidth(-170);
+            ui::InputTextWithHint("##dir", uiText(UiKey::UiFolderWithModelFiles), &dir);
+            const bool typing = ui::IsItemActive();
+            ui::SameLine();
+            if (ui::Button(uiText(UiKey::UiBrowse), {76, 28})) {
+                auto chosen = workspace::choose(owner, fromUtf(dir), fromUtf(uiText(UiKey::UiModelFolder)).c_str());
+                if (!chosen.empty())
+                    dir = utf(chosen);
+            }
+            ui::SameLine();
+            const bool refresh = ui::Button(uiText(UiKey::UiRefresh), {-1, 28});
+            ui::PopID();
+            const string key = provider.id + "|" + dir;
+            if (!dir.empty() && !typing && (refresh || scan.key != key))
+                scan = scanModels(key, fromUtf(dir), provider.fileFilter);
+            if (dir.empty())
+                ui::TextDisabled(uiText(UiKey::UiChooseAFolderToList));
+            else if (!scan.error.empty())
+                ui::TextDisabled("%s", i18n::message(scan.error.c_str()));
+            else
+                ui::TextDisabled("%s", i18n::format(i18n::displayLanguage,
+                    scan.files.size() == 1 ? UiKey::ModelsOne : UiKey::ModelsMany, scan.files.size()).c_str());
+            field(uiText(UiKey::UiModelFile));
+            const auto current = fromUtf(config.model);
+            if (ui::BeginCombo("##modelfile", shortName(current).c_str())) {
+                std::map<string, int> names;
+                for (auto &f : scan.files)
+                    ++names[shortName(f)];
+                for (auto &f : scan.files) {
+                    string label = shortName(f);
+                    if (names[label] > 1) {
+                        std::error_code rc;
+                        label = utf(fs::relative(f, fromUtf(dir), rc));
+                    }
+                    ui::PushID(utf(f).c_str());
+                    if (ui::Selectable(label.c_str(), utf(f) == config.model))
+                        config.model = utf(f);
+                    ui::PopID();
+                }
+                if (scan.files.empty())
+                    ui::TextDisabled(uiText(UiKey::UiNoModelsInTheFolder));
+                ui::EndCombo();
+            }
+            ui::PopID();
+        }
         const auto path = fromUtf(config.model);
         ui::AlignTextToFramePadding();
         ui::PushTextWrapPos(340);
@@ -100,7 +285,7 @@ void backendPage(Preferences &p, HWND owner) {
         if (ui::IsItemHovered())
             ui::SetTooltip("%s", config.model.c_str());
         ui::SameLine(350);
-        if (ui::Button("Browse...", {-1, 28})) {
+        if (ui::Button(uiText(UiKey::UiBrowse), {-1, 28})) {
             auto selectedFile = pick(owner, provider.fileFilter);
             if (!selectedFile.empty())
                 config.model = utf(selectedFile);
@@ -112,7 +297,7 @@ void backendPage(Preferences &p, HWND owner) {
     if (!provider.options.empty())
         ui::SeparatorText(provider.name.c_str());
     for (const auto &option : provider.options)
-        choice(option.label.c_str(), config.values.at(option.key), option.choices);
+        choice(i18n::message(option.label.c_str()), config.values.at(option.key), option.choices);
 }
 } // namespace
 
@@ -122,12 +307,12 @@ void View::skillPage() {
         ui::SetKeyboardFocusHere();
     }
     ui::SetNextItemWidth(-128);
-    ui::InputTextWithHint("##skillFilter", "Search skills by name or description", &skillQuery);
+    ui::InputTextWithHint("##skillFilter", uiText(UiKey::UiSearchSkillsByNameOr), &skillQuery);
     ui::SameLine();
-    if (ui::Button("Refresh", {-1, 28}))
+    if (ui::Button(uiText(UiKey::UiRefresh), {-1, 28}))
         catalog.emplace(root);
-    ui::TextDisabled("%zu available    /    %zu selected for this message", catalog->list().size(), skillNames.size());
-    ui::TextUnformatted("Select one or more skills, or type $name before the prompt.");
+    ui::TextDisabled(uiText(UiKey::UiZuAvailableZuSelectedFor), catalog->list().size(), skillNames.size());
+    ui::TextUnformatted(uiText(UiKey::UiSelectOneOrMoreSkills));
     if (ui::BeginChild("skillResults", {0, -37})) {
         const auto query = fromUtf(skillQuery);
         int matches = 0;
@@ -163,12 +348,12 @@ void View::skillPage() {
             ui::PopID();
         }
         if (!matches)
-            ui::TextWrapped("No matches. Add a SKILL.md under .helix/skills/<name>/ and refresh.");
+            ui::TextWrapped(uiText(UiKey::UiNoMatchesAddASKILL));
     }
     ui::EndChild();
-    if (ui::SmallButton("Clear selection")) skillNames.clear();
+    if (ui::SmallButton(uiText(UiKey::UiClearSelection))) skillNames.clear();
     ui::SameLine();
-    ui::TextDisabled("Instructions only. Tool permissions still apply.");
+    ui::TextDisabled(uiText(UiKey::UiInstructionsOnlyToolPermissionsStill));
 }
 
 void View::settingsPanel() {
@@ -185,8 +370,9 @@ void View::settingsPanel() {
     }
     if (!ui::IsPopupOpen(popup))
         return;
-    constexpr const char *pages[] = {"Agent Window", "IDE", "Backends", "Skills", "Guardrails", "General"};
-    constexpr const char *glyphs[] = {"\uE8BD", "\uE943", "\uE968", "\uE82D", "\uEA18", "\uE713"};
+    const char *pages[] = {tr(TextKey::Agent), tr(TextKey::Editor), tr(TextKey::Backends), tr(TextKey::Skills), tr(TextKey::Guardrails), tr(TextKey::General), tr(TextKey::About)};
+    constexpr const char *glyphs[] = {"\uE8BD", "\uE943", "\uE968", "\uE82D", "\uEA18", "\uE713", "\uE946"};
+    static_assert(IM_ARRAYSIZE(pages) == IM_ARRAYSIZE(glyphs));
     auto &p = draftSettings;
     const float w = clamp(W * .58f, 728.f, 1040.f);
     ui::SetNextWindowSize({w, min(H - 24, clamp(H * .71f, 536.f, 820.f))});
@@ -206,7 +392,7 @@ void View::settingsPanel() {
         float x = pos.x, y = pos.y, h = ui::GetWindowHeight();
         dl->AddRectFilled(pos, {x + 201, y + h}, panel, 14, ImDrawFlags_RoundCornersLeft);
         rect(x + 200, y, 1, h, line);
-        text(x + 24, y + 24, "Settings", ink, bold);
+        text(x + 24, y + 24, tr(TextKey::Settings), ink, bold);
         for (int i = 0; i < IM_ARRAYSIZE(pages); i++) {
             if (button("page" + to_string(i), x + 12, y + 65 + i * 41.f, 176, glyphs[i], pages[i],
                        settingsPage == Page(i)))
@@ -214,10 +400,10 @@ void View::settingsPanel() {
         }
         text(x + 24, y + h - 45, provider().name, muted, caption, 146);
         text(x + 227, y + 24, pages[int(settingsPage)], ink, bold);
-        bool closePanel = button("dismiss", x + w - 48, y + 14, 32, "\uE711", "", false, "Close   Esc");
+        bool closePanel = button("dismiss", x + w - 48, y + 14, 32, "\uE711", "", false, tr(TextKey::CloseEsc));
         rect(x + 201, y + 62, w - 201, 1, line);
         ui::SetCursorPos({227, 80});
-        ui::BeginChild(pages[int(settingsPage)], {w - 251, h - 157}, ImGuiChildFlags_None);
+        ui::BeginChild(ui::GetID(("settings-page-" + to_string(int(settingsPage))).c_str()), {w - 251, h - 157}, ImGuiChildFlags_None);
         ui::BeginDisabled(llm.busy);
         switch (settingsPage) {
         case Page::Agent:
@@ -229,73 +415,109 @@ void View::settingsPanel() {
         case Page::Backend:
             backendPage(p, win);
             if (p.provider().id == "basalt") {
-                ui::SeparatorText("Basalt media runtime");
-                ui::TextWrapped("%s", local::mediaStatus().c_str());
-                ui::TextDisabled("Library check only. Chat input is text-only.");
+                ui::SeparatorText(uiText(UiKey::UiBasaltMediaRuntime));
+                ui::TextWrapped("%s", i18n::message(local::mediaStatus().c_str()));
+                ui::TextDisabled(uiText(UiKey::UiLibraryCheckOnlyChatInput));
             }
-            if (llm.loaded && ui::Button("Unload model now") && confirmUnload())
+            if (llm.loaded && ui::Button(uiText(UiKey::UiUnloadModelNow)) && confirmUnload())
                 llm.unload();
             break;
         case Page::Skills:
             skillPage();
             break;
         case Page::Guardrails:
-            ui::Checkbox("Prefer Windows PowerShell", &p.powershell);
-            ui::TextWrapped("Test a script in the sandbox at session start. Use cmd.exe if blocked.");
+            ui::Checkbox(uiText(UiKey::UiPreferWindowsPowerShell), &p.powershell);
+            ui::TextWrapped(uiText(UiKey::UiTestAScriptInThe));
             ui::Separator();
-            ui::TextUnformatted("Workspace");
+            ui::TextUnformatted(tr(TextKey::Workspace));
             ui::TextWrapped("%s", utf(root).c_str());
             ui::TextColored(guardrails::writable(root, root) ? ui::ColorConvertU32ToFloat4(accent)
                                                             : ui::ColorConvertU32ToFloat4(muted),
-                            "%s", guardrails::writable(root, root) ? "Read and write" : "Read-only");
+                            "%s", guardrails::writable(root, root) ? uiText(UiKey::UiReadAndWrite) : uiText(UiKey::UiReadOnly));
             ui::Separator();
-            ui::TextUnformatted("Read-only locations");
-            ui::TextWrapped("Windows, Program Files, Program Files (x86), Users and AppData. "
-                            "Opening a protected folder as a workspace keeps it read-only.");
+            ui::TextUnformatted(uiText(UiKey::UiReadOnlyLocations));
+            ui::TextWrapped("%s", tr(TextKey::ProtectedFolders));
             ui::Spacing();
-            ui::TextUnformatted("Temporary storage and sandbox");
+            ui::TextUnformatted(uiText(UiKey::UiTemporaryStorageAndSandbox));
             ui::TextWrapped("%s", utf(guardrails::temp()).c_str());
             ui::TextWrapped("%s", utf(guardrails::sandbox()).c_str());
             ui::Separator();
-            ui::TextWrapped("The agent can inspect the workspace and temporary files. "
-                            "Shell and CMake actions require approval every time. They run in a disposable AppContainer copy without network capabilities. Skills cannot grant permission.");
+            ui::TextUnformatted(uiText(UiKey::UiToolPermissionsAndNetworkAccess));
+            for (const auto &t : guardrails::effective_policy(guardrails::writable(root, root))) {
+                const bool off = t.access == guardrails::Access::Disabled;
+                ui::TextColored(ui::ColorConvertU32ToFloat4(off ? muted : accent), "%s: %s", i18n::message(t.label),
+                                i18n::message(guardrails::access_name(t.access)));
+                ui::PushTextWrapPos(0.f);
+                ui::TextDisabled("%s", i18n::message(t.network));
+                ui::PopTextWrapPos();
+            }
+            ui::TextWrapped(uiText(UiKey::UiSkillsCannotGrantPermission));
             break;
-        case Page::General:
-            ui::Checkbox("Dark theme", &p.dark);
-            ui::Checkbox("Show workspace sidebar", &p.sidebar);
-            ui::Checkbox("Show performance metrics", &p.showMetrics);
-            ui::Checkbox("Show Basalt monitor panel", &p.showMonitor);
+        case Page::About:
+            ui::TextUnformatted("Helix");
+            ui::TextWrapped("%s", tr(TextKey::AboutDescription));
+            ui::SeparatorText(tr(TextKey::AboutCredits));
+            ui::TextWrapped("%s", tr(TextKey::AboutFiles));
+            break;
+        case Page::General: {
+            const char *languages[] = {"English", "Magyar"};
+            int selected = p.uiLanguage == helix::i18n::Language::Hungarian ? 1 : 0;
+            ui::TextUnformatted(tr(TextKey::Language));
+            ui::SetNextItemWidth(210.f);
+            if (ui::Combo("##uiLanguage", &selected, languages, IM_ARRAYSIZE(languages)))
+                p.uiLanguage = selected ? helix::i18n::Language::Hungarian : helix::i18n::Language::English;
+            ui::TextDisabled("%s", tr(TextKey::LanguageHint));
+            ui::Separator();
+            ui::Checkbox(tr(TextKey::DarkTheme), &p.dark);
+            ui::Checkbox(tr(TextKey::Sidebar), &p.sidebar);
+            ui::Checkbox(tr(TextKey::Metrics), &p.showMetrics);
+            ui::Checkbox(tr(TextKey::Monitor), &p.showMonitor);
+#ifdef HELIX_NATIVE_TRANSLATOR
+            ui::Checkbox(tr(TextKey::Previews), &p.translatePreviews);
+            ui::TextDisabled("%s", p.translatePreviews
+                                 ? tr(TextKey::PreviewOn)
+                                 : tr(TextKey::PreviewOff));
+#else
+            ui::TextDisabled("%s", tr(TextKey::PreviewMissing));
+#endif
             ui::Spacing();
             overlayMenu();
             refreshOverlay = false;
             break;
+        }
         }
         ui::EndDisabled();
         ui::EndChild();
         rect(x + 201, y + h - 64, w - 201, 1, line);
         const bool reload = p.providerIndex != providerIndex || p.model() != model();
         if (llm.busy)
-            text(x + 225, y + h - 40, "Wait for the current request.", muted, caption);
+            text(x + 225, y + h - 40, tr(TextKey::Wait), muted, caption);
         else if (reload)
-            text(x + 225, y + h - 40, "Loads on the next request.", muted, caption);
+            text(x + 225, y + h - 40, tr(TextKey::NextRequest), muted, caption);
         else if (profile != p.profile)
-            text(x + 225, y + h - 40, "Resets the agent session.", muted, caption);
+            text(x + 225, y + h - 40, tr(TextKey::ResetAgent), muted, caption);
         ui::SetCursorPos({w - 235, h - 49});
-        closePanel |= ui::Button("Cancel", {94, 34});
+        closePanel |= ui::Button(tr(TextKey::Cancel), {94, 34});
         ui::SameLine();
         ui::PushStyleColor(ImGuiCol_Button, rgb(0x7051d9));
         ui::PushStyleColor(ImGuiCol_ButtonHovered, rgb(0x6243c8));
         ui::PushStyleColor(ImGuiCol_ButtonActive, rgb(0x5438be));
         ui::PushStyleColor(ImGuiCol_Text, IM_COL32_WHITE);
-        ui::BeginDisabled(llm.busy);
+        ui::BeginDisabled(llm.busy || !p.firstProfileError().empty());
         const bool skillsChanged = originalSkills != skillNames;
-        if (ui::Button(skillsChanged ? "Apply" : "Save changes", {112, 34}) && (!reload || confirmUnload())) {
+        if (ui::Button(skillsChanged ? tr(TextKey::Apply) : tr(TextKey::SaveChanges), {112, 34}) && (!reload || confirmUnload())) {
             if (saveSettings(p)) {
                 if (reload)
                     llm.unload();
-                if (profile != p.profile)
+                llm.request.customProfiles = p.customProfiles;
+                if (profile != p.profile || p.custom(p.profile))
                     llm.setProfile(p.profile);
+                // LANG-01: switch turned off -> cancel in-flight previews, drop late
+                // results and release translation sessions (the coding model stays).
+                const bool translateOff = translatePreviews && !p.translatePreviews;
                 static_cast<Preferences &>(*this) = p;
+                if (translateOff)
+                    stopTranslations();
                 if (skillsChanged) {
                     string prefix;
                     for (auto &name : skillNames) prefix += "$" + name + " ";
@@ -305,7 +527,7 @@ void View::settingsPanel() {
                 }
                 closePanel = true;
             } else
-                MessageBoxW(win, L"Could not save settings. Check the local settings folder.", L"Helix",
+                MessageBoxW(win, fromUtf(uiText(UiKey::UiCouldNotSaveSettingsCheck)).c_str(), L"Helix",
                             MB_ICONERROR);
         }
         ui::EndDisabled();
@@ -321,6 +543,6 @@ void View::settingsPanel() {
 bool View::confirmUnload() {
     return !llm.hasUndo() ||
            MessageBoxW(win,
-                       L"Unloading this model clears the current session and its undo history. Continue?",
+                       fromUtf(uiText(UiKey::UiUnloadingThisModelClearsThe)).c_str(),
                        L"Helix", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
 }

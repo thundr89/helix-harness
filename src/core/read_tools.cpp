@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <unordered_set>
 
@@ -110,7 +111,7 @@ ToolOutput ReadTools::apply_budget(const std::string& raw,
 
 ToolOutput ReadTools::run_read_lines(const std::filesystem::path& file_path,
                                      const JsonValue& args,
-                                     const std::string& call_id,
+                                     const std::string& /*call_id*/,
                                      int token_limit) const {
     if (!std::filesystem::exists(file_path) || !std::filesystem::is_regular_file(file_path)) {
         return {false, "error: file not found: " + to_rel_posix(file_path, workspace_root_), false, {}};
@@ -119,57 +120,142 @@ ToolOutput ReadTools::run_read_lines(const std::filesystem::path& file_path,
         return {false, "error: refusing to read binary file: " + to_rel_posix(file_path, workspace_root_), false, {}};
     }
 
-    std::ifstream ifs(file_path);
-    if (!ifs) {
-        return {false, "error: cannot open file: " + to_rel_posix(file_path, workspace_root_), false, {}};
-    }
+    std::ifstream in(file_path, std::ios::binary);
+    if (!in) return {false, "error: cannot open file", false, {}};
+    const auto number = [&](const char* key, int64_t fallback) {
+        const auto* v = args.get(key);
+        return v && v->is_int() ? v->i : fallback;
+    };
+    const auto continuation = [](char c) { return (static_cast<unsigned char>(c) & 0xc0) == 0x80; };
+    const auto* mode = args.get("mode");
+    const auto incomplete = [&](std::string_view text) {
+        if (text.empty()) return false;
+        size_t i = text.size() - 1;
+        while (i && continuation(text[i])) --i;
+        const auto lead = static_cast<unsigned char>(text[i]);
+        const size_t width = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+        return text.size() - i < width;
+    };
+    const auto* path = args.get("path");
+    const auto name = path && path->s.size() <= 60 ? " " + path->s : std::string{};
+    // Reserve room for metadata so the continuation cursor is never clipped.
+    const size_t budget = static_cast<size_t>(std::clamp(token_limit, 128, 65536)) * 7 / 2 - 192;
+    if (mode && mode->s == "tail") {
+        in.seekg(0, std::ios::end);
+        const int64_t size = in.tellg();
+        const int64_t end = number("before", size);
+        if (end < 0 || end > size)
+            return {false, "error: tail cursor outside file, retry from EOF", false, {}};
 
-    std::string mode = "lines";
-    if (const JsonValue* mv = args.get("mode"); mv && mv->is_string()) mode = mv->s;
-
-    int64_t start = 1;
-    int64_t end = 200;
-    if (const JsonValue* sv = args.get("start"); sv && sv->is_int()) start = std::max<int64_t>(1, sv->i);
-    const auto* requested = args.get("end");
-    end = start > INT64_MAX - 199 ? INT64_MAX : start + 199;
-    if (requested && requested->is_int()) end = std::min(requested->i, end);
-
-    std::ostringstream oss;
-    std::string line;
-    int64_t lineno = 0;
-    int64_t total_lines = 0;
-
-    if (mode == "outline") {
-        oss << "OUTLINE " << to_rel_posix(file_path, workspace_root_) << ":\n";
-        while (std::getline(ifs, line)) {
-            ++lineno;
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (is_outline_line(line)) {
-                oss << "L" << lineno << ": " << line << "\n";
+        // Freeze the end for this call. One reverse window suffices even for a
+        // multi-gigabyte unterminated line. Look behind for the first delimiter.
+        const int64_t base = std::max<int64_t>(0, end - static_cast<int64_t>(budget) - 1);
+        std::string buf(static_cast<size_t>(end - base + (end < size)), '\0');
+        in.seekg(base);
+        if (!in.read(buf.data(), static_cast<std::streamsize>(buf.size())))
+            return {false, "error: file changed during tail, retry", false, {}};
+        if (end < size) {
+            if (continuation(buf.back())) return {false, "error: before splits UTF-8", false, {}};
+            buf.pop_back();
+        }
+        if (incomplete(buf)) return {false, "error: incomplete UTF-8 at file end, retry", false, {}};
+        const int64_t bytes = number("bytes", 0);
+        const size_t floor = buf.size() > budget ? 1 : 0;
+        size_t pos = floor;
+        bool clipped = false;
+        if (bytes > 0) {
+            const int64_t wanted = std::min(bytes, end);
+            clipped = wanted > static_cast<int64_t>(budget);
+            pos = buf.size() - std::min(budget, static_cast<size_t>(wanted));
+        } else {
+            auto remaining = number("lines", 20);
+            size_t i = buf.size();
+            if (i && buf[i - 1] == '\n') --i;
+            while (i && remaining) {
+                if (buf[--i] == '\n' && --remaining == 0) pos = i + 1;
             }
+            clipped = remaining && floor;
         }
-        oss << "(total lines: " << lineno << ")";
-        return apply_budget(oss.str(), call_id, token_limit);
+        const size_t initial = pos;
+        while (pos < buf.size() && continuation(buf[pos])) ++pos;
+        if (pos && pos == buf.size())
+            return {false, "error: tail contains no complete character, request more bytes", false, {}};
+        const int64_t begin = base + static_cast<int64_t>(pos);
+        const char* reason = clipped ? "budget" : pos != initial ? "utf8_boundary" : "none";
+        std::ostringstream header;
+        header << "TAIL" << name << " bytes=[" << begin << "," << end << ") size=" << size
+               << " eof=" << (end == size ? "true" : "false") << " truncated=" << reason
+               << " before=" << begin << "\n";
+        return {true, header.str() + buf.substr(pos), clipped || pos != initial, {}};
     }
 
-    std::ostringstream body;
-    while (std::getline(ifs, line)) {
-        ++lineno;
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (lineno >= start && lineno <= end) {
-            body << "L" << lineno << ": " << line << "\n";
-        }
+    const bool outline = mode && mode->s == "outline";
+    const auto start = number("start", 1);
+    const auto end = number("end", INT64_MAX);
+    const auto skip = number("skip_bytes", 0);
+    int64_t line = 1;
+    auto discard_line = [&] { in.ignore(std::numeric_limits<std::streamsize>::max(), '\n'); };
+    while (line < start && in.peek() != EOF) {
+        discard_line();
+        ++line;
     }
-    total_lines = lineno;
-
-    if (start > total_lines)
-        return {false, "Start is past EOF. File has " + std::to_string(total_lines) + " lines.", false, {}};
-    if (requested && requested->i > end && total_lines > end)
-        oss << "Range limited to 200 lines. Continue at line " << end + 1 << ".\n";
-    oss << "FILE " << to_rel_posix(file_path, workspace_root_)
-        << " (lines " << start << "-" << std::min(end, total_lines) << " of " << total_lines << "):\n"
-        << body.str();
-    return apply_budget(oss.str(), call_id, token_limit);
+    std::string body;
+    std::string reason = "none";
+    int count = 0;
+    int64_t next_skip = 0;
+    std::vector<char> buffer(budget + 6);
+    while (line <= end && in.peek() != EOF) {
+        if (count == 200) { reason = "line_limit"; break; }
+        const int64_t offset = line == start ? skip : 0;
+        if (offset) {
+            for (int64_t left = offset; left > 0;) {
+                const auto n = std::min<int64_t>(left, buffer.size());
+                in.read(buffer.data(), n);
+                if (!in || std::string_view(buffer.data(), n).find('\n') != std::string_view::npos)
+                    return {false, "error: skip_bytes exceeds line", false, {}};
+                left -= n;
+            }
+            if (in.peek() == EOF || continuation(static_cast<char>(in.peek())))
+                return {false, "error: invalid skip_bytes", false, {}};
+        }
+        in.getline(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        if (in.bad()) return {false, "error: file read failed", false, {}};
+        const bool more = in.fail() && !in.eof();
+        const size_t length = static_cast<size_t>(in.gcount()) - (more || in.eof() ? 0 : 1);
+        if (more) in.clear();
+        std::string_view text(buffer.data(), length);
+        if (in.eof() && incomplete(text))
+            return {false, "error: incomplete UTF-8 at file end, retry", false, {}};
+        if (!more && text.ends_with('\r')) text.remove_suffix(1);
+        if (outline && !offset && !is_outline_line(text)) {
+            if (more) discard_line();
+            ++line;
+            continue;
+        }
+        const std::string label = "L" + std::to_string(line) + ": ";
+        if (body.size() + label.size() + 5 > budget) { reason = "budget"; break; }
+        size_t n = std::min(text.size(), budget - body.size() - label.size() - 1);
+        while (n && n < text.size() && continuation(text[n])) --n;
+        if (!n && !text.empty()) return {false, "error: invalid UTF-8", false, {}};
+        body += label;
+        body.append(text.substr(0, n));
+        body += '\n';
+        ++count;
+        if (n < text.size()) {
+            next_skip = offset + static_cast<int64_t>(n);
+            reason = "budget";
+            break;
+        }
+        ++line;
+    }
+    if (in.bad()) return {false, "error: file read failed", false, {}};
+    const bool eof = reason == "none" && in.peek() == EOF;
+    std::ostringstream header;
+    header << (outline ? "OUTLINE" : "FILE") << name << " count=" << count
+           << " eof=" << (eof ? "true" : "false") << " truncated=" << reason;
+    if (!eof) header << " next_start=" << line << " skip_bytes=" << next_skip;
+    header << "\n";
+    return {true, header.str() + body, reason != "none", {}};
 }
 
 ToolOutput ReadTools::run_search_code(const std::filesystem::path& search_root,

@@ -27,6 +27,8 @@ struct ExecutionBudget {
 };
 
 struct AgentCallbacks {
+    std::function<void(const std::vector<Message>&, const std::vector<ToolSchema>&, const SamplingParams&)> on_context;
+    std::function<void(const std::string&)> on_retry;
     std::function<void(const std::string&)> on_reasoning_delta;
     std::function<void(const std::string&)> on_content_delta;
     std::function<void(const ParsedToolCall&)> on_tool_call;

@@ -1,26 +1,24 @@
 #pragma once
 #include <set>
 #include <future>
+#include <chrono>
+#include <atomic>
 #include "local_process.hpp"
+#include "translation_state.hpp"
 #include <shlwapi.h>
 #include "state.hpp"
 #include "artifact.hpp"
 #include "workspace_tools.hpp"
 #include "monitor.hpp"
 #include <imgui_stdlib.h>
+#include "stb_textedit_state.hpp"
 #include <dwmapi.h>
 #include <shellapi.h>
 namespace ui = ImGui;
 using V = ImVec2;
 using C = ImU32;
 inline C rgb(unsigned hex) { return IM_COL32(hex >> 16, (hex >> 8) & 255, hex & 255, 255); }
-struct View : State {
-    std::future<std::string> draftTask;
-    std::string draftOriginal, draftEnglish, draftError;
-    std::future<std::string> translationTask;
-    std::string translationSource, translationPreview;
-    int translationIndex = -1;
-    bool translationToHu = false;
+struct View : State, TranslationState {
     ImFont *body, *bold, *caption, *title, *icon, *mono;
     ImDrawList *dl;
     C bg, panel, ink, muted, line, hover, accent, tint, card, green;
@@ -28,6 +26,16 @@ struct View : State {
     float monitorH = 268.f;
     int monitorTab = 0;
     bool focus = false, scroll = false;
+    // UI-02: read-only chat text selection (message blocks).
+    int selLo = -1, selHi = -1; // selected message range (inclusive), -1 = none
+    int chatRectChat = -1;      // chat the selection and message rects belong to
+    int chatDragAnchor = -1;    // message where a drag selection started
+    bool chatDragging = false;
+    vector<pair<float, float>> msgRects; // per-message screen-y ranges, rebuilt each frame
+    // IDE-03: image-tab pan drag — which doc the drag belongs to, the anchor
+    // mouse position and the scroll offsets when the drag started.
+    int imgPanDoc = -1;
+    float imgPanX = 0, imgPanY = 0, imgPanScrollX = 0, imgPanScrollY = 0;
     string filter;
     Artifact artifact;
     vector<Artifact> chatMarkdown;
@@ -214,23 +222,22 @@ struct View : State {
         RollbackReport rep;
         string uerr;
         if (!llm.undoLast(rep, uerr)) {
-            MessageBoxA(win, uerr.c_str(), "Helix Undo", MB_ICONINFORMATION);
+            MessageBoxW(win, fromUtf(i18n::diagnostic(uerr)).c_str(), fromUtf(uiText(UiKey::UiHelixUndo)).c_str(), MB_ICONINFORMATION);
             return;
         }
         reloadCleanDocs();
         if (!rep.conflicts.empty()) {
-            string msg = "Restored " + to_string(rep.restored_files) + " file(s).\nPreserved " +
-                         to_string(rep.conflicts.size()) + " externally modified file(s):\n";
+            string msg = i18n::format(uiLanguage, UiKey::RestoredCount, rep.restored_files, rep.conflicts.size()) + "\n";
             for (const auto &c : rep.conflicts)
                 msg += " - " + utf(c.path) + ": " + c.reason + "\n";
-            MessageBoxA(win, msg.c_str(), "Helix Undo Conflict", MB_ICONWARNING);
+            MessageBoxW(win, fromUtf(msg).c_str(), fromUtf(uiText(UiKey::UiHelixUndoConflict)).c_str(), MB_ICONWARNING);
         }
     }
     void approvalModal() {
-        if (llm.hasApprovalPending() && !ui::IsPopupOpen("Approve Tool Call"))
-            ui::OpenPopup("Approve Tool Call");
+        if (llm.hasApprovalPending() && !ui::IsPopupOpen(uiText(UiKey::UiApproveToolCall)))
+            ui::OpenPopup(uiText(UiKey::UiApproveToolCall));
         ui::PushStyleVar(ImGuiStyleVar_WindowPadding, {18, 16});
-        if (ui::BeginPopupModal("Approve Tool Call", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (ui::BeginPopupModal(uiText(UiKey::UiApproveToolCall), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
             string tool, args, reason;
             {
                 lock_guard lk(llm.approvalMu);
@@ -239,7 +246,7 @@ struct View : State {
                 reason = llm.approvalReason;
             }
             ui::PushFont(bold);
-            ui::Text("Tool approval required: %s", tool.c_str());
+            ui::Text(uiText(UiKey::UiToolApprovalRequiredS), tool.c_str());
             ui::PopFont();
             ui::Spacing();
             if (!llm.hasApprovalPending()) ui::CloseCurrentPopup();
@@ -248,7 +255,8 @@ struct View : State {
                                                 std::min(260.f, display.y * .45f)});
             ui::PushFont(mono);
             ui::PushTextWrapPos(0.f);
-            ui::TextUnformatted(reason.c_str());
+            const auto details = i18n::approval(uiLanguage, reason);
+            ui::TextUnformatted(details.c_str());
             if (tool != "run_cmd" && tool != "helix_action")
                 ui::TextUnformatted(args.c_str());
             ui::PopTextWrapPos();
@@ -257,12 +265,12 @@ struct View : State {
             ui::Spacing();
             ui::Separator();
             ui::Spacing();
-            if (ui::Button("Approve once", {136, 32})) {
+            if (ui::Button(uiText(UiKey::UiApproveOnce), {196, 32})) {
                 llm.respondApproval(true);
                 ui::CloseCurrentPopup();
             }
             ui::SameLine();
-            if (ui::Button("Deny", {110, 32}) || ui::IsKeyPressed(ImGuiKey_Escape)) {
+            if (ui::Button(uiText(UiKey::UiDeny), {110, 32}) || ui::IsKeyPressed(ImGuiKey_Escape)) {
                 llm.respondApproval(false);
                 ui::CloseCurrentPopup();
             }
@@ -295,14 +303,14 @@ struct View : State {
     void overlayMenu() {
         static DWORD state[2]{};
         static const wchar_t *targets[] = {L"helix", L"opencode"};
-        static const char *labels[] = {"Hide in Helix", "Hide in OpenCode Desktop"};
+        const char *labels[] = {uiText(UiKey::UiHideInHelix), uiText(UiKey::UiHideInOpenCodeDesktop)};
         ui::Separator();
-        ui::TextUnformatted("RivaTuner overlay");
+        ui::TextUnformatted(uiText(UiKey::UiRivaTunerOverlay));
         for (int i = 0; i < 2; ++i) {
             if (refreshOverlay)
                 state[i] = overlayProfile(targets[i], L"status");
             if (state[i] != 10 && state[i] != 11) {
-                ui::TextDisabled("RTSS profile unavailable");
+                ui::TextDisabled(uiText(UiKey::UiRTSSProfileUnavailable));
                 break;
             }
             bool hide = state[i] == 10;
@@ -313,14 +321,14 @@ struct View : State {
                     result = overlayProfile(targets[i], action, true);
                 state[i] = overlayProfile(targets[i], L"status");
                 if (result != ERROR_CANCELLED && state[i] != (hide ? 10u : 11u))
-                    MessageBoxW(win, L"RTSS did not confirm the requested profile setting.",
+                    MessageBoxW(win, fromUtf(uiText(UiKey::UiRTSSDidNotConfirmThe)).c_str(),
                                 L"Helix", MB_ICONWARNING);
             }
         }
-        ui::TextDisabled("Applied immediately. Windows may ask for approval.");
-        ui::TextDisabled("Restart the affected app if needed.");
+        ui::TextDisabled(uiText(UiKey::UiAppliedImmediatelyWindowsMayAsk));
+        ui::TextDisabled(uiText(UiKey::UiRestartTheAffectedAppIf));
     }
-    enum class Page { Agent, Editor, Backend, Skills, Guardrails, General };
+    enum class Page { Agent, Editor, Backend, Skills, Guardrails, General, About };
     optional<helix::Skills> catalog;
     vector<string> skillNames, originalSkills;
     string skillQuery, skillTask;
@@ -342,37 +350,37 @@ struct View : State {
         mark(28, 27, 15);
         text(52, 17, "HELIX", ink, bold);
         if (button("panels", sidebar ? left - 46 : 121, 11, 34, "\uE700", "", false,
-                   "Toggle sidebar   Ctrl+B"))
+                   uiText(UiKey::UiToggleSidebarCtrlB)))
             sidebar = !sidebar;
         float x = W / 2 - 102;
         rect(x, 8, 204, 38, hover, 11);
         rect(x + (ide ? 105 : 3), 11, 96, 32, card, 8);
-        if (button("agent", x + 3, 11, 96, "\uE8BD", "Agent"))
+        if (button("agent", x + 3, 11, 96, "\uE8BD", uiText(UiKey::Agent)))
             ide = false;
         if (button("ide", x + 105, 11, 96, "\uE943", "IDE"))
             ide = true;
-        if (!ide && button("artifact", W - 194, 11, 104, "\uE8A5", "Artifact", artifact.visible,
-                           "Toggle artifact   Ctrl+Shift+A"))
+        if (!ide && button("artifact", W - 219, 11, 129, "\uE8A5", uiText(UiKey::UiArtifact), artifact.visible,
+                           uiText(UiKey::UiToggleArtifactCtrlShiftA)))
             toggleArtifact();
-        if (llm.hasUndo() && button("undo", W - (ide ? 164 : 232), 11, 34, "\uE7A7", "", false,
-                                    "Undo last agent edit"))
+        if (llm.hasUndo() && button("undo", W - (ide ? 164 : 257), 11, 34, "\uE7A7", "", false,
+                                    uiText(UiKey::UiUndoLastAgentEdit)))
             runUndo();
-        if (ide && button("sideChat", W - 124, 11, 34, "\uE8BD", "", sideChat, "Agent panel"))
+        if (ide && button("sideChat", W - 124, 11, 34, "\uE8BD", "", sideChat, uiText(UiKey::UiAgentPanel)))
             sideChat = !sideChat;
         if (button("theme", W - 84, 11, 34, dark ? "\uE706" : "\uE708", "", false,
-                   dark ? "Light theme" : "Dark theme")) {
+                   dark ? tr(TextKey::LightTheme) : tr(TextKey::DarkTheme))) {
             dark = !dark;
             if (!llm.busy)
                 persist();
         }
-        if (button("settings", W - 44, 11, 34, "\uE713", "", false, "Settings   Ctrl+,"))
+        if (button("settings", W - 44, 11, 34, "\uE713", "", false, tr(TextKey::SettingsTip)))
             showSettings(ide ? Page::Editor : Page::Agent);
     }
     fs::path workspaceParent;
     string workspaceName;
     bool changeWorkspace(const fs::path &path, bool create) {
         if (tools.job.valid() || tools.listing.valid() || tools.reading.valid()) {
-            MessageBoxW(win,L"Wait for the current Git or archive operation.",L"Helix",MB_ICONINFORMATION);
+            MessageBoxW(win,fromUtf(uiText(UiKey::UiWaitForTheCurrentGit)).c_str(),L"Helix",MB_ICONINFORMATION);
             return false;
         }
         if (!switchWorkspace(path, create))
@@ -395,11 +403,11 @@ struct View : State {
         const bool folder = creating == CreateKind::Folder;
         if (!workspace::createItem(root, target, folder)) {
             if (!guardrails::within(root, target) || !guardrails::writable(root, target)) {
-                MessageBoxW(win, L"Choose a writable folder inside the workspace.", L"Guardrails", MB_ICONWARNING);
+                MessageBoxW(win, fromUtf(uiText(UiKey::UiChooseAWritableFolderInside)).c_str(), fromUtf(uiText(UiKey::Guardrails)).c_str(), MB_ICONWARNING);
                 return false;
             }
-            MessageBoxW(win, L"Could not create this item. Check the name, permissions and existing files.",
-                        L"Explorer", MB_ICONWARNING);
+            MessageBoxW(win, fromUtf(uiText(UiKey::UiCouldNotCreateThisItem)).c_str(),
+                        fromUtf(uiText(UiKey::UiExplorer)).c_str(), MB_ICONWARNING);
             return false;
         }
         selectedFolder = folder ? target : target.parent_path();
@@ -408,24 +416,29 @@ struct View : State {
         if (!folder) open(target);
         return true;
     }
+    bool wsNewRequested = false; // WS-01: composer chip asks the top-level dialog to open
     void newWorkspaceDialog() {
+        if (wsNewRequested) {
+            wsNewRequested = false;
+            ui::OpenPopup(uiText(UiKey::NewWorkspace));
+        }
         const bool project = creating == CreateKind::Workspace;
         const bool file = creating == CreateKind::File;
         ui::PushStyleVar(ImGuiStyleVar_WindowPadding, {20, 18});
-        if (ui::BeginPopupModal(project ? "New workspace" : file ? "New file" : "New folder", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            ui::TextUnformatted(project ? "Workspace name" : file ? "File name" : "Folder name");
+        if (ui::BeginPopupModal(project ? uiText(UiKey::NewWorkspace) : file ? uiText(UiKey::UiNewFile) : uiText(UiKey::UiNewFolder), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ui::TextUnformatted(project ? uiText(UiKey::UiWorkspaceName) : file ? uiText(UiKey::UiFileName) : uiText(UiKey::UiFolderName));
             if (ui::IsWindowAppearing())
                 ui::SetKeyboardFocusHere();
             ui::SetNextItemWidth(400);
-            bool enter = ui::InputTextWithHint("##name", project ? "My project" : file ? "main.cpp" : "src", &workspaceName,
+            bool enter = ui::InputTextWithHint("##name", project ? uiText(UiKey::UiMyProject) : file ? "main.cpp" : "src", &workspaceName,
                                                ImGuiInputTextFlags_EnterReturnsTrue);
             ui::Spacing();
-            ui::TextUnformatted("Create in");
+            ui::TextUnformatted(uiText(UiKey::UiCreateIn));
             ui::PushTextWrapPos(418);
             ui::TextDisabled("%s", utf(workspaceParent).c_str());
             ui::PopTextWrapPos();
-            if (ui::Button("Browse...", {100, 30})) {
-                auto parent = workspace::choose(win, workspaceParent, L"Choose parent folder");
+            if (ui::Button(uiText(UiKey::UiBrowse), {100, 30})) {
+                auto parent = workspace::choose(win, workspaceParent, fromUtf(uiText(UiKey::UiChooseParentFolder)).c_str());
                 if (!parent.empty())
                     workspaceParent = parent;
             }
@@ -433,17 +446,17 @@ struct View : State {
             bool valid = workspace::validName(name.native());
             ui::Spacing();
             if (!workspaceName.empty() && !valid)
-                ui::TextDisabled("Enter a valid Windows name.");
+                ui::TextDisabled(uiText(UiKey::UiEnterAValidWindowsName));
             else
-                ui::TextDisabled("%s", project ? "A new folder will be created for this workspace." : "Existing items will not be overwritten.");
+                ui::TextDisabled("%s", project ? uiText(UiKey::UiANewFolderWillBe) : uiText(UiKey::UiExistingItemsWillNotBe));
             ui::Spacing();
-            if (ui::Button("Cancel", {100, 32}) || ui::IsKeyPressed(ImGuiKey_Escape))
+            if (ui::Button(tr(TextKey::Cancel), {100, 32}) || ui::IsKeyPressed(ImGuiKey_Escape))
                 ui::CloseCurrentPopup();
             ui::SameLine(235);
             ui::BeginDisabled(!valid);
             ui::PushStyleColor(ImGuiCol_Button, tint);
             ui::PushStyleColor(ImGuiCol_Text, accent);
-            if ((ui::Button(project ? "Create workspace" : file ? "Create file" : "Create folder", {185, 32}) || enter) && valid &&
+            if ((ui::Button(project ? uiText(UiKey::UiCreateWorkspace) : file ? uiText(UiKey::UiCreateFile) : uiText(UiKey::UiCreateFolder), {185, 32}) || enter) && valid &&
                 createItem(workspaceParent / name))
                 ui::CloseCurrentPopup();
             ui::PopStyleColor(2);
@@ -452,35 +465,37 @@ struct View : State {
         }
         ui::PopStyleVar();
     }
+#include "context_panel.inl"
     void history() {
-        if (button("new", 12, 72, left - 24, "\uE710", "New chat", true))
+        if (button("new", 12, 72, left - 24, "\uE710", tr(TextKey::NewChat), true))
             newChat();
         text(left - 65, 80, "Ctrl+N", accent, caption);
         ui::BeginDisabled(llm.busy);
-        if (button("newWorkspace", 12, 109, left - 24, "\uE8F4", "New workspace")) {
+        if (button("newWorkspace", 12, 109, left - 24, "\uE8F4", tr(TextKey::NewWorkspace))) {
             creating = CreateKind::Workspace;
             workspaceParent = root.parent_path();
             workspaceName.clear();
-            ui::OpenPopup("New workspace");
+            ui::OpenPopup(uiText(UiKey::NewWorkspace));
         }
-        if (button("openWorkspace", 12, 144, left - 24, "\uE8E5", "Open workspace")) {
-            auto selected = workspace::choose(win, root.parent_path(), L"Open workspace");
+        if (button("openWorkspace", 12, 144, left - 24, "\uE8E5", tr(TextKey::OpenWorkspace))) {
+            auto selected = workspace::choose(win, root.parent_path(), fromUtf(uiText(UiKey::OpenWorkspace)).c_str());
             if (!selected.empty())
                 changeWorkspace(selected, false);
         }
         ui::EndDisabled();
         ui::SetCursorScreenPos({13, 188});
         ui::SetNextItemWidth(left - 26);
-        ui::InputTextWithHint("##find", "Search chats", &search);
-        text(22, 238, "Workspace", muted, bold);
-        if (button("editors", 12, 264, left - 24, "\uE8DA", shortName(root), false, "Open IDE"))
+        ui::InputTextWithHint("##find", tr(TextKey::SearchChats), &search);
+        text(22, 238, tr(TextKey::Workspace), muted, bold);
+        if (button("editors", 12, 264, left - 24, "\uE8DA", shortName(root), false, tr(TextKey::OpenIDE)))
             ide = true;
         if (!docs.empty() && button("current", 26, 296, left - 42, "\uE943", shortName(docs[active]->path),
-                                    false, "Open active file"))
+                                    false, tr(TextKey::OpenActive)))
             ide = true;
         float top = docs.empty() ? 350.f : 382.f;
         rect(20, top - 46, left - 40, 1, line);
-        text(22, top - 29, "Recent chats", muted, bold);
+        text(22, top - 29, tr(TextKey::Recent), muted, bold);
+        contextPanel(top);
         ui::SetCursorScreenPos({9, top});
         ui::PushID(utf(root).c_str());
         ui::BeginChild("history", {left - 18, max(40.f, bodyH - top - 100)});
@@ -505,18 +520,20 @@ struct View : State {
             if (i == chat)
                 rect(11, y, left - 54, 32, hover, 7);
             text(21, y + 7, s, ink, body, left - 68);
-            if (button("remove" + to_string(i), left - 42, y, 30, "\uE74D", "", false, "Delete chat") &&
+            if (button("remove" + to_string(i), left - 42, y, 30, "\uE74D", "", false, tr(TextKey::DeleteChat)) &&
                 !llm.busy)
                 del = i;
         }
         if (!rows)
-            text(22, top + 5, search.empty() ? "No conversations yet" : "No matches", muted, caption);
+            text(22, top + 5, search.empty() ? tr(TextKey::NoChats) : tr(TextKey::NoMatches), muted, caption);
         ui::EndChild();
         ui::PopID();
         dl = ui::GetWindowDrawList();
-        if (del >= 0 && MessageBoxW(win, L"Delete this local conversation?", L"Helix", MB_YESNO) == IDYES) {
+        if (del >= 0 && MessageBoxW(win, fromUtf(uiText(UiKey::UiDeleteThisLocalConversation)).c_str(), L"Helix", MB_YESNO) == IDYES) {
             artifact.clear();
             llm.resetSession();
+            try { histories.remove(chats[del].id); }
+            catch (const exception &e) { historyError(e); return; }
             chats.erase(chats.begin() + del);
             if (chats.empty())
                 chats.emplace_back();
@@ -524,7 +541,7 @@ struct View : State {
             persist();
         }
         rect(16, bodyH - 98, left - 32, 1, line);
-        if (button("local", 13, bodyH - 82, left - 26, "\uE7F4", "Local workspace", false, "Model settings"))
+        if (button("local", 13, bodyH - 82, left - 26, "\uE7F4", tr(TextKey::LocalWorkspace), false, tr(TextKey::ModelSettings)))
             showSettings(Page::Backend);
         text(48, bodyH - 51, utf(root), muted, caption, left - 56);
     }
@@ -532,9 +549,89 @@ struct View : State {
         if (docs.empty())
             return;
         auto &d = *docs[active];
+        if (d.image) {
+            // IDE-03: an image tab attaches the picture itself, not text.
+            attachImage(d.path);
+            focus = true;
+            return;
+        }
         auto s = d.editor.GetSelectedText();
         attach(d.path, s.empty() ? d.contents() : s);
         focus = true;
+    }
+    // UI-02: read-only chat text selection — joins message contents (skipping
+    // empty streaming placeholders) with blank lines, like the per-message Copy
+    // button but over a range.
+    string chatSelection(int lo, int hi) const {
+        const auto &msgs = chats[chat].messages;
+        string out;
+        for (int i = max(0, lo); i <= min(hi, int(msgs.size()) - 1); i++)
+            if (!msgs[i].content.empty()) {
+                if (!out.empty()) out += "\n\n";
+                out += msgs[i].content;
+            }
+        return out;
+    }
+    // WS-01: shorten to fit maxW with an ellipsis, cutting on UTF-8 boundaries.
+    string ellipsize(ImFont *f, string s, float maxW) {
+        if (width(f, s) <= maxW)
+            return s;
+        while (!s.empty()) {
+            do s.pop_back(); while (!s.empty() && (s.back() & 0xC0) == 0x80);
+            if (width(f, s + "...") <= maxW)
+                break;
+        }
+        return s + "...";
+    }
+    // Label for the active workspace. Falls back to "parent/name" when the folder
+    // shares its name with the HELIX home (so two same-name roots stay distinct).
+    string workspaceLabel() const {
+        if (root.empty())
+            return tr(TextKey::NoProject);
+        string name = shortName(root);
+        if (!home.empty() && root != home && name == shortName(home) && root.has_parent_path())
+            name = shortName(root.parent_path()) + "/" + name;
+        return name;
+    }
+    void workspaceChip(float x, float y, float w) {
+        const bool none = root.empty();
+        const bool icononly = w < 90;
+        const string label = workspaceLabel();
+        if (hit("workspaceChip", x, y, w, 32, "", true))
+            ui::OpenPopup("workspace-switch");
+        if (ui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+            ui::SetTooltip("%s", none ? uiText(UiKey::UiNoProjectOpenClickTo)
+                                      : (uiText(UiKey::UiWorkspace) + utf(root) + uiText(UiKey::UiNClickToSwitch)).c_str());
+        text(x + (icononly ? (w - 15) * .5f : 10), y + 9, "\uE8B7", none ? muted : accent, icon);
+        if (!icononly)
+            text(x + 33, y + 7, ellipsize(body, label, w - 41), none ? muted : ink, body, w - 37);
+        ui::SetNextWindowPos({x, y - 4}, ImGuiCond_Appearing, {0.f, 1.f});
+        if (ui::BeginPopup("workspace-switch")) {
+            ui::PushFont(bold);
+            ui::TextUnformatted(label.c_str());
+            ui::PopFont();
+            ui::PushTextWrapPos(420);
+            ui::TextDisabled("%s", none ? uiText(UiKey::UiNoProjectIsOpen) : utf(root).c_str());
+            ui::PopTextWrapPos();
+            ui::Separator();
+            ui::BeginDisabled(llm.busy);
+            if (ui::MenuItem(uiText(UiKey::UiOpenWorkspaceLabel))) {
+                auto selected = workspace::choose(win, root.empty() ? fs::path{} : root.parent_path(), fromUtf(uiText(UiKey::OpenWorkspace)).c_str());
+                if (!selected.empty())
+                    changeWorkspace(selected, false);
+            }
+            if (ui::MenuItem(uiText(UiKey::UiNewWorkspaceLabel))) {
+                creating = CreateKind::Workspace;
+                workspaceParent = root.parent_path();
+                workspaceName.clear();
+                ui::CloseCurrentPopup();
+                wsNewRequested = true;
+            }
+            ui::EndDisabled();
+            if (llm.busy)
+                ui::TextDisabled(uiText(UiKey::UiSwitchingIsUnavailableWhileA));
+            ui::EndPopup();
+        }
     }
     void composer(float x, float y, float w, float h) {
         auto &c = chats[chat];
@@ -580,10 +677,91 @@ struct View : State {
         bool send = ui::InputTextMultiline("##prompt", &c.draft, {w - 20, h - inset - 48},
                                            ImGuiInputTextFlags_EnterReturnsTrue);
         ui::PopStyleColor();
+        // UI-02: right-click context menu for the draft. BeginPopupContextItem()
+        // anchors to the input-text item (LastItemData.ID), which is also the id
+        // owning the shared ImGuiInputTextState, so every action operates on the
+        // live editor state. When the composer has no state yet we request focus so
+        // the state exists on the next frame (caret lands at 0, matching the
+        // keyboard-focus path used by attach/translate).
+        const ImGuiID promptId = ui::GetItemID();
+        ImGuiInputTextState* st = ui::GetInputTextState(promptId);
+        if (st == NULL)
+            focus = true;
+        if (ui::BeginPopupContextItem()) {
+            const bool hasSel = st != NULL && st->HasSelection();
+            const int lo = st != NULL ? min(st->GetSelectionStart(), st->GetSelectionEnd()) : 0;
+            const int hi = st != NULL ? max(st->GetSelectionStart(), st->GetSelectionEnd()) : 0;
+            const char* clip = ui::GetClipboardText();
+            const bool canPaste = st != NULL && clip != NULL && clip[0] != 0;
+            const bool canUndo = st != NULL && st->Stb->undostate.undo_point != 0;
+            const bool canRedo = st != NULL && st->Stb->undostate.redo_point != IMSTB_TEXTEDIT_UNDOSTATECOUNT;
+            // STB_TEXTEDIT_K_UNDO / K_REDO (imgui_widgets.cpp): the menu drives the
+            // same stb path as Ctrl+Z / Ctrl+Y, then mirrors TextA back to the draft.
+            if (ui::MenuItem(tr(TextKey::Undo), "Ctrl+Z", false, canUndo)) {
+                st->OnKeyPressed(0x20000A);
+                st->ClearSelection();
+                c.draft.assign(st->TextA.Data, st->TextLen);
+                ui::CloseCurrentPopup();
+            }
+            if (ui::MenuItem(tr(TextKey::Redo), "Ctrl+Y", false, canRedo)) {
+                st->OnKeyPressed(0x20000B);
+                st->ClearSelection();
+                c.draft.assign(st->TextA.Data, st->TextLen);
+                ui::CloseCurrentPopup();
+            }
+            ui::Separator();
+            // Cut has no stb entry point outside imgui_widgets.cpp, so emulate it:
+            // copy the selection, erase it from the draft and reload with the caret
+            // at the cut point. InputTextReconcileUndoState() records it as undoable.
+            if (ui::MenuItem(tr(TextKey::Cut), "Ctrl+X", false, hasSel)) {
+                const std::string sel(st->TextA.Data + lo, hi - lo);
+                ui::SetClipboardText(sel.c_str());
+                size_t b = (size_t)lo, e = (size_t)hi;
+                e = min(e, c.draft.size());
+                b = min(b, e);
+                c.draft.erase(b, e - b);
+                st->WantReloadUserBuf = true;
+                st->ReloadSelectionStart = st->ReloadSelectionEnd = lo;
+                ui::CloseCurrentPopup();
+            }
+            if (ui::MenuItem(tr(TextKey::Copy), "Ctrl+C", false, hasSel)) {
+                const std::string sel(st->TextA.Data + lo, hi - lo);
+                ui::SetClipboardText(sel.c_str());
+                ui::CloseCurrentPopup();
+            }
+            // Paste filters like the built-in clipboard path (keep \n and printable /
+            // multibyte bytes, drop \r and other controls) then replaces the selection
+            // through the reload protocol. It only edits the draft; Enter still owns
+            // submission, so pasting never sends.
+            if (ui::MenuItem(tr(TextKey::Paste), "Ctrl+V", false, canPaste)) {
+                std::string pasted;
+                for (const char* s = clip; *s != 0; ++s) {
+                    const unsigned char b = (unsigned char)*s;
+                    if (b == '\n' || b >= 0x20)
+                        pasted.push_back((char)b);
+                }
+                if (!pasted.empty()) {
+                    size_t b = (size_t)lo, e = (size_t)hi;
+                    e = min(e, c.draft.size());
+                    b = min(b, e);
+                    c.draft.replace(b, e - b, pasted);
+                    st->WantReloadUserBuf = true;
+                    st->ReloadSelectionStart = st->ReloadSelectionEnd = (int)(b + pasted.size());
+                }
+                ui::CloseCurrentPopup();
+            }
+            ui::Separator();
+            if (ui::MenuItem(tr(TextKey::SelectAll), "Ctrl+A", false, st != NULL)) {
+                st->SelectAll();
+                st->CursorFollow = true;
+                ui::CloseCurrentPopup();
+            }
+            ui::EndPopup();
+        }
         if (c.draft.empty())
-            text(x + 18, y + inset + 6, w < 480 ? "Ask Helix..." : "Ask Helix about your code...", muted);
+            text(x + 18, y + inset + 6, w < 480 ? tr(TextKey::Ask) : tr(TextKey::AskCode), muted);
         float row = y + h - 43;
-        if (button("attach", x + 9, row, 33, "\uE710", "", false, "Attach a text file or image")) {
+        if (button("attach", x + 9, row, 33, "\uE710", "", false, uiText(UiKey::UiAttachATextFileOr))) {
             auto p = pick(win, L"Text & Images\0*.cpp;*.hpp;*.c;*.h;*.md;*.txt;*.json;*.py;*.glsl;*.gsc;*.png;*.jpg;*.jpeg;*.webp;*.bmp\0Images\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0All files\0*.*\0");
             if (!p.empty()) {
                 auto ext = p.extension().wstring();
@@ -593,20 +771,21 @@ struct View : State {
                 } else {
                     error_code ec;
                     if (fs::file_size(p, ec) > 48000)
-                        MessageBoxW(win, L"Choose a text file up to 48 KB.", L"Helix", MB_OK);
+                        MessageBoxW(win, fromUtf(uiText(UiKey::UiChooseATextFileUp)).c_str(), L"Helix", MB_OK);
                     else
                         attach(p, readFile(p));
                 }
             }
         }
-        if (ide && button("active", x + 43, row, 33, "\uE8A5", "", false, "Attach selection or active file"))
+        if (ide && button("active", x + 43, row, 33, "\uE8A5", "", false, uiText(UiKey::UiAttachSelectionOrActiveFile)))
             attachDoc();
         float m = x + (ide ? 79 : 47);
         bool compact = w < 490;
-        if (button("skills", m, row, compact ? 33.f : 83.f, "\uE82D", compact ? "" : "Skills",
-                   Skills::requested(c.draft), "Choose skills   Ctrl+K"))
+        const float skillsWidth = compact ? 33.f : max(83.f, width(bold, tr(TextKey::Skills)) + 42.f);
+        if (button("skills", m, row, skillsWidth, "\uE82D", compact ? "" : tr(TextKey::Skills),
+                   Skills::requested(c.draft), tr(TextKey::SkillsTip)))
             showSettings(Page::Skills);
-        m += compact ? 36 : 86;
+        m += skillsWidth + 3;
         float modelWidth = min(144.f, x + w - m - 53);
         if (hit("choose", m, row, modelWidth, 32))
             showSettings(Page::Backend);
@@ -614,35 +793,43 @@ struct View : State {
              provider().displayName(model().model), ink,
              caption, modelWidth - 30);
         text(m + modelWidth - 20, row + 10, "\uE70D", muted, icon);
-        if (w > 490 && button("think", m + 148, row, 92, "\uEA80", "Think", thinking, "Toggle thinking"))
+        if (w > 490 && button("think", m + 148, row, 92, "\uEA80", uiText(UiKey::UiThink), thinking, uiText(UiKey::UiToggleThinking)))
             thinking = !thinking;
-        if (draftTask.valid() && draftTask.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-            try { draftEnglish = draftTask.get(); }
-            catch (const std::exception &e) { draftError = e.what(); }
+        // WS-01: active workspace chip. Sits between Think and the EN/Send controls
+        // so neither is ever hidden; it shrinks (ellipsis, then icon-only) first.
+        {
+            const float wsLeft = (w > 490 ? m + 148 + 92 : m + modelWidth) + 6;
+            const float wsRight = x + w - (w > 570 ? 146.f : 54.f);
+            const float avail = wsRight - wsLeft;
+            if (avail >= 33)
+                workspaceChip(wsLeft, row, min(avail, 260.f));
         }
-        if (w > 570 && !c.draft.empty() && c.draft.size() <= 8192) {
+        if (w > 570 && previewsAvailable(translatePreviews) && !c.draft.empty() && c.draft.size() <= 8192) {
             if (button("translate-draft", x + w - 140, row, 80, "\uE8C1", "EN", false,
-                       "Preview Hungarian draft in English on CPU") && !draftTask.valid()) {
+                       uiText(UiKey::UiPreviewHungarianDraftInEnglish)) && !draftTask.valid()) {
                 draftOriginal = c.draft;
                 draftEnglish.clear();
                 draftError.clear();
-                draftTask = std::async(std::launch::async, local::translate, draftOriginal, false);
-                ui::OpenPopup("English preview");
+                translateCancel.store(false);
+                draftEpoch = translationEpoch;
+                draftTask = std::async(std::launch::async, local::translate, draftOriginal, false,
+                                       &translateCancel);
+                ui::OpenPopup(uiText(UiKey::UiEnglishPreview));
             }
         } else if (w > 570)
             text(x + w - 144, row + 8, "Ctrl+Enter", muted, caption);
-        if (ui::BeginPopupModal("English preview", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            ui::TextDisabled("Check before sending. Technical lines may be unchanged.");
+        if (ui::BeginPopupModal(uiText(UiKey::UiEnglishPreview), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ui::TextDisabled(uiText(UiKey::UiCheckBeforeSendingTechnicalLines));
             ui::BeginChild("draft-result", {460, 180});
             ui::PushTextWrapPos(0);
-            ui::TextUnformatted(draftTask.valid() ? "Translating on CPU..." :
-                                draftError.empty() ? draftEnglish.c_str() : draftError.c_str());
+            ui::TextUnformatted(draftTask.valid() ? uiText(UiKey::UiTranslatingOnCPU) :
+                                draftError.empty() ? draftEnglish.c_str() : i18n::diagnostic(draftError).c_str());
             ui::PopTextWrapPos();
             ui::EndChild();
-            if (ui::Button("Keep original")) ui::CloseCurrentPopup();
+            if (ui::Button(uiText(UiKey::UiKeepOriginal))) ui::CloseCurrentPopup();
             ui::SameLine();
             ui::BeginDisabled(draftEnglish.empty() || draftOriginal != c.draft || draftEnglish == c.draft);
-            if (ui::Button("Use English draft")) {
+            if (ui::Button(uiText(UiKey::UiUseEnglishDraft))) {
                 c.draft = draftEnglish;
                 focus = true;
                 ui::CloseCurrentPopup();
@@ -651,7 +838,7 @@ struct View : State {
             ui::EndPopup();
         }
         bool click =
-            hit("send", x + w - 48, row, 34, 34, llm.busy ? "Stop   Esc" : "Send   Ctrl+Enter", false);
+            hit("send", x + w - 48, row, 34, 34, llm.busy ? uiText(UiKey::UiStopEsc) : uiText(UiKey::UiSendCtrlEnter), false);
         dl->AddCircleFilled({x + w - 31, row + 17}, 17, llm.busy ? rgb(0xc04659) : rgb(0x7154df), 40);
         if (llm.busy)
             rect(x + w - 37, row + 11, 12, 12, IM_COL32_WHITE, 2);
@@ -667,41 +854,63 @@ struct View : State {
 
     void agent(float l, float area, bool compact) {
         auto &c = chats[chat];
+        // UI-02: selection belongs to one chat; drop it (and the cached hit rects)
+        // when the visible chat changes.
+        if (chatRectChat != chat) {
+            chatRectChat = chat;
+            selLo = selHi = -1;
+            msgRects.clear();
+            chatDragAnchor = -1;
+            chatDragging = false;
+        }
         float w = min(764.f, area - (compact ? 30 : 64)), x = l + (area - w) * .5f;
         chatMarkdown.resize(c.messages.size());
         bool empty = c.messages.empty();
         float h = compact ? 155.f : 152.f;
         float y = empty && !compact ? (bodyH - 40) * .5f - 3 : bodyH - h - 51;
+        // UI-01: opening the monitor shrinks bodyH; keep the centered empty-chat
+        // panel inside the content area (header bottom 54 .. monitor/status top
+        // bodyH - 30) so the logo is never pushed into the top edge. The clamp
+        // only engages when the panel would otherwise overflow, so normal-size
+        // windows keep the centered layout. Same bodyH bounds the monitor uses.
+        if (empty && !compact) {
+            const float lo = 54.f + 205.f;
+            y = clamp(y, lo, max(lo, bodyH - 30.f - 206.f));
+        }
         if (empty) {
             float mid = l + area * .5f, base = compact ? bodyH * .37f : y - 105;
+            if (compact) {
+                const float lo = 54.f + 92.f;
+                base = clamp(base, lo, max(lo, bodyH - 30.f - 94.f));
+            }
             mark(mid, base - 64, compact ? 24.f : 32.f);
-            string s = compact ? "Ask about your code" : "What are we building?";
+            string s = compact ? tr(TextKey::WelcomeShort) : tr(TextKey::Welcome);
             ImFont *f = compact ? bold : title;
             text(mid - width(f, s) * .5f, base - 9, s, ink, f);
             if (compact) {
-                string msg = "Attach a file or selection to get started.";
+                string msg = tr(TextKey::AttachHint);
                 text(mid - width(caption, msg) * .5f, base + 22, msg, muted, caption);
                 if (!docs.empty() &&
-                    button("link", mid - 82, base + 62, 164, "\uE8A5", "Attach editor", true))
+                    button("link", mid - 82, base + 62, 164, "\uE8A5", tr(TextKey::AttachEditor), true))
                     attachDoc();
             } else {
-                string sub = "Working in " + utf(root);
-                if (width(caption, sub) > w) sub = "Working in " + shortName(root);
+                string sub = helix::i18n::format(uiLanguage, TextKey::WorkingIn, utf(root));
+                if (width(caption, sub) > w) sub = helix::i18n::format(uiLanguage, TextKey::WorkingIn, shortName(root));
                 text(mid - min(w, width(caption, sub)) * .5f, base + 35, sub, muted, caption, w);
                 float cx = mid - 222, cy = y + h + 22;
-                if (button("explain", cx, cy, 160, "\uE943", "Explain code")) {
+                if (button("explain", cx, cy, 160, "\uE943", uiText(UiKey::UiExplainCode))) {
                     c.draft = "Explain this code and its main dependencies.\n";
                     if (!docs.empty())
                         attachDoc();
                     focus = true;
                 }
-                if (button("review", cx + 161, cy, 146, "\uE721", "Review file")) {
+                if (button("review", cx + 161, cy, 146, "\uE721", uiText(UiKey::UiReviewFile))) {
                     c.draft = "Review this file for bugs and suggest fixes.\n";
                     if (!docs.empty())
                         attachDoc();
                     focus = true;
                 }
-                if (button("plan", cx + 310, cy, 172, "\uE9D5", "Plan a change")) {
+                if (button("plan", cx + 310, cy, 172, "\uE9D5", uiText(UiKey::UiPlanAChange))) {
                     c.draft = "Help me plan the following change: ";
                     focus = true;
                 }
@@ -709,39 +918,40 @@ struct View : State {
         } else {
             ui::SetCursorScreenPos({x, 75});
             ui::BeginChild("messages", {w, y - 91});
+            msgRects.clear(); // UI-02: per-message screen-y ranges for hit-testing
             auto follow = scroll || ui::GetScrollMaxY() - ui::GetScrollY() < 24;
             for (int i = 0; i < int(c.messages.size()); i++) {
                 auto &m = c.messages[i];
                 bool user = m.role == Role::User;
+                const ImVec2 p0 = ui::GetCursorScreenPos(); // UI-02: block top-left (screen)
                 ui::PushID(i);
                 ui::PushFont(bold);
                 ui::TextColored(ui::ColorConvertU32ToFloat4(user ? muted : accent), "%s",
-                                user ? "You" : "Helix");
+                                user ? uiText(UiKey::UiYou) : "Helix");
                 ui::PopFont();
                 ui::SameLine();
                 ui::PushFont(caption);
                 if (!ide && !user && !m.content.empty() && (!llm.busy || i+1 < int(c.messages.size()))) {
-                    if (ui::SmallButton("Artifact")) artifact.reply(root, m.content);
+                    if (ui::SmallButton(uiText(UiKey::UiArtifact))) artifact.reply(root, m.content);
                     ui::SameLine();
                 }
-                if (ui::SmallButton("Copy"))
+                if (ui::SmallButton(tr(TextKey::Copy)))
                     ui::SetClipboardText(m.content.c_str());
-                if (translationTask.valid() &&
-                    translationTask.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-                    try { translationPreview = translationTask.get(); }
-                    catch (const std::exception &e) { translationPreview = e.what(); }
-                }
                 bool hasTranslation = translationIndex == i && translationSource == m.content && translationToHu == !user;
-                if (!m.content.empty() && m.content.size() <= 8192 && (!llm.busy || i+1 < int(c.messages.size()))) {
+                if (previewsAvailable(translatePreviews) && !m.content.empty() && m.content.size() <= 8192 &&
+                    (!llm.busy || i+1 < int(c.messages.size()))) {
                     ui::SameLine();
                     ui::BeginDisabled(translationTask.valid());
-                    if (ui::SmallButton(hasTranslation ? "Hide preview" : user ? "To EN" : "To HU")) {
+                    if (ui::SmallButton(hasTranslation ? tr(TextKey::HidePreview) : user ? tr(TextKey::ToEnglish) : tr(TextKey::ToHungarian))) {
                         translationIndex = hasTranslation ? -1 : i;
                         translationPreview.clear();
                         if (!hasTranslation) {
                             translationToHu = !user;
                             translationSource = m.content;
-                            translationTask = std::async(std::launch::async, local::translate, m.content, !user);
+                            translateCancel.store(false);
+                            chatEpoch = translationEpoch;
+                            translationTask = std::async(std::launch::async, local::translate, m.content,
+                                                         !user, &translateCancel);
                         }
                     }
                     ui::EndDisabled();
@@ -749,7 +959,7 @@ struct View : State {
                 ui::PopFont();
                 ui::Spacing();
                 if (m.content.empty() && llm.busy) {
-                    ui::TextDisabled("%s", llm.loaded ? "Generating..." : "Loading model...");
+                    ui::TextDisabled("%s", llm.loaded ? uiText(UiKey::UiGenerating) : uiText(UiKey::UiLoadingModel));
                 } else if (user || m.content.size() > 1024 * 1024) {
                     ui::PushTextWrapPos(w - 16);
                     ui::TextUnformatted(m.content.c_str());
@@ -761,18 +971,87 @@ struct View : State {
                 }
                 if (hasTranslation) {
                     ui::Separator();
-                    ui::TextDisabled("%s", translationTask.valid() ? "Translating on CPU..." :
-                        translationPreview == m.content ? "Unchanged (technical or unsupported text)" :
-                        "Local preview (technical lines may be unchanged)");
+                    ui::TextDisabled("%s", translationTask.valid() ? uiText(UiKey::UiTranslatingOnCPU) :
+                        translationPreview == m.content ? uiText(UiKey::UiUnchangedTechnicalOrUnsupportedText) :
+                        uiText(UiKey::UiLocalPreviewTechnicalLinesMay));
                     if (!translationPreview.empty() && translationPreview != m.content) {
                         ui::PushTextWrapPos(w - 16);
                         ui::TextUnformatted(translationPreview.c_str());
                         ui::PopTextWrapPos();
-                        if (ui::SmallButton("Copy preview")) ui::SetClipboardText(translationPreview.c_str());
+                        if (ui::SmallButton(uiText(UiKey::UiCopyPreview))) ui::SetClipboardText(translationPreview.c_str());
                     }
                 }
                 ui::Dummy({1, 20});
+                // UI-02: record the block's screen-y range and tint selected
+                // blocks with a translucent accent band drawn over the text.
+                msgRects.push_back({p0.y, ui::GetCursorScreenPos().y});
+                if (selLo <= i && i <= selHi) {
+                    const C hl = dark ? IM_COL32(183, 166, 255, 50) : IM_COL32(101, 70, 204, 40);
+                    ui::GetWindowDrawList()->AddRectFilled(p0, {p0.x + ui::GetContentRegionAvail().x,
+                                                                ui::GetCursorScreenPos().y}, hl);
+                }
                 ui::PopID();
+            }
+            // UI-02: mouse selection over the chat text. Left press/click selects
+            // the message under the cursor, dragging extends the range, a click
+            // in empty space clears it. Right-click pre-selects the clicked
+            // message when nothing is selected and opens the context menu below.
+            const bool popupOpen = ui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
+            const ImVec2 mp = ui::GetMousePos();
+            const bool inChat = mp.x >= x && mp.x <= x + w && mp.y >= 75 && mp.y <= y - 16;
+            int hit = -1;
+            if (inChat)
+                for (int i = 0; i < int(msgRects.size()); i++)
+                    if (mp.y >= msgRects[i].first && mp.y <= msgRects[i].second) {
+                        hit = i;
+                        break;
+                    }
+            if (!popupOpen) {
+                if (ui::IsMouseReleased(ImGuiMouseButton_Right) && hit >= 0 && selLo < 0)
+                    selLo = selHi = hit;
+                if (ui::IsMouseReleased(ImGuiMouseButton_Left)) {
+                    if (chatDragging) {
+                        if (hit >= 0) {
+                            selLo = min(chatDragAnchor, hit);
+                            selHi = max(chatDragAnchor, hit);
+                        }
+                        chatDragging = false;
+                        chatDragAnchor = -1;
+                    } else if (hit >= 0)
+                        selLo = selHi = hit;
+                    else if (inChat)
+                        selLo = selHi = -1;
+                } else if (ui::GetActiveID() == 0 && ui::IsMouseDown(ImGuiMouseButton_Left) &&
+                           inChat && hit >= 0 && !chatDragging) {
+                    chatDragging = true;
+                    chatDragAnchor = hit;
+                    selLo = selHi = hit;
+                }
+                if (chatDragging && hit >= 0 && hit != chatDragAnchor) {
+                    selLo = min(chatDragAnchor, hit);
+                    selHi = max(chatDragAnchor, hit);
+                }
+            }
+            // Context menu for the transcript (the per-message Copy buttons above
+            // stay untouched). Copy joins the selected blocks with blank lines;
+            // Copy All takes the whole transcript.
+            if (ui::BeginPopupContextWindow("chatctx")) {
+                const int n = int(c.messages.size());
+                if (ui::MenuItem(tr(TextKey::SelectAll), "Ctrl+A", false, n > 0)) {
+                    selLo = 0;
+                    selHi = n - 1;
+                    ui::CloseCurrentPopup();
+                }
+                ui::Separator();
+                const bool hasSel = selLo >= 0 && selHi >= selLo;
+                if (ui::MenuItem(tr(TextKey::Copy), nullptr, nullptr, hasSel)) {
+                    ui::SetClipboardText(chatSelection(selLo, selHi).c_str());
+                    ui::CloseCurrentPopup();
+                }
+                if (ui::MenuItem(uiText(UiKey::UiCopyAll), nullptr, nullptr, n > 0)) {
+                    ui::SetClipboardText(chatSelection(0, n - 1).c_str());
+                    ui::CloseCurrentPopup();
+                }
             }
             if (follow)
                 ui::SetScrollHereY(1);
@@ -832,9 +1111,9 @@ struct View : State {
         }
     }
     void explorer() {
-        text(19, 73, "Explorer", ink, bold);
+        text(19, 73, uiText(UiKey::UiExplorer), ink, bold);
         auto addButton = [&](float x, bool folder) {
-            bool pressed = hit(folder ? "newFolder" : "newFile", x, 64, 32, 32, folder ? "New folder" : "New file");
+            bool pressed = hit(folder ? "newFolder" : "newFile", x, 64, 32, 32, folder ? uiText(UiKey::UiNewFolder) : uiText(UiKey::UiNewFile));
             if (folder) {
                 rect(x+7, 75, 16, 11, muted, 2, true);
                 dl->AddLine({x+8, 73}, {x+14, 73}, muted, 1.5f);
@@ -853,15 +1132,15 @@ struct View : State {
             creating = newFile ? CreateKind::File : CreateKind::Folder;
             workspaceName.clear();
             workspaceParent = selectedFolder.empty() ? root : selectedFolder;
-            ui::OpenPopup(newFile ? "New file" : "New folder");
+            ui::OpenPopup(newFile ? uiText(UiKey::UiNewFile) : uiText(UiKey::UiNewFolder));
         }
-        if (hit("rootFolder", 8, 108, left - 90, 32, "Select workspace root"))
+        if (hit("rootFolder", 8, 108, left - 90, 32, uiText(UiKey::UiSelectWorkspaceRoot)))
             selectedFolder = root;
-        if (button("openFile", left - 46, 64, 32, "\uE8E5", "", false, "Open file   Ctrl+O"))
+        if (button("openFile", left - 46, 64, 32, "\uE8E5", "", false, uiText(UiKey::UiOpenFileCtrlO)))
             openLocal(pick(win));
         text(20, 119, "\uE8DA", muted, icon);
         text(45, 116, shortName(root), ink, bold, left - 122);
-        if (button("git",left-79,108,68,"\uE8F1","Git",tools.gitOpen,"Source control   Ctrl+Shift+G"))
+        if (button("git",left-79,108,68,"\uE8F1","Git",tools.gitOpen,uiText(UiKey::UiSourceControlCtrlShiftG)))
             showGit();
         ui::SetCursorScreenPos({0, 151});
         ui::PushID(utf(root).c_str());
@@ -875,11 +1154,177 @@ struct View : State {
         ui::PopID();
         dl = ui::GetWindowDrawList();
     }
+    // IDE-02: paged read-only view for very large files. Only the lines
+    // inside the viewport are submitted, so a 100 MiB log costs the same per
+    // frame as a small one. Long lines are sliced to the visible width and
+    // scroll horizontally; the view never writes, so CRLF and BOM stay put.
+    void pagedView(Document &d, float right) {
+        float w = right - left;
+        text(left + 14, 108, utf(d.path.lexically_relative(root)), muted, caption, w - 350);
+        const ImVec2 ePos{left + 8.f, 141.f};
+        const ImVec2 eSize{w - 15.f, max(40.f, bodyH - 176.f)};
+        ui::SetCursorScreenPos(ePos);
+        ui::PushFont(editorFonts[fontSize - 14]);
+        ui::BeginChild(("##paged" + utf(d.path)).c_str(), eSize, false,
+                       ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NoMove);
+        dl = ui::GetWindowDrawList();
+        auto *f = ui::GetFont();
+        const float fsz = f->FontSize;
+        const float charW = width(f, " ");
+        const float lineH = ui::GetTextLineHeightWithSpacing();
+        const auto base = ui::GetCursorScreenPos(); // Pos - Scroll + padding
+        const int total = int(d.lineStarts.size()) + 1;
+        const int first = max(0, min(int(ui::GetScrollY() / lineH), total - 1));
+        const int last = min(total - 1, first + int(ui::GetContentRegionAvail().y / lineH) + 1);
+        const string range = helix::i18n::format(uiLanguage, TextKey::Range, first + 1, last + 1, total);
+        const float gutter = width(f, to_string(total)) + charW * 2.f;
+        const int startChar = int(ui::GetScrollX() / charW);
+        const int visChars = int(ui::GetContentRegionAvail().x / charW) + 2;
+        string scratch;
+        for (int i = first; i <= last; ++i) {
+            const float y = base.y + float(i) * lineH;
+            const string ln = to_string(i + 1);
+            dl->AddText(f, fsz, {ePos.x + gutter - width(f, ln), y}, muted, ln.c_str());
+            const char *b = d.original.data() + (i == 0 ? 0 : d.lineStarts[i - 1]);
+            const char *end = (i + 1 < total) ? d.original.data() + d.lineStarts[i]
+                                              : d.original.data() + d.original.size();
+            int len = int(end - b);
+            if (i == 0 && len >= 3 && d.original.starts_with("\xef\xbb\xbf")) {
+                b += 3;
+                len -= 3;
+            }
+            while (len > 0 && (b[len - 1] == '\n' || b[len - 1] == '\r'))
+                --len;
+            const int from = min(startChar, len);
+            const int to = min(len, from + visChars);
+            scratch.clear();
+            scratch.append(b + from, b + to);
+            for (auto &ch : scratch)
+                if (ch == '\t')
+                    ch = ' ';
+            dl->AddText(f, fsz, {ePos.x + gutter, y}, ink, scratch.data(), scratch.data() + scratch.size());
+        }
+        // Reserve the whole scroll range with one item. ImGui resets the
+        // content cursor relative to the scroll each frame, so the reserved
+        // height and width stay stable while scrolling. The width cap keeps
+        // float precision sane on megabyte-long lines.
+        const float reserveW = gutter + min(float(d.maxLine) * charW, 16.f * 1024 * 1024) + charW * 2.f;
+        ui::SetCursorPos({0.f, float(total) * lineH + 2.f});
+        ui::Dummy({reserveW, 1.f});
+        ui::EndChild();
+        ui::PopFont();
+        dl = ui::GetWindowDrawList();
+        text(right - 334, 108, range, muted, caption, 192);
+        text(right - 132, 108, uiText(UiKey::UiReadOnlyPaged), muted, caption, 126);
+    }
+    // IDE-02: loading banner with a cancel button, shown over the editor
+    // area while open()'s worker reads the file.
+    void loadingBanner(float right) {
+        float w = right - left;
+        rect(left, 141, w, 26, panel, 6);
+        text(left + 12, 146, uiText(UiKey::UiReading) + shortName(loading.front().path) + " ...", muted, caption, w - 130);
+        if (hit("cancelLoad", right - 112, 144, 94, 21, uiText(UiKey::UiCancelThisRead)))
+            loading.front().cancel->store(true);
+        text(right - 100, 146, tr(TextKey::Cancel), ink, caption);
+    }
+    // IDE-03: image tab viewer. Decoding and texture caching come from the
+    // shared imgstore (the Artifact decoder), so limits, errors and the LRU
+    // texture cache behave exactly like the Artifact preview. Text edits and
+    // saving do not apply. Dragging inside the image pans it when the zoomed
+    // image is larger than the viewport; wheel and scrollbars pan too.
+    void imageView(Document &d, int idx, float right) {
+        float w = right - left;
+        auto &img = d.img;
+        const ImVec2 bPos{left + 8.f, 141.f};
+        const ImVec2 bSize{w - 15.f, max(40.f, bodyH - 176.f)};
+        // 24 px of slack stands in for child padding + scrollbar room.
+        const float fit = img.texture
+                              ? min(1.f, min((bSize.x - 24.f) / img.width, (bSize.y - 24.f) / img.height))
+                              : 0.f;
+        const float current = d.zoom > 0 ? d.zoom : max(fit, .005f);
+        // Top row: path, dimensions + zoom, zoom controls, reload.
+        text(left + 14, 108, utf(d.path.lexically_relative(root)), muted, caption, w - 380);
+        if (img.texture) {
+            const string dims =
+                to_string(img.width) + " \u00d7 " + to_string(img.height) + "  \u00b7  " +
+                to_string(int(current * 100.f)) + "%";
+            text(right - 368, 108, dims.c_str(), muted, caption, 156);
+        } else {
+            text(right - 368, 108, uiText(UiKey::UiNoImage), muted, caption, 156);
+        }
+        ui::SetCursorScreenPos({right - 239, 100});
+        ui::PushFont(caption);
+        if (ui::SmallButton(uiText(UiKey::UiFit)))
+            d.zoom = 0;
+        ui::SameLine();
+        if (ui::SmallButton("-"))
+            d.zoom = max(.005f, current / 1.25f);
+        ui::SameLine();
+        if (ui::SmallButton("1:1"))
+            d.zoom = 1;
+        ui::SameLine();
+        if (ui::SmallButton("+"))
+            d.zoom = min(4.f, current * 1.25f);
+        ui::PopFont();
+        if (button("imgReload", right - 48, 100, 32, "\uE72C", "", false, uiText(UiKey::UiReloadImage))) {
+            imgstore::Image fresh;
+            size_t budget = IDE_IMAGE_PIXELS;
+            error_code ec;
+            if (!fs::is_regular_file(d.path, ec))
+                fresh.error = "Missing image file.";
+            else if (fs::file_size(d.path, ec) > IDE_IMAGE_MAX)
+                fresh.error = shortName(d.path) + " is over the 32 MiB image limit.";
+            else
+                imgstore::decode(d.path, fresh, budget);
+            d.img = move(fresh);
+            d.zoom = 0; // back to fit after a reload
+        }
+        ui::SetCursorScreenPos(bPos);
+        ui::BeginChild(("##img" + utf(d.path)).c_str(), bSize, false,
+                       ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NoMove);
+        if (!img.texture) {
+            // Corrupt / oversized / missing: show the decoder's own message.
+            ui::PushTextWrapPos(ui::GetCursorPosX() + bSize.x - 24.f);
+            ui::TextUnformatted(img.error.empty() ? uiText(UiKey::UiCannotDecodeThisImage) : i18n::diagnostic(img.error).c_str());
+            ui::PopTextWrapPos();
+            ui::Dummy({1, 8});
+            ui::TextDisabled(uiText(UiKey::UiFixTheFileThenUse));
+        } else {
+            const auto mouse = ui::GetMousePos();
+            if (ui::IsMouseReleased(0) && imgPanDoc == idx)
+                imgPanDoc = -1;
+            else if (imgPanDoc == idx && ui::IsMouseDragging(0)) {
+                ui::SetScrollX(imgPanScrollX - (mouse.x - imgPanX));
+                ui::SetScrollY(imgPanScrollY - (mouse.y - imgPanY));
+            } else if (ui::IsMouseClicked(0) && mouse.x >= bPos.x && mouse.x < bPos.x + bSize.x &&
+                       mouse.y >= bPos.y && mouse.y < bPos.y + bSize.y &&
+                       (img.width * current > bSize.x || img.height * current > bSize.y)) {
+                imgPanDoc = idx;
+                imgPanX = mouse.x;
+                imgPanY = mouse.y;
+                imgPanScrollX = ui::GetScrollX();
+                imgPanScrollY = ui::GetScrollY();
+            }
+            const float iw = img.width * current, ih = img.height * current;
+            // Centered when it fits, top-left when it scrolls (same as the
+            // Artifact standalone preview). ui::Image reserves the scaled
+            // area itself, so scrolling stays scroll-invariant.
+            ui::SetCursorPosX(max(0.f, (bSize.x - iw) * .5f));
+            ui::SetCursorPosY(max(0.f, (bSize.y - ih) * .5f));
+            ui::Image(img.texture->id, {iw, ih});
+        }
+        ui::EndChild();
+        dl = ui::GetWindowDrawList(); // restore the parent draw list (pagedView pattern)
+    }
     void editorView(float right) {
         float w = right - left;
         if (docs.empty()) {
-            if (button("open", left + w / 2 - 70, bodyH * .48f, 140, "\uE8E5", "Open file", true))
-                openLocal(pick(win));
+            if (loading.empty()) {
+                if (button("open", left + w / 2 - 70, bodyH * .48f, 140, "\uE8E5", uiText(UiKey::UiOpenFile), true))
+                    openLocal(pick(win));
+            } else {
+                loadingBanner(right);
+            }
             return;
         }
         rect(left, 54, w, 42, panel);
@@ -899,10 +1344,10 @@ struct View : State {
             text(x + 12, 68, "\uE943", accent, icon);
             text(x + 34, 66, shortName(docs[i]->path), i == active ? ink : muted, caption, 117);
             if (button("close" + to_string(i), x + 150, 59, 30, docs[i]->dirty ? "\uEA3B" : "\uE711", "",
-                       false, "Close tab"))
+                       false, uiText(UiKey::UiCloseTab)))
                 closing = i;
         }
-        if (button("tabs", right - 38, 59, 32, "\uE70D", "", false, "All tabs"))
+        if (button("tabs", right - 38, 59, 32, "\uE70D", "", false, uiText(UiKey::UiAllTabs)))
             ui::OpenPopup("tabsMenu");
         ui::PushStyleVar(ImGuiStyleVar_WindowPadding, {10, 9});
         if (ui::BeginPopup("tabsMenu")) {
@@ -918,13 +1363,35 @@ struct View : State {
             return;
         }
         auto &d = *docs[active];
+        if (d.image) {
+            // IDE-03: image tabs get their own viewer — no text edits, no
+            // save, no find; zoom/pan/reload live in imageView().
+            imageView(d, active, right);
+            if (!loading.empty())
+                loadingBanner(right);
+            return;
+        }
         auto &e = d.editor;
-        text(left + 14, 108, utf(d.path.lexically_relative(root)), muted, caption, w - 143);
+        if (d.paged) {
+            // Paged docs get no save, find or context menu — the viewer is
+            // read-only and never touches the editor.
+            pagedView(d, right);
+            if (!loading.empty())
+                loadingBanner(right);
+            return;
+        }
+        // IDE-02: highlighting is capped — Colorize() scans the whole file on
+        // every edit, so files above IDE_HL_MAX stay plain and get a label.
+        const bool noHl = syntax && d.original.size() > IDE_HL_MAX;
+        text(left + 14, 108, utf(d.path.lexically_relative(root)), muted, caption,
+             w - 143 - (noHl ? 132 : 0));
+        if (noHl)
+            text(right - 248, 108, uiText(UiKey::UiNoHighlighting), muted, caption, 118);
         if (e.IsReadOnly())
-            text(right - 86, 108, "Read-only", muted, caption);
-        else if (button("save", right - 84, 100, 78, "\uE74E", "Save", false, "Save   Ctrl+S"))
+            text(right - 86, 108, uiText(UiKey::UiReadOnly), muted, caption);
+        else if (button("save", right - 107, 100, 101, "\uE74E", uiText(UiKey::UiSave), false, uiText(UiKey::UiSaveCtrlS)))
             d.save(win);
-        if (button("searchCode", right - 120, 100, 32, "\uE721", "", false, "Find   Ctrl+F")) {
+        if (button("searchCode", right - 143, 100, 32, "\uE721", "", false, uiText(UiKey::UiFindCtrlF))) {
             findOpen = !findOpen;
             findFocus = findOpen;
         }
@@ -935,9 +1402,9 @@ struct View : State {
                 ui::SetKeyboardFocusHere();
                 findFocus = false;
             }
-            if (ui::InputTextWithHint("##findCode", "Find in file", &filter,
+            if (ui::InputTextWithHint("##findCode", uiText(UiKey::UiFindInFile), &filter,
                                       ImGuiInputTextFlags_EnterReturnsTrue) ||
-                button("next", right - 78, 137, 32, "\uE74B", "", false, "Next match"))
+                button("next", right - 78, 137, 32, "\uE74B", "", false, uiText(UiKey::UiNextMatch)))
                 findNext(e);
             if (button("closeFind", right - 42, 137, 32, "\uE711"))
                 findOpen = false;
@@ -955,14 +1422,60 @@ struct View : State {
         palette[20] = 0;
         e.SetTabSize(tabSize);
         e.SetShowWhitespaces(whitespace);
-        e.SetColorizerEnable(syntax);
+        e.SetColorizerEnable(syntax && !noHl);
         e.SetPalette(palette);
-        ui::SetCursorScreenPos({left + 8, findOpen ? 180.f : 141.f});
+        const ImVec2 ePos{left + 8.f, findOpen ? 180.f : 141.f};
+        const ImVec2 eSize{w - 15.f, max(40.f, bodyH - (findOpen ? 215.f : 176.f))};
+        ui::SetCursorScreenPos(ePos);
         ui::PushFont(editorFonts[fontSize - 14]);
-        e.Render(("##editor" + utf(d.path)).c_str(), {w - 15, max(40.f, bodyH - (findOpen ? 215 : 176))}, false);
+        e.Render(("##editor" + utf(d.path)).c_str(), eSize, false);
         ui::PopFont();
+        // IDE-01: right-click menu over the editor surface. Mirrors the
+        // composer menu (UI-02): same actions, same shortcut labels the
+        // editor's keyboard handler already implements. The editor ignores
+        // the right button, so caret and selection survive the open.
+        // Read-only tabs only offer Copy and Select All; Paste, Cut, Undo
+        // and Redo are disabled there.
+        const ImVec2 mpos = ui::GetMousePos();
+        if (ui::IsMouseReleased(1) && mpos.x >= ePos.x && mpos.x <= ePos.x + eSize.x &&
+            mpos.y >= ePos.y && mpos.y <= ePos.y + eSize.y)
+            ui::OpenPopup("editorCtx");
+        if (ui::BeginPopup("editorCtx")) {
+            const bool ro = e.IsReadOnly();
+            const char* clip = ui::GetClipboardText();
+            const bool canPaste = !ro && clip != NULL && clip[0] != 0;
+            if (ui::MenuItem(tr(TextKey::Undo), "Ctrl+Z", false, e.CanUndo())) {
+                e.Undo();
+                ui::CloseCurrentPopup();
+            }
+            if (ui::MenuItem(tr(TextKey::Redo), "Ctrl+Y", false, e.CanRedo())) {
+                e.Redo();
+                ui::CloseCurrentPopup();
+            }
+            ui::Separator();
+            if (ui::MenuItem(tr(TextKey::Cut), "Ctrl+X", false, !ro && e.HasSelection())) {
+                e.Cut();
+                ui::CloseCurrentPopup();
+            }
+            if (ui::MenuItem(tr(TextKey::Copy), "Ctrl+C", false, true)) {
+                e.Copy();
+                ui::CloseCurrentPopup();
+            }
+            if (ui::MenuItem(tr(TextKey::Paste), "Ctrl+V", false, canPaste)) {
+                e.Paste();
+                ui::CloseCurrentPopup();
+            }
+            ui::Separator();
+            if (ui::MenuItem(tr(TextKey::SelectAll), "Ctrl+A", false, true)) {
+                e.SelectAll();
+                ui::CloseCurrentPopup();
+            }
+            ui::EndPopup();
+        }
         if (!d.archived && e.IsTextChanged())
             d.dirty = true;
+        if (!loading.empty())
+            loadingBanner(right);
     }
     void drawMonitor(float topY, float h) {
         rect(0, topY, W, h, panel);
@@ -1005,7 +1518,7 @@ struct View : State {
             const float cx = pad;
             rect(cx, hy, colW, heroH, card, 8);
             rect(cx, hy, colW, heroH, line, 8, true);
-            text(cx + 10, hy + 6, "DECODE", muted, caption);
+            text(cx + 10, hy + 6, uiText(UiKey::UiDECODE), muted, caption);
             const double curDec = t.live_decode_tps > 0.0 ? t.live_decode_tps : lm.tokens_per_sec.value_or(0.0);
             char valBuf[48];
             if (curDec > 0.0) std::snprintf(valBuf, sizeof(valBuf), "%.1f tok/s", curDec);
@@ -1025,7 +1538,7 @@ struct View : State {
             const float cx = pad + colW + cardGap;
             rect(cx, hy, colW, heroH, card, 8);
             rect(cx, hy, colW, heroH, line, 8, true);
-            text(cx + 10, hy + 6, "PREFILL", muted, caption);
+            text(cx + 10, hy + 6, uiText(UiKey::UiPREFILL), muted, caption);
             char valBuf[48];
             if (t.live_prefill_tps > 0.0) std::snprintf(valBuf, sizeof(valBuf), "%.0f tok/s", t.live_prefill_tps);
             else std::snprintf(valBuf, sizeof(valBuf), "-");
@@ -1044,8 +1557,8 @@ struct View : State {
             const float cx = pad + (colW + cardGap) * 2.f;
             rect(cx, hy, colW, heroH, card, 8);
             rect(cx, hy, colW, heroH, line, 8, true);
-            text(cx + 10, hy + 6, t.map_is_experts ? "EXPERTS" : "WEIGHTS", muted, caption);
-            const string totalStr = t.loaded ? fmtBytesGib(t.map_total_bytes) : "Not loaded";
+            text(cx + 10, hy + 6, t.map_is_experts ? uiText(UiKey::UiEXPERTS) : uiText(UiKey::UiWEIGHTS), muted, caption);
+            const string totalStr = t.loaded ? fmtBytesGib(t.map_total_bytes) : uiText(UiKey::UiNotLoaded);
             text(cx + 10, hy + 23, totalStr, ink, bold, colW - 140);
             // Legend (top-right)
             float lx = cx + colW - 10;
@@ -1057,7 +1570,7 @@ struct View : State {
                 dl->AddCircleFilled({lx + 4, hy + 14}, 3.5f, col);
                 lx -= 8;
             };
-            drawLeg("File", fileCol);
+            drawLeg(uiText(UiKey::UiFile), fileCol);
             drawLeg("RAM", ramCol);
             drawLeg("VRAM", vramCol);
             drawWeightMap(dl, cx + 10, hy + 46, colW - 20, heroH - 54,
@@ -1066,7 +1579,7 @@ struct View : State {
 
         // --- Detail Tabs Bar ---
         const float tabY = hy + heroH + 6.f;
-        const char *tabNames[] = {"Stats", "Hardware", "Requests", "Logs"};
+        const char *tabNames[] = {uiText(UiKey::UiStats), uiText(UiKey::UiHardware), uiText(UiKey::UiRequests), uiText(UiKey::UiLogs)};
         float tx = pad;
         for (int i = 0; i < 4; ++i) {
             const float tw = width(caption, tabNames[i]) + 22.f;
@@ -1098,7 +1611,7 @@ struct View : State {
             const int64_t nCtx = t.context_capacity > 0 ? t.context_capacity : model().context;
             const int64_t usedCtx = t.context_used > 0 ? t.context_used : (lm.prompt_tokens + lm.generated_tokens);
             const int ctxPct = nCtx > 0 ? int(100.0 * double(usedCtx) / double(nCtx)) : 0;
-            ui::Text("Context: %s / %s (%d%%)", fmtTokK(usedCtx).c_str(), fmtTokK(nCtx).c_str(), ctxPct);
+            ui::Text(uiText(UiKey::UiContextSSD), fmtTokK(usedCtx).c_str(), fmtTokK(nCtx).c_str(), ctxPct);
             const ImVec2 barPos = ui::GetCursorScreenPos();
             const float barW = ui::GetContentRegionAvail().x;
             auto *cdl = ui::GetWindowDrawList();
@@ -1114,34 +1627,34 @@ struct View : State {
             }
             ui::Dummy({barW, 12.f});
             const int hitPct = lm.prompt_tokens > 0 ? int(100.0 * double(lm.reused_prompt_tokens) / double(lm.prompt_tokens)) : 0;
-            ui::TextDisabled("Prompt: %lld tok  |  Cached: %lld (%d%%)  |  Generated: %lld (think %lld / vis %lld)  |  TTFT: %.0f ms  |  Total: %.0f ms",
+            ui::TextDisabled(uiText(UiKey::UiPromptLldTokCachedLld),
                              (long long)lm.prompt_tokens, (long long)lm.reused_prompt_tokens, hitPct,
                              (long long)lm.generated_tokens, (long long)lm.reasoning_tokens, (long long)lm.visible_tokens,
                              lm.ttft_first_visible_ms.value_or(lm.ttft_first_generated_ms.value_or(0.0)),
                              lm.total_ms.value_or(0.0));
             if (t.drafts_offered > 0) {
                 const double acc = 100.0 * double(t.drafts_accepted) / double(t.drafts_offered);
-                ui::TextDisabled("Speculative drafter: %.1f%% accepted (%lld / %lld)  |  Avg draft len: %.2f  |  Window cap: %d",
+                ui::TextDisabled(uiText(UiKey::UiSpeculativeDrafter1fAcceptedLld),
                                  acc, (long long)t.drafts_accepted, (long long)t.drafts_offered, t.avg_draft_len, t.spec_window);
             } else {
-                ui::TextDisabled("Speculative drafter: window cap %d (awaiting decode)", t.spec_window);
+                ui::TextDisabled(uiText(UiKey::UiSpeculativeDrafterWindowCapD), t.spec_window);
             }
         } else if (monitorTab == 1) {
             // Hardware: GPU, VRAM bar, KV pool
-            if (t.loaded) ui::Text("Model input: %s", llm.vision ? "Text and images" : "Text only");
-            ui::Text("GPU: %s", t.gpu_name.empty() ? "Not loaded (idle)" : t.gpu_name.c_str());
+            if (t.loaded) ui::Text(uiText(UiKey::UiModelInputS), llm.vision ? uiText(UiKey::UiTextAndImages) : uiText(UiKey::UiTextOnly));
+            ui::Text("GPU: %s", t.gpu_name.empty() ? uiText(UiKey::UiNotLoadedIdle) : t.gpu_name.c_str());
             if (t.loaded) {
                 auto reading = [](optional<unsigned> n, const char* unit) {
                     return n ? to_string(*n) + unit : string("N/A");
                 };
                 auto watts = t.power_mw ? to_string((*t.power_mw + 500) / 1000) + " W" : "N/A";
-                ui::Text("Power %s    Temperature %s    GPU load %s    SM %s", watts.c_str(),
+                ui::Text(uiText(UiKey::UiPowerSTemperatureSGPU), watts.c_str(),
                          reading(t.temperature_c, " C").c_str(), reading(t.utilization_pct, "%").c_str(),
                          reading(t.sm_mhz, " MHz").c_str());
             }
             if (t.vram_total_mib > 0) {
                 const float frac = clamp(float(t.vram_used_mib) / float(t.vram_total_mib), 0.f, 1.f);
-                ui::Text("VRAM: %lld / %lld MiB used  (%lld MiB free  |  KV cache: %lld MiB)",
+                ui::Text(uiText(UiKey::UiVRAMLldLldMiBUsed),
                          (long long)t.vram_used_mib, (long long)t.vram_total_mib,
                          (long long)t.vram_free_mib, (long long)t.kv_vram_mib);
                 const ImVec2 bp = ui::GetCursorScreenPos();
@@ -1152,19 +1665,19 @@ struct View : State {
                 ui::Dummy({bw, 12.f});
             }
             if (!t.kv_pool_line.empty())
-                ui::TextDisabled("KV Pool: %s", t.kv_pool_line.c_str());
+                ui::TextDisabled(uiText(UiKey::UiKVPoolS), t.kv_pool_line.c_str());
         } else if (monitorTab == 2) {
             // Requests table
             if (reqs.empty()) {
-                ui::TextDisabled("No completed requests yet in this session.");
+                ui::TextDisabled(uiText(UiKey::UiNoCompletedRequestsYetIn));
             } else if (ui::BeginTable("monReqs", 7, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
-                ui::TableSetupColumn("Time", ImGuiTableColumnFlags_WidthFixed, 68.f);
-                ui::TableSetupColumn("Mode", ImGuiTableColumnFlags_WidthFixed, 76.f);
-                ui::TableSetupColumn("Prompt");
-                ui::TableSetupColumn("Cache Hit");
-                ui::TableSetupColumn("Output");
-                ui::TableSetupColumn("Speed");
-                ui::TableSetupColumn("TTFT / Total");
+                ui::TableSetupColumn(uiText(UiKey::UiTime), ImGuiTableColumnFlags_WidthFixed, 68.f);
+                ui::TableSetupColumn(uiText(UiKey::UiMode), ImGuiTableColumnFlags_WidthFixed, 76.f);
+                ui::TableSetupColumn(uiText(UiKey::UiPrompt));
+                ui::TableSetupColumn(uiText(UiKey::UiCacheHit));
+                ui::TableSetupColumn(uiText(UiKey::UiOutput));
+                ui::TableSetupColumn(uiText(UiKey::UiSpeed));
+                ui::TableSetupColumn(uiText(UiKey::UiTTFTTotal));
                 ui::TableHeadersRow();
                 for (const auto &r : reqs) {
                     ui::TableNextRow();
@@ -1183,7 +1696,7 @@ struct View : State {
             // Logs
             ui::PushFont(mono);
             if (logs.empty()) {
-                ui::TextDisabled("No engine events logged yet.");
+                ui::TextDisabled(uiText(UiKey::UiNoEngineEventsLoggedYet));
             } else {
                 for (auto it = logs.rbegin(); it != logs.rend(); ++it)
                     ui::TextUnformatted(it->c_str());
@@ -1196,12 +1709,15 @@ struct View : State {
         dl = ui::GetWindowDrawList();
     }
     void draw() {
+        i18n::displayLanguage = uiLanguage;
         auto &io = ui::GetIO();
         W = io.DisplaySize.x;
         H = io.DisplaySize.y;
+        pollTranslationRelease();
         if (W < 100 || H < 100)
             return;
         pollTools();
+        pollLoads();
         if (showMonitor)
             llm.pollTelemetry();
         if (llm.busy && llm.poll(chats[chat].messages.back().content)) {
@@ -1242,6 +1758,29 @@ struct View : State {
             if (ui::IsKeyPressed(ImGuiKey_2, false))
                 ide = true;
         }
+        // UI-02: chat text selection shortcuts. Only when no widget is active
+        // and nothing captures the keyboard (composer / code editor / popups
+        // keep their own shortcuts), so Ctrl+A here never fights the draft.
+        if (ui::GetActiveID() == 0 && !io.WantCaptureKeyboard &&
+            !ui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+            const int n = int(chats[chat].messages.size());
+            if (n > 0 && io.KeyCtrl && !io.KeyShift && ui::IsKeyPressed(ImGuiKey_A, false)) {
+                selLo = 0;
+                selHi = n - 1;
+            }
+            const bool up = (io.KeyCtrl || io.KeyShift) && ui::IsKeyPressed(ImGuiKey_UpArrow, false);
+            const bool down = (io.KeyCtrl || io.KeyShift) && ui::IsKeyPressed(ImGuiKey_DownArrow, false);
+            if (n > 0 && (up || down)) {
+                if (selLo < 0 || selHi < selLo) {
+                    // No selection yet: start at the first / last message.
+                    if (up) selLo = selHi = 0;
+                    else selLo = selHi = n - 1;
+                } else if (up)
+                    selLo = max(0, selLo - 1);
+                else
+                    selHi = min(n - 1, selHi + 1);
+            }
+        }
         theme();
         ui::SetNextWindowPos({0, 0});
         ui::SetNextWindowSize({W, H});
@@ -1251,7 +1790,7 @@ struct View : State {
         dl = ui::GetWindowDrawList();
         const float activeMonH = showMonitor ? clamp(monitorH, 190.f, max(200.f, H * 0.52f)) : 0.f;
         bodyH = H - activeMonH;
-        left = sidebar ? clamp(W * .197f, 213.f, 286.f) : 0;
+        left = sidebar ? clamp(W * .197f, uiLanguage == i18n::Language::Hungarian ? 247.f : 213.f, 286.f) : 0;
         header();
         if (sidebar && left > 0) {
             rect(0, 54, left, bodyH - 84, panel);
@@ -1309,18 +1848,18 @@ struct View : State {
         rect(0, H - 30, W, 1, line);
         dl->AddCircleFilled({18, H - 15}, 4, llm.loaded ? green : muted);
         text(31, H - 24,
-             llm.busy     ? (llm.loaded ? "Generating" : "Loading model")
-             : llm.loaded ? "Model ready"
-                          : "Model idle",
+             llm.busy     ? (llm.loaded ? uiText(UiKey::UiGeneratingLabel) : uiText(UiKey::UiLoadingModelLabel))
+             : llm.loaded ? uiText(UiKey::UiModelReady)
+                          : uiText(UiKey::UiModelIdle),
              muted, caption);
         text(173, H - 24,
-             (agentMode ? "Agent (" + profile + ")" : string("Chat only")) + "   /   " + provider().name + " " + to_string(model().context / 1024) + "k",
+             (agentMode ? uiText(UiKey::UiAgentLabel) + profile + ")" : string(uiText(UiKey::UiChatOnly))) + "   /   " + provider().name + " " + to_string(model().context / 1024) + "k",
              muted, caption);
         string stats = "Vulkan";
         if (showMetrics && !llm.busy && llm.metrics.prompt_tokens) {
             auto &m = llm.metrics;
-            stats = to_string(m.prompt_tokens) + " tokens     " +
-                    to_string(100 * m.reused_prompt_tokens / m.prompt_tokens) + "% cached";
+            stats = to_string(m.prompt_tokens) + uiText(UiKey::UiTokens) +
+                    to_string(100 * m.reused_prompt_tokens / m.prompt_tokens) + uiText(UiKey::UiCached);
             if (m.tokens_per_sec)
                 stats += "     " + to_string(int(*m.tokens_per_sec)) + " tok/s";
             if (m.ttft_first_visible_ms)
@@ -1330,12 +1869,12 @@ struct View : State {
         }
         if (ide && !docs.empty()) {
             auto cursor = docs[active]->editor.GetCursorPosition();
-            stats = "Ln " + to_string(cursor.mLine + 1) + ", Col " + to_string(cursor.mColumn + 1) +
+            stats = uiText(UiKey::UiLn) + to_string(cursor.mLine + 1) + uiText(UiKey::UiCol) + to_string(cursor.mColumn + 1) +
                     "     UTF-8     " + stats;
         }
         text(W - width(caption, stats) - 44, H - 24, stats, muted, caption);
         if (hit("toggleMonitor", W - 34, H - 27, 26, 24,
-                showMonitor ? "Hide Basalt monitor" : "Show Basalt monitor")) {
+                showMonitor ? uiText(UiKey::UiHideBasaltMonitor) : uiText(UiKey::UiShowBasaltMonitor))) {
             showMonitor = !showMonitor;
             if (showMonitor)
                 llm.pollTelemetry(true);

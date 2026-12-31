@@ -28,7 +28,7 @@ void View::archiveRows(const fs::path &archive, const wstring &parent, int level
     auto tree = tools.archives.find(archive);
     float x = min(left - 66, 21.f + 14.f * level);
     if (tree == tools.archives.end() || !tree->second.error.empty()) {
-        const auto info = tree == tools.archives.end() ? string("Reading archive...") : tree->second.error;
+        const auto info = tree == tools.archives.end() ? string(uiText(UiKey::UiReadingArchive)) : i18n::diagnostic(tree->second.error);
         float y = 158.f + row++ * 29 - ui::GetScrollY();
         text(x, y + 5, info, muted, caption, left - x - 18);
         if (hit("archiveError" + utf(archive), x, y, left - x - 16, 26, info.c_str(), false))
@@ -105,7 +105,7 @@ void View::pollTools() {
         }
     }
     if (!tools.notice.empty()) {
-        MessageBoxW(win, fromUtf(tools.notice).c_str(), L"Archive preview", MB_ICONINFORMATION);
+        MessageBoxW(win, fromUtf(i18n::diagnostic(tools.notice)).c_str(), fromUtf(uiText(UiKey::UiArchivePreview)).c_str(), MB_ICONINFORMATION);
         tools.notice.clear();
     }
     if (ready(tools.job)) {
@@ -134,7 +134,7 @@ void View::showGit() {
 }
 void View::gitPanel() {
     using local::Task;
-    constexpr auto popup = "Source control###gitPanel";
+    const auto popup = uiText(UiKey::UiSourceControlGitPanel);
     if (tools.gitOpen) {
         ui::OpenPopup(popup);
         tools.gitOpen = false;
@@ -154,24 +154,24 @@ void View::gitPanel() {
         bool busy = tools.job.valid();
         ui::AlignTextToFramePadding();
         ui::TextColored(ui::ColorConvertU32ToFloat4(accent), "%s",
-                        tools.external ? "External Git" : "Internal Git");
+                        tools.external ? uiText(UiKey::UiExternalGit) : uiText(UiKey::UiInternalGit));
         ui::SameLine();
-        if (ui::Button("Refresh") && !busy)
+        if (ui::Button(uiText(UiKey::UiRefresh)) && !busy)
             tools.start(root, Task::Refresh);
         ui::SameLine();
         if (busy)
-            ui::TextDisabled("Working...");
+            ui::TextDisabled(uiText(UiKey::UiWorking));
         else
             ui::TextUnformatted(r.repo.branch.c_str());
         if (!r.error.empty())
-            ui::TextWrapped("%s", r.error.c_str());
+            ui::TextWrapped("%s", i18n::diagnostic(r.error).c_str());
         else if (!busy && !r.repo.writable)
-            ui::TextDisabled("Read-only: linked worktree or protected Git metadata.");
+            ui::TextDisabled(uiText(UiKey::UiReadOnlyLinkedWorktreeOr));
         ui::Separator();
         const float h = max(140.f, ui::GetContentRegionAvail().y - 76);
         ui::BeginChild("changes", {315, h}, ImGuiChildFlags_Borders);
         if (!busy && r.error.empty() && r.repo.changes.empty())
-            ui::TextDisabled("No local changes");
+            ui::TextDisabled(uiText(UiKey::UiNoLocalChanges));
         bool staged = false;
         for (int group = 0; group < 2; ++group) {
             bool headingShown = false;
@@ -182,7 +182,7 @@ void View::gitPanel() {
                 if (group)
                     staged = true;
                 if (!headingShown) {
-                    ui::SeparatorText(group ? "Staged" : "Changes");
+                    ui::SeparatorText(group ? uiText(UiKey::UiStaged) : uiText(UiKey::UiChanges));
                     headingShown = true;
                 }
                 string key = to_string(group) + change.path;
@@ -191,7 +191,7 @@ void View::gitPanel() {
                 if (ui::SmallButton(group ? "-" : "+"))
                     tools.start(root, group ? Task::Unstage : Task::Stage, change.path);
                 if (ui::IsItemHovered())
-                    ui::SetTooltip("%s", group ? "Unstage" : "Stage");
+                    ui::SetTooltip("%s", group ? uiText(UiKey::UiUnstage) : uiText(UiKey::UiStage));
                 ui::EndDisabled();
                 ui::SameLine();
                 auto label = string(1, status) + "   " + change.path;
@@ -211,13 +211,13 @@ void View::gitPanel() {
         ui::SameLine();
         ui::BeginChild("diff", {0, h}, ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
         bool showLog = tools.selected.empty();
-        ui::SeparatorText(showLog ? "Recent commits" : "Diff");
-        if (!showLog && ui::SmallButton("Show history"))
+        ui::SeparatorText(showLog ? uiText(UiKey::UiRecentCommits) : uiText(UiKey::UiDiff));
+        if (!showLog && ui::SmallButton(uiText(UiKey::UiShowHistory)))
             tools.selected.clear();
         ui::PushFont(mono);
         auto &data = showLog ? r.repo.log : r.detail;
         if (!busy && data.empty())
-            ui::TextDisabled("No preview available.");
+            ui::TextDisabled(uiText(UiKey::UiNoPreviewAvailable));
         istringstream input(data);
         string s;
         while (getline(input, s)) {
@@ -233,16 +233,16 @@ void View::gitPanel() {
         ui::PopFont();
         ui::EndChild();
         ui::SetNextItemWidth(-170);
-        ui::InputTextWithHint("##commitMessage", "Commit message", &tools.commitMessage);
+        ui::InputTextWithHint("##commitMessage", uiText(UiKey::UiCommitMessage), &tools.commitMessage);
         ui::SameLine();
         ui::BeginDisabled(!staged || !r.repo.writable || busy || llm.busy || tools.commitMessage.empty());
-        if (ui::Button("Commit staged", {-1, 29})) {
-            if (MessageBoxW(win, L"Create a local commit from all staged changes?", L"Source control",
+        if (ui::Button(uiText(UiKey::UiCommitStaged), {-1, 29})) {
+            if (MessageBoxW(win, fromUtf(uiText(UiKey::UiCreateALocalCommitFrom)).c_str(), fromUtf(uiText(UiKey::UiSourceControl)).c_str(),
                             MB_YESNO | MB_DEFBUTTON2) == IDYES)
                 tools.start(root, Task::Commit, tools.commitMessage);
         }
         ui::EndDisabled();
-        ui::TextDisabled("Switch engine in Settings > IDE. Changes on disk only.");
+        ui::TextDisabled(uiText(UiKey::UiSwitchEngineInSettingsIDE));
         if (ui::IsKeyPressed(ImGuiKey_Escape) || llm.hasApprovalPending())
             ui::CloseCurrentPopup();
         ui::EndPopup();

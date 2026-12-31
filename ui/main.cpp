@@ -98,7 +98,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
         }
         if (msg.message == WM_QUIT)
             break;
-        if (!IsIconic(hwnd)) {
+        if (IsIconic(hwnd)) app.pollTranslationRelease();
+        else {
             imgui_window::begin_frame(hwnd);
             app.draw();
             imgui_window::present();
@@ -109,6 +110,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
                                                  : 32,
                                   QS_ALLINPUT);
     }
+    app.finishTranslations();
     app.chatMarkdown.clear();
     app.artifact.clear();
     Artifact::releaseCache();

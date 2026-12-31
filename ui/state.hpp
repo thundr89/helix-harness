@@ -3,6 +3,7 @@
 #include <helix/skills.hpp>
 #include <helix/guardrails.hpp>
 #include "preferences.hpp"
+#include "history.hpp"
 #include <TextEditor.h>
 #include <condition_variable>
 #include <chrono>
@@ -10,14 +11,20 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <memory>
+#include <cstring>
 #include <thread>
 #include <algorithm>
 #include <sstream>
 #include <commdlg.h>
 #include <shlobj.h>
 #include "workspace.hpp"
+#include "image_store.hpp"
 namespace fs = std::filesystem;
 using namespace helix;
+using UiKey = helix::i18n::Key;
+inline const char *uiText(UiKey key) { return helix::i18n::label(key); }
 using namespace std;
 inline fs::path fromUtf(const string &s) {
     return fs::path(u8string(reinterpret_cast<const char8_t *>(s.data()), s.size()));
@@ -31,15 +38,83 @@ inline string readFile(const fs::path &p) {
     return {istreambuf_iterator<char>(in), {}};
 }
 inline string shortName(const fs::path &p) { return utf(p.has_filename() ? p.filename() : p); }
+// IDE-02 size tiers. Up to IDE_EDIT_MAX bytes open in the full TextEditor
+// (its undo buffer is diff-based, so even 8 MiB stays memory-sane). Files
+// above IDE_VIEW_MAX are rejected outright. A file with any line longer than
+// IDE_LONG_LINE_MAX gets the paged read-only viewer regardless of total size,
+// because TextEditor's per-frame cost is O(line length) per visible line.
+// Highlighting is capped at IDE_HL_MAX because Colorize() scans the whole
+// file on every edit.
+inline constexpr uint64_t IDE_EDIT_MAX = 8ull * 1024 * 1024;
+inline constexpr uint64_t IDE_VIEW_MAX = 256ull * 1024 * 1024;
+inline constexpr int IDE_LONG_LINE_MAX = 16 * 1024;
+inline constexpr uint64_t IDE_HL_MAX = 2ull * 1024 * 1024;
+inline constexpr size_t IDE_MAX_LINES = 20000000;
+// IDE-03: image tabs reuse the Artifact decoder's limits — 32 MiB files,
+// the WIC format whitelist and a 16 M-pixel budget per open/reload. The
+// texture cache itself is bounded and LRU-evicted inside imgstore.
+inline constexpr uint64_t IDE_IMAGE_MAX = 32ull * 1024 * 1024;
+inline constexpr size_t IDE_IMAGE_PIXELS = 16 * 1024 * 1024;
+// The image formats the shared WIC decoder supports (same list as Artifact
+// previews). Extension comparison is case-insensitive.
+inline bool isImageFile(const fs::path &p) {
+    auto ext = p.extension().wstring();
+    CharLowerBuffW(ext.data(), DWORD(ext.size()));
+    return ext == L".png" || ext == L".jpg" || ext == L".jpeg" || ext == L".bmp" || ext == L".gif";
+}
+// Strict UTF-8 validation (rejects overlongs, surrogates, > U+10FFFF and
+// stray continuation bytes), matching MultiByteToWideChar(CP_UTF8,
+// MB_ERR_INVALID_CHARS) without building a wide buffer per chunk.
+inline bool validUtf8(const char *data, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        unsigned char b = (unsigned char)data[i];
+        if (b < 0x80) {
+            ++i;
+            continue;
+        }
+        int need;
+        unsigned char lo = 0x80, hi = 0xBF;
+        if ((b & 0xE0) == 0xC0) need = 1;
+        else if ((b & 0xF0) == 0xE0) need = 2;
+        else if ((b & 0xF8) == 0xF0) need = 3;
+        else return false;
+        if (b == 0xC0 || b == 0xC1) return false; // overlong 2-byte form
+        if (b == 0xE0) lo = 0xA0;                 // overlong 3-byte form
+        if (b == 0xED) hi = 0x9F;                 // UTF-16 surrogates
+        if (b == 0xF0) lo = 0x90;                 // overlong 4-byte form
+        if (b == 0xF4) hi = 0x8F;                 // above U+10FFFF
+        if (i + (size_t)need >= len) return false; // truncated at EOF
+        for (int k = 1; k <= need; ++k) {
+            unsigned char c = (unsigned char)data[i + k];
+            if (c < 0x80 || c > 0xBF) return false;
+            if (k == 1 && (c < lo || c > hi)) return false;
+        }
+        i += (size_t)need + 1;
+    }
+    return true;
+}
 inline fs::path pick(HWND window, const wchar_t *filter = nullptr) {
     wchar_t name[32768] = {};
     OPENFILENAMEW dialog{sizeof(OPENFILENAMEW)};
     dialog.hwndOwner = window;
     dialog.lpstrFile = name;
     dialog.nMaxFile = 32768;
-    dialog.lpstrFilter =
+    const wchar_t *filters =
         filter ? filter
-              : L"Text files\0*.cpp;*.hpp;*.c;*.h;*.md;*.txt;*.json;*.py;*.glsl;*.gsc\0Archives\0*.7z;*.zip;*.rar;*.tar;*.gz;*.xz;*.bz2;*.zst;*.cab;*.iso;*.jar;*.apk;*.nupkg\0All files\0*.*\0";
+              : L"Text files\0*.cpp;*.hpp;*.c;*.h;*.md;*.txt;*.json;*.py;*.glsl;*.gsc\0Images\0*.png;*.jpg;*.jpeg;*.bmp;*.gif\0Archives\0*.7z;*.zip;*.rar;*.tar;*.gz;*.xz;*.bz2;*.zst;*.cab;*.iso;*.jar;*.apk;*.nupkg\0All files\0*.*\0";
+    // Win32 filters are pairs of NUL-terminated display names and patterns.
+    std::wstring localized;
+    while (*filters) {
+        const auto filterName = utf(filters);
+        localized.append(fromUtf(i18n::message(filterName.c_str())).native());
+        localized.push_back(L'\0');
+        filters += wcslen(filters) + 1;
+        localized.append(filters);
+        localized.push_back(L'\0');
+        filters += wcslen(filters) + 1;
+    }
+    dialog.lpstrFilter = localized.c_str();
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
     return GetOpenFileNameW(&dialog) ? fs::path(name) : fs::path{};
 }
@@ -49,7 +124,21 @@ struct Document {
     TextEditor editor;
     fs::path workspaceRoot;
     bool dirty = false, archived = false;
-    Document(fs::path p, string bytes) : path(p), original(bytes) {
+    // IDE-02: paged read-only mode for very large files. lineStarts indexes
+    // into original (BOM included); maxLine is the longest display line in
+    // characters. The TextEditor is left empty; the paged viewer draws the
+    // visible lines itself and never writes, so CRLF and BOM survive.
+    bool paged = false;
+    vector<int> lineStarts;
+    int maxLine = 0;
+    // IDE-03: image documents. The editor stays unused; img carries the
+    // decoded texture (or the decode error) and zoom is the viewer zoom
+    // (0 = fit to the viewport). Text edits and saving do not apply.
+    bool image = false;
+    imgstore::Image img;
+    float zoom = 0;
+    Document(fs::path p, string bytes, bool pagedMode = false, vector<int> starts = {}, int longest = 0)
+        : path(p), original(bytes), paged(pagedMode), lineStarts(move(starts)), maxLine(longest) {
         if (bytes.starts_with("\xef\xbb\xbf"))
             bytes.erase(0, 3);
         editor.SetShowWhitespaces(false);
@@ -61,10 +150,13 @@ struct Document {
             plain.mName = "Text";
             editor.SetLanguageDefinition(plain);
         }
-        editor.SetText(bytes);
+        if (pagedMode)
+            editor.SetReadOnly(true);
+        else
+            editor.SetText(bytes);
     }
     void reloadIfClean() {
-        if (archived || dirty || !fs::exists(path))
+        if (archived || dirty || paged || image || !fs::exists(path))
             return;
         auto bytes = readFile(path);
         if (bytes == original)
@@ -91,11 +183,11 @@ struct Document {
             return true;
         if (archived) return false;
         if (!guardrails::writable(workspaceRoot, path)) {
-            MessageBoxW(win, L"This file is read-only.", L"Guardrails", MB_ICONWARNING);
+            MessageBoxW(win, fromUtf(uiText(UiKey::UiThisFileIsReadOnly)).c_str(), fromUtf(uiText(UiKey::Guardrails)).c_str(), MB_ICONWARNING);
             return false;
         }
         if (!fs::exists(path) || readFile(path) != original) {
-            MessageBoxW(win, L"The file changed on disk. Save cancelled to protect external edits.", L"Helix",
+            MessageBoxW(win, fromUtf(uiText(UiKey::UiTheFileChangedOnDisk)).c_str(), L"Helix",
                         MB_ICONWARNING);
             return false;
         }
@@ -116,7 +208,7 @@ struct Document {
                 DeleteFileW(tmp.c_str());
         }
         if (!ok) {
-            MessageBoxW(win, L"Could not save this file.", L"Helix", MB_ICONERROR);
+            MessageBoxW(win, fromUtf(uiText(UiKey::UiCouldNotSaveThisFile)).c_str(), L"Helix", MB_ICONERROR);
             return false;
         }
         original = bytes;
@@ -126,13 +218,110 @@ struct Document {
     bool confirm(HWND win) {
         if (!dirty)
             return true;
-        int answer = MessageBoxW(win, (L"Save changes to " + path.filename().wstring() + L"?").c_str(),
+        int answer = MessageBoxW(win, fromUtf(i18n::format(i18n::displayLanguage, UiKey::SaveFileQuestion, utf(path.filename()))).c_str(),
                                  L"Helix", MB_YESNOCANCEL | MB_ICONQUESTION);
         return answer == IDNO || (answer == IDYES && save(win));
     }
 };
-struct Chat {
-    vector<Message> messages;
+// IDE-02: open() spawns a worker that reads, validates and indexes the file
+// off the UI thread; pollLoads() collects the result. The cancel flag is
+// shared_ptr-owned so retiring a load can never dangle the worker's
+// reference to it.
+struct LoadOutcome {
+    bool cancelled = false; // user hit Cancel; show nothing
+    string error;           // rejection reason; shown when non-empty
+    unique_ptr<Document> doc;
+};
+struct PendingLoad {
+    fs::path path;
+    shared_ptr<atomic_bool> cancel;
+    future<LoadOutcome> done;
+};
+// Reads a file in 1 MiB chunks, rejecting binaries early, validating UTF-8
+// and building a line-start index for the paged viewer. Cancel is checked
+// between chunks and throughout the index scan.
+inline LoadOutcome loadFile(fs::path path, atomic_bool &cancel) {
+    LoadOutcome out;
+    error_code ec;
+    auto size = fs::file_size(path, ec);
+    if (ec) {
+        out.error = "Could not read " + shortName(path) + ": " + ec.message();
+        return out;
+    }
+    if (size == 0) {
+        out.doc = make_unique<Document>(path, string{});
+        return out;
+    }
+    if (size > IDE_VIEW_MAX) {
+        out.error = shortName(path) + " is over the 256 MiB open limit.";
+        return out;
+    }
+    string bytes;
+    bytes.resize(size_t(size));
+    {
+        ifstream in(path, ios::binary);
+        if (!in) {
+            out.error = "Could not open " + shortName(path) + ".";
+            return out;
+        }
+        size_t done = 0;
+        constexpr size_t chunk = 1ull << 20;
+        while (done < size_t(size)) {
+            if (cancel.load()) {
+                out.cancelled = true;
+                return out;
+            }
+            auto take = min(chunk, size_t(size) - done);
+            in.read(bytes.data() + done, streamsize(take));
+            if (!in) {
+                out.error = "Could not read " + shortName(path) + ".";
+                return out;
+            }
+            if (memchr(bytes.data() + done, '\0', take)) {
+                out.error = shortName(path) + " is binary, not text.";
+                return out;
+            }
+            done += take;
+        }
+    }
+    if (!validUtf8(bytes.data(), bytes.size())) {
+        out.error = shortName(path) + " is not valid UTF-8.";
+        return out;
+    }
+    // Line-start index (offsets into bytes, BOM included) plus the longest
+    // display line; display length excludes a trailing CR of a CRLF pair.
+    vector<int> starts;
+    int maxLine = 0;
+    size_t lineStart = 0;
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        if (bytes[i] != '\n')
+            continue;
+        auto len = i - lineStart;
+        if (len && bytes[i - 1] == '\r')
+            --len;
+        maxLine = max(maxLine, int(len));
+        if (starts.size() >= IDE_MAX_LINES) {
+            out.error = shortName(path) + " has too many lines to page.";
+            return out;
+        }
+        starts.push_back(int(i + 1));
+        lineStart = i + 1;
+        if ((starts.size() & 0x3FFFF) == 0 && cancel.load()) {
+            out.cancelled = true;
+            return out;
+        }
+    }
+    {
+        auto len = bytes.size() - lineStart;
+        if (len && bytes.back() == '\r')
+            --len;
+        maxLine = max(maxLine, int(len));
+    }
+    bool paged = size > IDE_EDIT_MAX || maxLine > IDE_LONG_LINE_MAX;
+    out.doc = make_unique<Document>(path, move(bytes), paged, move(starts), maxLine);
+    return out;
+}
+struct Chat : helix::history::Conversation {
     string draft, attachment, filename;
     vector<ImageInput> pendingImages;
 };
@@ -149,6 +338,11 @@ struct Runtime {
     RequestId id = 0;
     RequestMetrics metrics{};
     Preferences request;
+    helix::history::Recorder recording;
+    string outcome;
+    void recordInput(const vector<Message> &messages, const vector<ToolSchema> &tools, const SamplingParams &params) {
+        recording.capture(messages,tools,params,request.provider().configuration(request.model()),request.provider().id);
+    }
     fs::path workspace;
     string activeProfile = "HELIX-Engine";
 
@@ -289,7 +483,7 @@ struct Runtime {
     void setProfile(const string &name) {
         activeProfile = name;
         if (!busy && agent)
-            agent->set_profile(get_builtin_profile(name));
+            agent->set_profile(request.resolveProfile(name));
     }
 
     void cancel() {
@@ -335,7 +529,7 @@ struct Runtime {
             }
             workspace = ws;
             activeProfile = profileName;
-            agent = make_unique<AgentCore>(*engine, ws, get_builtin_profile(profileName));
+            agent = make_unique<AgentCore>(*engine, ws, request.resolveProfile(profileName));
             vision = engine->get_capabilities().supports_vision;
             loaded = true;
             pushLog(vision ? "Input: text and images." : "Input: text only.");
@@ -344,7 +538,7 @@ struct Runtime {
         } else if (!agent || workspace != ws) {
             workspace = ws;
             activeProfile = profileName;
-            agent = make_unique<AgentCore>(*engine, ws, get_builtin_profile(profileName));
+            agent = make_unique<AgentCore>(*engine, ws, request.resolveProfile(profileName));
         }
     }
 
@@ -357,6 +551,7 @@ struct Runtime {
         stop = false;
         filesChanged = false;
         pending.clear();
+        outcome.clear();
         error.clear();
         metrics = {};
         ++id;
@@ -377,11 +572,16 @@ struct Runtime {
                     budget.max_wall_seconds = request.timeout;
 
                     AgentCallbacks cb;
+                    cb.on_context = [this](const auto &messages,const auto &tools,const auto &params) {
+                        recordInput(messages,tools,params);
+                    };
+                    cb.on_retry = [this](const string &partial) { recording.event("attempt",partial,"retry"); };
                     cb.on_content_delta = [this](const string &s) {
                         lock_guard lock(gate);
                         pending += s;
                     };
                     cb.on_tool_call = [this](const ParsedToolCall &tc) {
+                        recording.event("tool_call",tc.arguments_json,"requested",tc.name,tc.call_id);
                         pushLog("tool_call: " + tc.name + " " + tc.arguments_json);
                         lock_guard lock(gate);
                         pending += "\n> " + tc.name + " " + tc.arguments_json + "\n";
@@ -389,6 +589,8 @@ struct Runtime {
                     cb.on_tool_result = [this](const ParsedToolCall &tc, const ToolOutput &out) {
                         if ((tc.name == "edit_block" || tc.name == "download_file") && out.ok)
                             filesChanged = true;
+                        recording.event("tool",out.content,out.ok ? (out.truncated ? "truncated" : "complete") : "error",
+                                        tc.name,tc.call_id);
                         pushLog("tool_result: " + tc.name + (out.ok ? " ok " : " err ") +
                                 to_string(out.content.size()) + "B");
                         lock_guard lock(gate);
@@ -398,7 +600,7 @@ struct Runtime {
                         if (tc.name == "web_search" && out.ok)
                             pending += out.content.substr(0, out.content.find('\n')) + "\n";
                         if (!out.ok || tc.name == "run_cmd" || tc.name == "helix_action")
-                            pending += "~~~\n" + out.content + "\n~~~\n";
+                            pending += "~~~\n" + (out.ok ? out.content : i18n::toolError(request.uiLanguage, out.content)) + "\n~~~\n";
                     };
                     cb.on_loop_detected = [this](const string &reason) {
                         pushLog("loop_guard: " + reason);
@@ -425,6 +627,9 @@ struct Runtime {
 
                     agent->prefer_powershell(request.powershell);
                     auto res = agent->run_user_turn(userPrompt, sp, budget, cb, move(userImages));
+                    outcome = res.stop_reason;
+                    if (!res.final_text.empty())
+                        recording.event("completion",res.final_text,res.stop_reason);
                     if (request.powershell && !agent->using_powershell())
                         pushLog("PowerShell unavailable. Using cmd.exe.");
                     if (res.thinking_fallback)
@@ -453,6 +658,7 @@ struct Runtime {
         stop = false;
         filesChanged = false;
         pending.clear();
+        outcome.clear();
         error.clear();
         metrics = {};
         ++id;
@@ -493,11 +699,14 @@ struct Runtime {
                                 error = e.error_message;
                             return !stop;
                     };
+                    recordInput(input,{},p);
                     auto r = engine->generate_stream(id, input, {}, p, stream, &metrics);
                     if (r.ok && !stop && !visible && p.enable_thinking && error.empty() &&
                         (finish == "thinking_cap" || (finish == "length" && metrics.reasoning_tokens))) {
                         pushLog("Thinking limit reached. Retrying without thinking.");
                         p.enable_thinking = false;
+                        recording.event("attempt","","retry");
+                        recordInput(input,{},p);
                         r = engine->generate_stream(id, input, {}, p, stream, &metrics);
                     }
                     if (!r.ok)
@@ -526,11 +735,11 @@ struct Runtime {
         if (end) {
             busy = false;
             if (stop)
-                output += "\n[Stopped]";
+                output += uiText(UiKey::UiNStopped);
             else if (!error.empty())
-                output += "\n" + error;
+                output += "\n" + i18n::diagnostic(error);
             else if (output.empty())
-                output = "No visible output. Try turning off thinking.";
+                output = uiText(UiKey::UiNoVisibleOutputTryTurning);
         }
         return end;
     }
@@ -538,12 +747,64 @@ struct Runtime {
 struct State : Preferences {
     HWND win{};
     fs::path root, storage, home, historyStorage;
+    helix::history::Store histories;
+    bool historyReady = false;
+    void historyError(const exception &e) {
+        MessageBoxW(win, fromUtf(string(tr(TextKey::HistoryError)) + "\n" + e.what()).c_str(), L"Helix", MB_ICONERROR);
+    }
     vector<unique_ptr<Document>> docs;
     int active = 0, chat = 0;
     vector<Chat> chats{Chat{}};
     Runtime llm;
     bool ide = false, preview = false;
     string search;
+    // IDE-02: in-flight file reads. open() retires the previous load before
+    // starting a new one, so loading holds at most one entry; retired
+    // futures wait in drain until their worker exits (destroying a
+    // non-ready std::future would block).
+    vector<PendingLoad> loading;
+    vector<future<LoadOutcome>> drain;
+    ~State() {
+        // Never destroy a pending future before its worker exits: signal
+        // every in-flight read, then wait for it to retire. The cancel
+        // flags keep the worker's exits prompt.
+        for (auto &p : loading) {
+            p.cancel->store(true);
+            if (p.done.valid())
+                p.done.wait();
+        }
+        for (auto &f : drain)
+            if (f.valid())
+                f.wait();
+    }
+    void pollLoads() {
+        auto ready = [](auto &f) { return f.valid() && f.wait_for(chrono::seconds(0)) == future_status::ready; };
+        for (auto it = loading.begin(); it != loading.end();) {
+            if (!ready(it->done)) {
+                ++it;
+                continue;
+            }
+            auto outcome = it->done.get();
+            if (outcome.cancelled)
+                it = loading.erase(it);
+            else if (!outcome.error.empty()) {
+                MessageBoxW(win, fromUtf(i18n::diagnostic(outcome.error)).c_str(), L"Helix", MB_ICONWARNING);
+                it = loading.erase(it);
+            } else {
+                docs.push_back(move(outcome.doc));
+                docs.back()->workspaceRoot = root;
+                docs.back()->editor.SetReadOnly(!guardrails::writable(root, docs.back()->path) || docs.back()->paged);
+                active = int(docs.size()) - 1;
+                ide = true;
+                it = loading.erase(it);
+            }
+        }
+        for (auto it = drain.begin(); it != drain.end();)
+            if (ready(*it))
+                it = drain.erase(it);
+            else
+                ++it;
+    }
     void init(HWND hwnd, bool test) {
         win = hwnd;
         preview = test;
@@ -588,24 +849,17 @@ struct State : Preferences {
         ide = false;
     }
     void loadHistory() {
-            ifstream h(historyStorage / "history", ios::binary);
-            size_t n = 0;
-            while (h >> n && n > 0 && n <= 2000) {
+        historyReady = false;
+        try {
+            histories.open(historyStorage);
+            auto stored = histories.load();
+            for (auto &row : stored) {
                 Chat c;
-                for (size_t i = 0; i < n; ++i) {
-                    size_t bytes = 0;
-                    if (!(h >> bytes) || bytes > 4000000)
-                        break;
-                    h.get();
-                    string s(bytes, 0);
-                    if (!h.read(s.data(), bytes))
-                        break;
-                    c.messages.push_back({i % 2 ? Role::Assistant : Role::User, s});
-                }
-                if (c.messages.size() != n || n % 2)
-                    break;
+                static_cast<helix::history::Conversation &>(c) = move(row);
                 chats.push_back(move(c));
             }
+            historyReady = true;
+        } catch (const exception &e) { historyError(e); }
     }
     bool saveSettings(const Preferences &settings) {
         if (preview)
@@ -622,58 +876,58 @@ struct State : Preferences {
     bool persist() {
         if (preview)
             return true;
-        if (!saveSettings())
-            return false;
-        ofstream h(historyStorage / "history.tmp", ios::binary);
-        for (auto &c : chats)
-            if (!c.messages.empty()) {
-                h << c.messages.size() << '\n';
-                for (auto &m : c.messages)
-                    h << m.content.size() << '\n' << m.content << '\n';
+        try {
+            if (historyReady && !llm.busy) {
+                for (auto &c : chats) {
+                    if (!c.pending) continue;
+                    const string status = llm.stop ? "cancelled" : !llm.error.empty() ? "error" :
+                        llm.outcome.empty() || llm.outcome=="done" ? "complete" : llm.outcome;
+                    histories.finish(c,status);
+                }
+                histories.index(chats);
             }
-        h.close();
-        return h && MoveFileExW((historyStorage / "history.tmp").c_str(),
-                                (historyStorage / "history").c_str(), MOVEFILE_REPLACE_EXISTING);
+        } catch (const exception &e) { historyError(e); return false; }
+        return saveSettings();
     }
     bool switchWorkspace(fs::path folder, bool create) {
         if (llm.busy || folder.empty())
             return false;
         auto fail = [&](const wchar_t *message) {
-            MessageBoxW(win, message, L"Helix workspace", MB_ICONWARNING);
+            MessageBoxW(win, message, fromUtf(uiText(UiKey::UiHelixWorkspace)).c_str(), MB_ICONWARNING);
             return false;
         };
         error_code ec;
         if (!folder.is_absolute())
-            return fail(L"Choose an absolute folder path.");
+            return fail(fromUtf(uiText(UiKey::UiChooseAnAbsoluteFolderPath)).c_str());
         if (create && !guardrails::writable(folder, folder))
-            return fail(L"Guardrails: the selected location is read-only.");
+            return fail(fromUtf(uiText(UiKey::UiGuardrailsTheSelectedLocationIs)).c_str());
         if (!create) {
             folder = fs::canonical(folder, ec);
             if (ec || !fs::is_directory(folder, ec))
-                return fail(L"Select an existing folder.");
+                return fail(fromUtf(uiText(UiKey::UiSelectAnExistingFolder)).c_str());
             if (fs::equivalent(folder, root, ec))
                 return true;
         } else if (fs::exists(folder, ec)) {
-            return fail(L"This name is taken. Choose a new name or use Open workspace.");
+            return fail(fromUtf(uiText(UiKey::UiThisNameIsTakenChoose)).c_str());
         }
         for (auto &doc : docs)
             if (!doc->confirm(win))
                 return false;
         if (any_of(chats.begin(), chats.end(),
                    [](const Chat &c) { return !c.draft.empty() || !c.filename.empty(); }) &&
-            MessageBoxW(win, L"Discard unsent drafts and attachments when switching workspace?", L"Helix",
+            MessageBoxW(win, fromUtf(uiText(UiKey::UiDiscardUnsentDraftsAndAttachments)).c_str(), L"Helix",
                         MB_OKCANCEL | MB_DEFBUTTON2) != IDOK)
             return false;
         if (!persist())
-            return fail(L"Could not save this workspace. Switching cancelled.");
+            return fail(fromUtf(uiText(UiKey::UiCouldNotSaveThisWorkspace)).c_str());
         if (create && !fs::create_directory(folder, ec))
-            return fail(L"Could not create the folder. Check the name and write permissions.");
+            return fail(fromUtf(uiText(UiKey::UiCouldNotCreateTheFolder)).c_str());
         fs::directory_iterator check(folder, ec);
         if (ec)
-            return fail(L"Cannot read the selected folder.");
+            return fail(fromUtf(uiText(UiKey::UiCannotReadTheSelectedFolder)).c_str());
         auto dir = preview ? fs::path{} : workspace::historyDir(storage, home, folder);
         if (!preview && dir.empty())
-            return fail(L"Cannot open the local workspace history.");
+            return fail(fromUtf(uiText(UiKey::UiCannotOpenTheLocalWorkspace)).c_str());
 
         llm.resetSession();
         llm.agent.reset();
@@ -687,7 +941,7 @@ struct State : Preferences {
         active = chat = 0;
         if (!preview) loadHistory();
         if (!saveSettings())
-            MessageBoxW(win, L"Could not remember the selected workspace.", L"Helix", MB_ICONWARNING);
+            MessageBoxW(win, fromUtf(uiText(UiKey::UiCouldNotRememberTheSelected)).c_str(), L"Helix", MB_ICONWARNING);
         return true;
     }
     void reloadCleanDocs() {
@@ -703,28 +957,60 @@ struct State : Preferences {
                 ide = true;
                 return;
             }
+        for (auto &p : loading)
+            if (p.path == path)
+                return; // already being read
+        if (isImageFile(path)) {
+            // IDE-03: images decode on the UI thread (texture uploads are
+            // UI-only) through the Artifact decoder/cache. Failures still
+            // open a tab — it shows the error and a Reload button instead
+            // of a modal, matching the Artifact preview's behaviour.
+            imgstore::Image img;
+            size_t budget = IDE_IMAGE_PIXELS;
+            error_code ec;
+            if (!fs::is_regular_file(path, ec))
+                img.error = "Missing image file.";
+            else if (fs::file_size(path, ec) > IDE_IMAGE_MAX)
+                img.error = shortName(path) + " is over the 32 MiB image limit.";
+            else
+                imgstore::decode(path, img, budget);
+            docs.push_back(make_unique<Document>(path, string{}));
+            docs.back()->image = true;
+            docs.back()->img = move(img);
+            docs.back()->workspaceRoot = root;
+            active = int(docs.size()) - 1;
+            ide = true;
+            return;
+        }
         error_code ec;
         auto size = fs::file_size(path, ec);
-        if (!ec && size <= 1024 * 1024) {
-            auto bytes = readFile(path);
-            if (bytes.size() == size && bytes.find('\0') == string::npos &&
-                (bytes.empty() || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
-                                                      int(bytes.size()), nullptr, 0))) {
-                docs.push_back(make_unique<Document>(path, bytes));
-                docs.back()->workspaceRoot = root;
-                docs.back()->editor.SetReadOnly(!guardrails::writable(root, path));
-                active = int(docs.size()) - 1;
-                ide = true;
-                return;
-            }
+        if (ec || !fs::is_regular_file(path, ec)) {
+            MessageBoxW(win, fromUtf(uiText(UiKey::UiHelixCanTOpenThat)).c_str(), L"Helix", MB_ICONWARNING);
+            return;
         }
-        MessageBoxW(win, L"Open a UTF-8 text file up to 1 MiB.", L"Helix", MB_ICONINFORMATION);
+        if (size > IDE_VIEW_MAX) {
+            MessageBoxW(win, fromUtf(uiText(UiKey::UiHelixCanTOpenFiles)).c_str(), L"Helix", MB_ICONINFORMATION);
+            return;
+        }
+        // One load at a time: retire any in-flight read first. Its future
+        // moves to drain and is only destroyed once the worker has exited.
+        for (auto &p : loading) {
+            p.cancel->store(true);
+            drain.push_back(move(p.done));
+        }
+        loading.clear();
+        PendingLoad p;
+        p.path = path;
+        p.cancel = make_shared<atomic_bool>(false);
+        p.done = async(launch::async, [cancel = p.cancel, path] { return loadFile(path, *cancel); });
+        loading.push_back(move(p));
+        ide = true;
     }
     void attach(fs::path p, string text) {
         if ((!text.empty() && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
                                                    int(text.size()), nullptr, 0)) ||
             text.size() > 48000 || text.find('\0') != string::npos) {
-            MessageBoxW(win, L"Select a smaller excerpt (up to 48 KB of text).", L"Helix", MB_OK);
+            MessageBoxW(win, fromUtf(uiText(UiKey::UiSelectASmallerExcerptUp)).c_str(), L"Helix", MB_OK);
             return;
         }
         auto &c = chats[chat];
@@ -735,7 +1021,7 @@ struct State : Preferences {
         error_code ec;
         auto sz = fs::file_size(p, ec);
         if (ec || sz == 0 || sz > 16ull * 1024 * 1024) {
-            MessageBoxW(win, L"Choose an image up to 16 MB.", L"Helix", MB_OK);
+            MessageBoxW(win, fromUtf(uiText(UiKey::UiChooseAnImageUpTo)).c_str(), L"Helix", MB_OK);
             return;
         }
         auto raw = readFile(p);
@@ -760,7 +1046,7 @@ struct State : Preferences {
             model().model = utf(p);
         }
         if (!c.pendingImages.empty() && llm.loaded && !llm.vision) {
-            MessageBoxW(win, L"This model is text-only. Choose a vision-capable model or remove the image.",
+            MessageBoxW(win, fromUtf(uiText(UiKey::UiThisModelIsTextOnly)).c_str(),
                         L"Helix", MB_ICONINFORMATION);
             return;
         }
@@ -770,37 +1056,61 @@ struct State : Preferences {
             prompt = "Describe this image.";
         if (!c.filename.empty())
             prompt += "\n\n--- " + c.filename + " ---\n" + c.attachment;
+        bool restoring = !llm.agent || llm.agent->history().size() == 1;
+        Message userMsg{Role::User, prompt};
+        userMsg.images = c.pendingImages;
+        try {
+            if (!preview) {
+                if (!historyReady) throw runtime_error("Workspace history unavailable");
+                if (any_of(chats.begin(),chats.end(),[](auto &row){return row.pending;}) && !persist()) return;
+                // Resolve both limits before publishing one snapshot. A failed
+                // publication must not reset the model or consume the draft.
+                const bool pressure=!c.lastTurn.empty() && llm.recording.turn==c.lastTurn && llm.loaded &&
+                    llm.metrics.prompt_tokens + llm.metrics.generated_tokens >= model().context * 85LL / 100;
+                size_t first=c.firstKept;
+                if (pressure && c.messages.size()>first)
+                    first=c.messages.size()>first+4 ? c.messages.size()-4 : c.messages.size();
+                if (agentMode && (restoring || pressure)) {
+                    size_t candidate=c.messages.size(), bytes=0;
+                    while (candidate>first && c.messages.size()-candidate<24) {
+                        bytes += c.messages[candidate-2].content.size()+c.messages[candidate-1].content.size();
+                        if (bytes>16384) break;
+                        candidate-=2;
+                    }
+                    first=candidate;
+                }
+                if (first>c.firstKept) {
+                    histories.compact(c,first,pressure ? "context-pressure" : "restore-limit");
+                    llm.resetSession();
+                    restoring=true;
+                }
+                llm.recording = histories.begin(c,userMsg,profile);
+            }
+        } catch (const exception &e) { historyError(e); return; }
         auto imgs = move(c.pendingImages);
         c.pendingImages.clear();
         c.draft.clear();
         c.filename.clear();
         c.attachment.clear();
-        Message userMsg{Role::User, prompt};
-        userMsg.images = imgs;
+        vector<Message> previous;
+        if (!c.summary.empty()) {
+            previous.push_back({Role::User,"Earlier conversation context"});
+            previous.push_back({Role::Assistant,c.summary});
+        }
+        if (!agentMode || restoring)
+            previous.insert(previous.end(),c.messages.begin()+c.firstKept,c.messages.end());
         c.messages.push_back(move(userMsg));
         c.messages.push_back({Role::Assistant, {}});
         if (agentMode) {
-            vector<Message> previous;
-            if (!llm.agent || llm.agent->history().size() == 1) {
-                // Capture before the worker starts. Restore recent visible text only.
-                size_t first = c.messages.size() - 2;
-                size_t bytes = 0;
-                while (first >= 2 && previous.size() < 24) {
-                    const auto &u = c.messages[first - 2], &a = c.messages[first - 1];
-                    bytes += u.content.size() + a.content.size();
-                    if (bytes > 16384) break;
-                    previous.insert(previous.begin(), {Message{Role::User, u.content},
-                                                       Message{Role::Assistant, a.content}});
-                    first -= 2;
-                }
-            }
+            if (!restoring) previous.clear();
             llm.startAgent(move(previous), prompt, root, profile, thinking, move(imgs));
         } else {
             vector<Message> input{
                 {Role::System,
                  "You are Helix, a local programming assistant. Answer in the user's language. You can only see "
                  "text and images explicitly provided in this chat. You cannot run commands or change files."}};
-            input.insert(input.end(), c.messages.begin(), c.messages.end() - 1);
+            input.insert(input.end(), previous.begin(), previous.end());
+            input.push_back(c.messages[c.messages.size()-2]);
             llm.startChatOnly(move(input), root, profile, thinking);
         }
     }
@@ -815,7 +1125,8 @@ struct State : Preferences {
                 Sleep(5);
             }
         }
-        persist();
-        return true;
+        if (persist()) return true;
+        return MessageBoxW(win,fromUtf(tr(TextKey::HistoryClose)).c_str(),L"Helix",
+                           MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)==IDYES;
     }
 };

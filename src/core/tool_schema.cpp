@@ -376,13 +376,17 @@ std::vector<ToolSpec> builtin_helix_tools() {
     return {
         ToolSpec{
             "read_lines",
-            "Read up to 200 lines per request (longer ranges are clipped) or symbol outline from a workspace file.",
+            "Read 1-based inclusive lines or outline (200 results per page). For log suffixes use mode=tail with lines or bytes.",
             2000,
             {
                 {"path", ParamType::String, true, true, std::nullopt, std::nullopt, {}, "Workspace-relative file path"},
                 {"start", ParamType::Integer, false, false, 1, std::nullopt, {}, "1-based start line"},
                 {"end", ParamType::Integer, false, false, 1, std::nullopt, {}, "1-based inclusive end line"},
-                {"mode", ParamType::String, false, false, std::nullopt, std::nullopt, {"lines", "outline"}, "Read mode"},
+                {"mode", ParamType::String, false, false, std::nullopt, std::nullopt, {"lines", "outline", "tail"}, "Read mode"},
+                {"skip_bytes", ParamType::Integer, false, false, 0, std::nullopt, {}, "Resume inside start line at returned UTF-8 byte offset"},
+                {"lines", ParamType::Integer, false, false, 1, 200, {}, "Tail only: last N lines (default 20)"},
+                {"bytes", ParamType::Integer, false, false, 1, 1048576, {}, "Tail only: last N bytes instead of lines"},
+                {"before", ParamType::Integer, false, false, 0, std::nullopt, {}, "Tail only: exclusive byte position for older data"},
             },
         },
         ToolSpec{
@@ -583,6 +587,18 @@ ValidationResult SchemaValidator::validate(const ParsedToolCall& call) const {
     if (spec->name == "read_lines") {
         const JsonValue* st = res.parsed_args.get("start");
         const JsonValue* en = res.parsed_args.get("end");
+        const auto* mode = res.parsed_args.get("mode");
+        const auto* lines = res.parsed_args.get("lines");
+        const auto* bytes = res.parsed_args.get("bytes");
+        if (mode && mode->s == "tail") {
+            if (st || en || res.parsed_args.get("skip_bytes") || (lines && bytes)) {
+                res.error = "read_lines: tail accepts either lines or bytes and optional before";
+                return res;
+            }
+        } else if (lines || bytes || res.parsed_args.get("before")) {
+            res.error = "read_lines: lines, bytes and before require mode=tail";
+            return res;
+        }
         if (st && en) {
             if (en->i < st->i) {
                 res.error = "read_lines: 'end' must be >= 'start'";

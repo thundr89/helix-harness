@@ -77,3 +77,17 @@ Source code and build configuration: https://ffmpeg.org/
 GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later)
 Bundled in <exe_dir>/7zip (full license text in 7zip/License.txt, see 7zip/MANIFEST.txt).
 Source code: https://www.7-zip.org/
+
+ONNX Runtime 1.27.0 (win-x64, shared)
+MIT License (full license text in runtime/onnxruntime/License.txt, see runtime/onnxruntime/MANIFEST.txt).
+Not in Git: recreate include/ and lib/ from
+https://github.com/microsoft/onnxruntime/releases/download/v1.27.0/onnxruntime-win-x64-1.27.0.zip
+Used by the in-process offline HU<->EN translator (runtime/opus_mt/model.cpp); the dll is copied next to the exe.
+Source code: https://github.com/microsoft/onnxruntime
+
+SentencePiece 0.2.1 (x64-windows-static, static link)
+Apache License 2.0 (full license text in runtime/sentencepiece/License.txt, see runtime/sentencepiece/MANIFEST.txt).
+Statically links protobuf 7.37.1, abseil 20260817.0 (Apache-2.0) and utf8-range 7.36.2 (MIT).
+Not in Git: rebuild with vcpkg (`vcpkg install sentencepiece:x64-windows-static`).
+Used by the in-process offline HU<->EN translator (runtime/opus_mt/model.cpp).
+Source code: https://github.com/google/sentencepiece

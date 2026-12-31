@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include "i18n/catalog.hpp"
 #include <helix/guardrails.hpp>
 #include <shobjidl.h>
 #include <wrl/client.h>
@@ -34,7 +35,8 @@ inline fs::path choose(HWND owner, const fs::path &start, const wchar_t *title) 
             return selected;
         }
     }
-    MessageBoxW(owner, L"Could not open the folder picker.", L"Helix", MB_ICONERROR);
+    const auto *error = helix::i18n::label(helix::i18n::Key::UiCouldNotOpenTheFolder);
+    MessageBoxW(owner, fs::path(std::u8string_view(reinterpret_cast<const char8_t *>(error))).c_str(), L"Helix", MB_ICONERROR);
     return {};
 }
 

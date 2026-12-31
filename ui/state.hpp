@@ -417,7 +417,10 @@ struct Runtime {
                         return !stop.load() && approvalResult;
                     };
 
+                    agent->prefer_powershell(request.powershell);
                     auto res = agent->run_user_turn(userPrompt, sp, budget, cb, move(userImages));
+                    if (request.powershell && !agent->using_powershell())
+                        pushLog("PowerShell unavailable. Using cmd.exe.");
                     if (res.thinking_fallback)
                         pushLog("Thinking limit reached. Retried without thinking.");
                     {

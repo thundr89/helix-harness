@@ -17,13 +17,14 @@ class ShellTools {
   public:
     using Clock = std::chrono::steady_clock;
     explicit ShellTools(std::filesystem::path workspace) : root_(std::move(workspace)) {}
+    static bool probe_powershell(const std::atomic<bool>& cancel);
     static std::string program(const JsonValue& args);
     static bool available(const std::filesystem::path &workspace, bool build);
     // Validation is shared by the approval gate and the process launcher.
     static std::string invalid(const std::string &tool, const JsonValue &args);
     ShellExecResult execute(const std::string &tool, const JsonValue &args, int token_limit,
                             const std::atomic<bool> &cancel,
-                            Clock::time_point deadline = Clock::time_point::max()) const;
+                            Clock::time_point deadline = Clock::time_point::max(), bool powershell = false) const;
 
   private:
     std::filesystem::path root_;

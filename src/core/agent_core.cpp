@@ -36,6 +36,8 @@ AgentCore::AgentCore(ILlmBackend& backend,
 void AgentCore::reset() {
     messages_.clear();
     missing_programs_.clear();
+    ps_active_ = ps_probed_ = false;
+    shell_note_.clear();
     const bool can_edit = guardrails::writable(perm_.workspace_root(), perm_.workspace_root());
     tool_schemas_ = validator_.tool_schemas();
     std::erase_if(tool_schemas_, [can_edit](const ToolSchema& tool) {
@@ -67,6 +69,13 @@ void AgentCore::restore_chat(const std::vector<Message>& previous) {
         messages_.push_back(Message{Role::User, previous[i - 1].content});
         messages_.push_back(Message{Role::Assistant, previous[i].content});
     }
+}
+
+void AgentCore::prefer_powershell(bool enabled) {
+    if (enabled == ps_preferred_) return;
+    ps_preferred_ = enabled;
+    ps_probed_ = ps_active_ = false;
+    missing_programs_.clear();
 }
 
 void AgentCore::set_profile(ProfileConfig profile) {
@@ -112,6 +121,22 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                !ShellTools::available(perm_.workspace_root(), build);
     });
 
+    for (auto& t : turn_tools) {
+        if (t.name != "run_cmd") continue;
+        if (!ps_probed_) {
+            ps_active_ = ps_preferred_ && ShellTools::probe_powershell(cancel_requested_);
+            ps_probed_ = true;
+            auto& system = messages_.front().content;
+            if (!shell_note_.empty()) {
+                auto pos = system.find(shell_note_);
+                if (pos != std::string::npos) system.erase(pos, shell_note_.size());
+            }
+            shell_note_ = ps_active_ ? "\nShell: Windows PowerShell. Use script syntax directly."
+                : "\nShell: cmd.exe. PowerShell scripts are disabled or unavailable. Use cmd builtins or read tools.";
+            system += shell_note_;
+        }
+        if (ps_active_) t.description = "Run one Windows PowerShell line in a disposable copy. Requires approval.";
+    }
     std::vector<std::string> tool_events;
     auto finalize_and_log = [&](AgentTurnResult r) -> AgentTurnResult {
         TraceRecord tr;
@@ -327,7 +352,17 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                                     [&](const auto& t) { return t.name == call.name; })) {
                 tout = {false, "Guardrails: tool unavailable for this workspace", false, {}};
             } else {
-                const PermissionResult pr = perm_.check_tool(call, vr.parsed_args);
+                auto pr = perm_.check_tool(call, vr.parsed_args);
+                if (call.name == "run_cmd") {
+                    auto name = ShellTools::program(vr.parsed_args);
+                    if (name == "powershell" || name == "pwsh")
+                        pr = {PermissionDecision::Deny, "Use the selected shell directly.", {}};
+                    if (ps_active_) {
+                        auto pos = pr.reason.find("cmd.exe /d /s /c ");
+                        if (pos != std::string::npos)
+                            pr.reason.replace(pos, std::string("cmd.exe /d /s /c ").size(), "Windows PowerShell script: ");
+                    }
+                }
                 bool allowed = (pr.decision == PermissionDecision::Allow);
                 if (pr.decision == PermissionDecision::RequireApproval) {
                     allowed = cb.on_approval_request ? cb.on_approval_request(call, pr) : false;
@@ -369,7 +404,7 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                         const auto end = t0 + std::chrono::duration_cast<Clock::duration>(
                             std::chrono::duration<double>(budget.max_wall_seconds));
                         auto run = ShellTools(perm_.workspace_root()).execute(call.name, vr.parsed_args,
-                            vr.matched_spec->output_token_limit, cancel_requested_, end);
+                            vr.matched_spec->output_token_limit, cancel_requested_, end, ps_active_);
                         tout = std::move(run.tool_output);
                         if (!run.missing_program.empty() && missing_programs_.insert(run.missing_program).second) {
                             const auto note = "\nUnavailable in the sandbox: " + run.missing_program +

@@ -240,6 +240,9 @@ void View::settingsPanel() {
             skillPage();
             break;
         case Page::Guardrails:
+            ui::Checkbox("Prefer Windows PowerShell", &p.powershell);
+            ui::TextWrapped("Test a script in the sandbox at session start. Use cmd.exe if blocked.");
+            ui::Separator();
             ui::TextUnformatted("Workspace");
             ui::TextWrapped("%s", utf(root).c_str());
             ui::TextColored(guardrails::writable(root, root) ? ui::ColorConvertU32ToFloat4(accent)

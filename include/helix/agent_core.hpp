@@ -60,6 +60,8 @@ public:
 
     /// Resets conversation history and backend KV session (keeps profile & tools).
     void reset();
+    void prefer_powershell(bool enabled);
+    bool using_powershell() const { return ps_active_; }
     // Restore only visible chat turns. Never replay actions or pending approvals.
     void restore_chat(const std::vector<Message>& previous);
 
@@ -100,6 +102,8 @@ private:
     std::vector<ToolSchema> tool_schemas_;
     std::vector<Message> messages_;
     std::set<std::string> missing_programs_;
+    bool ps_active_ = false, ps_probed_ = false, ps_preferred_ = false;
+    std::string shell_note_;
     std::atomic<RequestId> next_req_id_{1};
     std::atomic<RequestId> active_req_id_{0};
     std::atomic<bool> cancel_requested_{false};

@@ -36,6 +36,8 @@ int main() {
         args.obj["timeout_s"].i = timeout;
         return tools.execute("run_cmd", args, 1500, stop);
     };
+    bool ps = ShellTools::probe_powershell(stop);
+    cout << "Script probe: " << (ps ? "powershell" : "cmd fallback") << endl;
     SetEnvironmentVariableW(L"HELIX_CANARY", L"host-secret");
     auto r = shell("type hello.txt & echo modified>hello.txt & type hello.txt & echo %HELIX_CANARY% & if "
                    "exist .env echo leaked");

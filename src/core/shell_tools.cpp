@@ -101,6 +101,7 @@ fs::path newest(const fs::path &dir, const fs::path &suffix) {
 }
 struct Tools {
     fs::path win = known(FOLDERID_Windows), system = known(FOLDERID_System), cmd = system / "cmd.exe";
+    fs::path ps = system / "WindowsPowerShell/v1.0/powershell.exe";
     fs::path pf = known(FOLDERID_ProgramFiles), cmake = pf / "CMake/bin/cmake.exe",
              ctest = pf / "CMake/bin/ctest.exe";
     fs::path sdk = known(FOLDERID_ProgramFilesX86) / "Windows Kits/10";
@@ -580,8 +581,37 @@ string exportArtifacts(const fs::path &buildDir, const fs::path &workspaceRoot) 
 }
 #endif
 } // namespace
+#ifdef _WIN32
+namespace {
+void script(const Box& box, const string& code, const atomic<bool>& cancel, Clock::time_point end,
+            ShellExecResult& result) {
+    auto path = box.path / "tmp" / "helix.ps1";
+    ofstream file(path, ios::binary);
+    file << "\xef\xbb\xbf" << "$ErrorActionPreference='Stop'\r\n"
+         << "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)\r\n"
+         << code << "\r\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }\r\n";
+    file.close();
+    if (!file) throw runtime_error("Cannot write sandbox script.");
+    run(box,tools().ps,L"-NoLogo -NoProfile -NonInteractive -File \"" + path.native() + L"\"",cancel,end,result);
+}
+}
+#endif
+bool ShellTools::probe_powershell(const atomic<bool>& cancel) {
+#ifdef _WIN32
+    try {
+        if (cancel || !fs::is_regular_file(tools().ps)) return false;
+        Box box;
+        box.create();
+        ShellExecResult result;
+        script(box,"Write-Output 'HELIX_PS_OK'",cancel,Clock::now()+chrono::seconds(6),result);
+        return result.exit_code == 0 && result.raw_output.find("HELIX_PS_OK") != string::npos;
+    } catch (const exception&) {}
+#endif
+    return false;
+}
+
 ShellExecResult ShellTools::execute(const string &tool, const JsonValue &args, int token_limit,
-                                    const atomic<bool> &cancel, Clock::time_point deadline) const {
+                                    const atomic<bool> &cancel, Clock::time_point deadline, bool powershell) const {
     ShellExecResult result;
     string error;
     try {
@@ -609,9 +639,11 @@ ShellExecResult ShellTools::execute(const string &tool, const JsonValue &args, i
             if (n <= 0)
                 throw runtime_error("Invalid UTF-8 command.");
             text.resize(n);
-            run(box, t.cmd, L"/d /s /c \"" + text + L"\"", cancel, end, result);
+            if (powershell) script(box, cmd, cancel, end, result);
+            else run(box, t.cmd, L"/d /s /c \"" + text + L"\"", cancel, end, result);
             auto name = program(args);
-            if (result.exit_code != 0 && !name.empty() && !cancel && Clock::now() < end) {
+            if ((!powershell || result.raw_output.find("CommandNotFoundException") != string::npos) &&
+                result.exit_code != 0 && !name.empty() && !cancel && Clock::now() < end) {
                 wstring path;
                 environment(box.path, &path);
                 wistringstream dirs((box.path / "src").native() + L";" + path);

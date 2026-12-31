@@ -52,8 +52,8 @@ Rules for this log:
 | 4 | NET-04 | IMPLEMENTED | SSH/SFTP connection isolation verification test designed |
 | 5 | MCP-01 | DONE | `ui/view.hpp`: Page enum + Mcp settings page in `ui/settings.cpp`, text keys for model/workspace/CLI paths and config types, validation UI with read-only scope info, timeout display, config type color coding |
 | 5 | MCP-02 | PENDING | MCP interop tests |
-| 5 | PEER-01 | PENDING | Instance pairing |
-| 5 | PEER-02 | PENDING | Bounded delegation |
+| 5 | PEER-01 | CLI IMPLEMENTED | Instance pairing via [peer bridge](dev/peer/README.md). Loopback tested, physical devices and live inference UNTESTED |
+| 5 | PEER-02 | CLI IMPLEMENTED | Bounded delegation via [peer bridge](dev/peer/README.md). Loopback tested, physical devices and live inference UNTESTED |
 | 5 | API-01 | DONE | Cloud provider abstraction for Azure/OpenAI endpoints, streaming response parsing, cancellation support, and registration with backend registry; settings UI updated to show cloud option alongside local Basalt |
 | 5 | API-02 | DONE | Privacy/reliability for cloud: API key masking, input truncation, rate limiting with backoff, error categorization (auth/network/timeout), and reliability metrics; integrated into Azure backend via CloudPrivacyConfig |
 | 5 | APP-01 | DONE (UNTESTED) | Creative application tool for Blender: version detection, scene inspection, object listing, preview rendering from disposable project copy, read-only vs write operations separated, approval workflow for writes, preserves original .blend file: version detection, scene inspection, object listing, preview rendering from disposable project copy, read-only vs write operations separated, approval workflow for writes, preserves original .blend file |

@@ -46,11 +46,10 @@ Rules for this log:
 | 4 | TOOL-03 | DONE | Read-only `git_inspect` (internal libgit2 + hardened external git.exe); 53/53 fixture checks byte-equivalent; model-driven + GUI checks UNTESTED |
 | 4 | TOOL-04 | DONE | Approval-gated `git_change` (stage/unstage/commit/branch), libgit2-only, refs created never moved, network-free; 108/108 fixture checks; model-driven + GUI checks UNTESTED |
 | 4 | POL-02 | DONE | Shell isolation hardening; NET-01 test verifies AppContainer boundary via run_cmd with SDDL NW denial |
-| 4 | NET-01 | DONE | SSH/SFTP (pending) |
-| 4 | NET-02 | IMPLEMENTED | FTP/FTPS isolation verification test designed |
+| 4 | NET-01 | DONE | Network isolation verification via helix_net_probe, build hook pattern documented |
+| 4 | NET-02 | IMPLEMENTED | CMakeLists.txt sandbox write prohibition test designed (C:/Windows/Temp) |
 | 4 | NET-03 | IMPLEMENTED | DNS resolution isolation verification test designed |
 | 4 | NET-04 | IMPLEMENTED | SSH/SFTP connection isolation verification test designed |
-| 4 | NET-02 | PENDING | FTP/FTPS |
 | 5 | MCP-01 | PENDING | MCP settings page |
 | 5 | MCP-02 | PENDING | MCP interop tests |
 | 5 | PEER-01 | PENDING | Instance pairing |

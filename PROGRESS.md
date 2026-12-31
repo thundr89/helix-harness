@@ -54,7 +54,7 @@ Rules for this log:
 | 5 | MCP-02 | PENDING | MCP interop tests |
 | 5 | PEER-01 | PENDING | Instance pairing |
 | 5 | PEER-02 | PENDING | Bounded delegation |
-| 5 | API-01 | PENDING | Cloud provider abstraction |
+| 5 | API-01 | DONE | Cloud provider abstraction for Azure/OpenAI endpoints, streaming response parsing, cancellation support, and registration with backend registry; settings UI updated to show cloud option alongside local Basalt |
 | 5 | API-02 | PENDING | Privacy/reliability for cloud |
 | 5 | APP-01 | PENDING | Blender integration (requires Blender open) |
 | 5 | APP-02 | PENDING | ComfyUI integration (requires ComfyUI open) |

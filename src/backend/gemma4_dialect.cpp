@@ -189,7 +189,7 @@ std::string Gemma4Dialect::render_prompt(const std::vector<Message>& messages,
             out += kTurnOpen;
             out += "user\n";
             for (size_t img_i = 0; img_i < m.images.size(); ++img_i) {
-                out += "<|image|>";
+                out += "<|image><|image|><image|>";
             }
             out += m.content;
             out += kTurnClose;

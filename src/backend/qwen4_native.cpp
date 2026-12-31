@@ -24,7 +24,7 @@ void Qwen4Native::stop() {
 }
 
 std::string Qwen4Native::start(const basalt::model::ModelAdapter& adapter,
-                               const basalt::model::LoadRequest& req) {
+                               const basalt::model::LoadRequest& req, int32_t image_pad) {
     stop();
     if (req.gpus.cards.size() != 1 || req.gpus.cards.front().device != 0)
         return "Native Qwen4 requires CUDA device 0";
@@ -38,12 +38,18 @@ std::string Qwen4Native::start(const basalt::model::ModelAdapter& adapter,
     closing = false;
     ready = {};
     auto startup = ready.get_future();
-    worker = std::thread([this, &adapter, req, profile] {
+    worker = std::thread([this, &adapter, req, profile, image_pad] {
         owner = this;
         std::string error = "Qwen4 initialization failed before session handoff";
         try {
             auto o = adapter.make_options();
             o->serve = true;
+            o->vision = req.vision;
+            o->vision_in_engine = req.vision;
+            if (req.vision) {
+                o->image_pad_id = image_pad;
+                o->image_pad_given = true;
+            }
             o->model = req.paths.front();
             o->gpus = req.gpus;
             o->max_context = req.max_context;

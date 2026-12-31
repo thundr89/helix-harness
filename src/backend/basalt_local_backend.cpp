@@ -448,8 +448,7 @@ BackendStatus BasaltLocalBackend::load_model(const ModelConfig& cfg) {
     lreq.gpus.mode = basalt::program::GpuMode::One;
 
     if (qwen4) {
-        impl_->vision_enabled = false;
-        auto why = impl_->q4.start(*impl_->adapter, lreq);
+        auto why = impl_->q4.start(*impl_->adapter, lreq, impl_->image_pad_id);
         if (!why.empty()) return BackendStatus::fail(why);
         impl_->context_capacity = impl_->q4.capacity();
     } else {
@@ -541,7 +540,7 @@ BackendCapabilities BasaltLocalBackend::get_capabilities() const {
     c.supports_cancel_before_first_token = true;
     c.supports_thinking_channel = true;
     c.supports_vram_metrics = true;
-    c.supports_vision = !impl_->q4.active() && impl_->vision_enabled;
+    c.supports_vision = impl_->loaded && impl_->vision_enabled;
     return c;
 }
 
@@ -678,8 +677,18 @@ BackendStatus BasaltLocalBackend::generate_locked(RequestId request_id,
     std::vector<EncodedImageBlock> image_blocks;
     if (!raw_images.empty()) {
         if (!impl_->vision_enabled || impl_->image_pad_id < 0) {
-            emit_terminal(StreamEventKind::Error, "error", "Loaded model pack does not support image input");
-            return BackendStatus::fail("Loaded model pack does not support image input");
+            const std::string why = impl_->model_file.range("vision/mmproj").empty()
+                ? "This .basalt pack is text-only (missing vision/mmproj). Choose a vision pack such as Qwen3.5 or Qwen4."
+                : !impl_->cfg.enable_vision ? "Vision is disabled for this model."
+                : "This tokenizer has no image placeholder token.";
+            emit_terminal(StreamEventKind::Error, "error", why);
+            return BackendStatus::fail(why);
+        }
+        if (std::count(prompt_tokens.begin(), prompt_tokens.end(), impl_->image_pad_id) !=
+            static_cast<ptrdiff_t>(raw_images.size())) {
+            const std::string why = "Image markers do not match attached images.";
+            emit_terminal(StreamEventKind::Error, "error", why);
+            return BackendStatus::fail(why);
         }
         sess.images_begin({{0, true}});
         for (const ImageInput* img : raw_images) {

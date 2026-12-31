@@ -1128,6 +1128,7 @@ struct View : State {
             }
         } else if (monitorTab == 1) {
             // Hardware: GPU, VRAM bar, KV pool
+            if (t.loaded) ui::Text("Model input: %s", llm.vision ? "Text and images" : "Text only");
             ui::Text("GPU: %s", t.gpu_name.empty() ? "Not loaded (idle)" : t.gpu_name.c_str());
             if (t.loaded) {
                 auto reading = [](optional<unsigned> n, const char* unit) {

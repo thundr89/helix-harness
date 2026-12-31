@@ -24,7 +24,7 @@ class Qwen4Native {
 public:
     ~Qwen4Native() { stop(); }
     void stop();
-    std::string start(const basalt::model::ModelAdapter&, const basalt::model::LoadRequest&);
+    std::string start(const basalt::model::ModelAdapter&, const basalt::model::LoadRequest&, int32_t image_pad);
     int serve(basalt::model::Started&, int64_t capacity);
     bool active() const { return session_ != nullptr; }
     basalt::model::ModelSession& session() const { return *session_; }

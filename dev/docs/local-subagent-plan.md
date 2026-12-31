@@ -16,7 +16,7 @@ Alapág `feat/runtime-multimodal-sandbox`, ellenőrzött kiinduló commit `d89cc
 
 ## Ellenőrzött eredmények
 
-1. A Release build a gemma4, qwen35 és qwen4exp architektúrákat tartalmazza. Mindhárom modell alkalmazáson belül fut. A Qwen4 mellé a qwen4exp-40x256.prof adatfájl szükséges. A 35B és a 12B két külön próbában ténylegesen kiolvasta az 5743 értéket. A Qwen4 próba 32 768 tokenes kapacitással, 7-es draft ablakkal, kikapcsolt thinkinggel történt. A rövid munka nem igazol teljes kontextusos terhelést. A 35B útvonal szöveges eszközhívást és JSON-sémát támogat. A képfeldolgozás ezen az útvonalon ki van kapcsolva.
+1. A Release build a gemma4, qwen35 és qwen4exp architektúrákat tartalmazza. Mindhárom modell alkalmazáson belül fut. A Qwen4 mellé a qwen4exp-40x256.prof adatfájl szükséges. A 35B és a 12B két külön próbában ténylegesen kiolvasta az 5743 értéket. A Qwen4 próba 32 768 tokenes kapacitással, 7-es draft ablakkal, kikapcsolt thinkinggel történt. A rövid munka nem igazol teljes kontextusos terhelést. A 35B útvonal szöveges eszközhívást és JSON-sémát támogat. Képbemenet a vision/mmproj szekcióval rendelkező, megfelelő képjelölőt használó csomagoknál érhető el.
 2. Az RTX 5070 Ti-n a közvetlen 35B betöltéskor 9,5 GiB szakértői súly került VRAM-ba, 7,3 GiB RAM-ba. A korábbi, külön folyamatot használó HELIX próba alatt a legkisebb megfigyelt szabad VRAM 1161 MiB volt. Betöltés után a mérés 207,5 W és 54 °C értéket mutatott. A szülő CUDA-lekérdezése tévesen mintegy 14 GiB-ot mutatott szabadnak, ezért a kártyaszintű mérés NVML-t használ. Egyetlen GPU-n ellenőrizve.
 3. A download_file HTTPS próbája 15 347 bájtot töltött le. A felülírást tiltó, megszakítási és útvonaltesztek sikeresek. A méretkorlát 64 MiB, minden letöltéshez jóváhagyás szükséges.
 4. A shell teszt megkülönbözteti a hiányzó parancsot a hibakóddal kilépő programtól. A gyorsítótár egy munkamenetre szól, összetett parancsláncoknál nincs találgatás.
@@ -54,3 +54,16 @@ Az RTX 5070 Ti-n ugyanazon folyamatban mind a négy betöltés, a generálás el
 | Qwen4 35B | 7 | dinamikus | 14 213 MiB | 13 877 MiB |
 
 A mérés a cudaMemGetInfo eredményét mutatja. A teszt hibaküszöbe betöltésenként 1 GiB. Az ismételt 35B-betöltéseknél a szabad memória mindkétszer 336 MiB-tal csökkent. A különbség oka és hosszabb távú alakulása nyitott kérdés. A dinamikus KV-ra váltás a mért különbséget nem szüntette meg. A natív működés igazolt, a gyakori modellváltás memóriakezelése további vizsgálatot igényel.
+
+## Képbemenet
+
+A Monitor hardverlapján a Model input sor jelzi a betöltött csomag képességét. A HELIX a Qwen4 natív indításakor átadja a vision, vision_in_engine és image_pad_id beállításokat. A Gemma promptja a kép helyét külön nyitó és záró token közé teszi. A szöveges modellnél elutasított képet a következő szöveges kéréshez nem küldjük újra.
+
+A 16 384 tokenes, 7-es draftablakos CLI-próbán a Qwen4-35B-A3B-NVFP4 és a Qwen3.5-9B-NVFP4 egyaránt felismerte a Basalt feliratot és a színes hatszögeket. A Qwen4 naplója szerint a képi súlyok 864 MiB rögzített rendszermemóriát igényeltek, az encoder átmenetileg legfeljebb 3,22 GiB-ot használhat az expert-cache-ből.
+
+A Gemma-4-12B-it-NVFP4-F8 csomagban nincs vision/mmproj. A [Basalt Gemma dokumentációja](../../third_party/basalt/docs/models/gemma4.md) szerint a 12B képi beágyazó rétegét a jelenlegi konverter kihagyja. A 26B és 31B képes csomagokhoz tartozó promptot egységteszt ellenőrzi, ilyen súlyokkal nem történt helyi futtatás.
+
+~~~powershell
+./build/Release/helix_0b_cli.exe --unit-only
+./build/Release/helix_0b_cli.exe --model "$m/Qwen4-35B-A3B-NVFP4.basalt" --image third_party/basalt/assets/basalt-lockup-light.png --spec 7
+~~~

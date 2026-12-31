@@ -15,6 +15,17 @@ namespace {
 bool run_dialect_unit_tests() {
     std::printf("=== [TEST 1] Gemma4Dialect chunk-boundary & tool-call parser ===\n");
     helix::Gemma4Dialect d;
+    helix::Message picture{helix::Role::User, "Describe."};
+    picture.images.resize(2);
+    auto rendered = d.render_prompt({picture}, {}, false);
+    if (rendered.find("<|image><|image|><image|><|image><|image|><image|>Describe.") == std::string::npos)
+        return false;
+    for (bool qwen4 : {false, true}) {
+        helix::Qwen35Dialect dialect(qwen4);
+        if (dialect.render_prompt({picture}, {}, false).find(
+            "<|vision_start|><|image_pad|><|vision_end|><|vision_start|><|image_pad|><|vision_end|>Describe.") == std::string::npos)
+            return false;
+    }
     d.reset_parser(42);
 
     const std::string full =
@@ -321,6 +332,7 @@ int main(int argc, char** argv) {
         else if (a == "--spec" && i + 1 < argc) spec = std::atoi(argv[++i]);
     }
 
+    if (argc == 2 && std::string(argv[1]) == "--unit-only") return run_dialect_unit_tests() ? 0 : 1;
     if (model_path.empty()) {
         std::fprintf(stderr, "Usage: helix_0b_cli --model <path.basalt> [--spec 0|7] [--self-test | --dump-tokens | --image <img.png>]\n");
         return 2;
@@ -368,6 +380,7 @@ int main(int argc, char** argv) {
                 return true;
             },
             &met);
+        if (!r.ok) std::fprintf(stderr, "Image request failed: %s\n", r.error.c_str());
         print_metrics("Multimodal", met);
         std::printf("REPLY: %s\n", reply.c_str());
         backend.unload_model();

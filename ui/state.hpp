@@ -140,6 +140,8 @@ struct Runtime {
     unique_ptr<ILlmBackend> engine;
     unique_ptr<AgentCore> agent;
     atomic_bool stop = false, done = false, loaded = false, filesChanged = false;
+    atomic_bool vision = false;
+    static constexpr const char *noVision = "This model is text-only. Choose a vision-capable model or remove the image.";
     mutex gate;
     string pending, error;
     thread worker;
@@ -309,6 +311,7 @@ struct Runtime {
         if (busy)
             return;
         loaded = false;
+        vision = false;
         agent.reset();
         engine.reset();
         metrics = {};
@@ -333,7 +336,9 @@ struct Runtime {
             workspace = ws;
             activeProfile = profileName;
             agent = make_unique<AgentCore>(*engine, ws, get_builtin_profile(profileName));
+            vision = engine->get_capabilities().supports_vision;
             loaded = true;
+            pushLog(vision ? "Input: text and images." : "Input: text only.");
             pollTelemetry(true);
             pushLog("Model ready (ctx=" + to_string(engine->get_context_capacity()) + ")");
         } else if (!agent || workspace != ws) {
@@ -359,6 +364,7 @@ struct Runtime {
             try {
                 ensureLoaded(ws, profileName);
                 if (!stop) {
+                    if (!userImages.empty() && !vision) throw runtime_error(noVision);
                     if (!previous.empty()) agent->restore_chat(previous);
                     SamplingParams sp;
                     sp.enable_thinking = thinking;
@@ -454,6 +460,11 @@ struct Runtime {
             try {
                 ensureLoaded(ws, profileName);
                 if (!stop) {
+                    if (!vision && !input.empty()) {
+                        if (!input.back().images.empty()) throw runtime_error(noVision);
+                        // Preserve the visible chat and its attachments for a later model switch.
+                        for (auto &message : input) message.images.clear();
+                    }
                     agent->reset(); // A subsequent agent turn must import this chat's visible history.
                     SamplingParams p;
                     p.enable_thinking = thinking;
@@ -747,6 +758,11 @@ struct State : Preferences {
                 return;
             llm.unload();
             model().model = utf(p);
+        }
+        if (!c.pendingImages.empty() && llm.loaded && !llm.vision) {
+            MessageBoxW(win, L"This model is text-only. Choose a vision-capable model or remove the image.",
+                        L"Helix", MB_ICONINFORMATION);
+            return;
         }
         llm.request = *this;
         auto prompt = c.draft;

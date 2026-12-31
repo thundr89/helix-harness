@@ -131,6 +131,14 @@ target_link_libraries(helix_backend_cloud
     PRIVATE
         helix_core
 )
+
+# ---- helix_backend_privacy (API-02: Privacy & Reliability controls) -----
+add_library(helix_backend_privacy STATIC
+    src/backend/cloud_privacy.cpp  # Privacy redaction, rate limiting, metrics
+)
+target_include_directories(helix_backend_privacy PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
 if(MSVC)
     target_compile_options(helix_backend_basalt PRIVATE /W4 /utf-8 /Zc:__cplusplus)
 endif()

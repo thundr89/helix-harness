@@ -14,6 +14,8 @@
 #include "basalt/program/tokenizer.hpp"
 
 #include <cuda_runtime.h>
+#include <nvml.h>
+#include "basalt/platform/dynlib.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -88,6 +90,41 @@ struct BasaltLocalBackend::Impl {
     std::optional<RequestMetrics> last_m;
 
     mutable std::mutex telem_mu;
+    struct Sensors {
+        basalt::platform::DynLib lib = basalt::platform::DynLib::open_nvml();
+        nvmlDevice_t device = nullptr;
+        bool initialized = false;
+        int ordinal = -1;
+        ~Sensors() {
+            if (initialized)
+                if (auto shutdown = lib.sym<decltype(&nvmlShutdown)>("nvmlShutdown")) shutdown();
+        }
+        void bind(int gpu) {
+            device = nullptr;
+            ordinal = gpu;
+            if (!lib) return;
+            auto init = lib.sym<decltype(&nvmlInit_v2)>("nvmlInit_v2");
+            auto lookup = lib.sym<decltype(&nvmlDeviceGetHandleByPciBusId_v2)>("nvmlDeviceGetHandleByPciBusId_v2");
+            if (!init || !lookup || (!initialized && init() != NVML_SUCCESS)) return;
+            initialized = true;
+            char pci[32]{};
+            if (cudaDeviceGetPCIBusId(pci, sizeof(pci), gpu) == cudaSuccess &&
+                lookup(pci, &device) != NVML_SUCCESS) device = nullptr;
+        }
+        void sample(EngineTelemetry& out) {
+            if (!device) return;
+            unsigned value = 0;
+            nvmlUtilization_t usage{};
+            auto power = lib.sym<decltype(&nvmlDeviceGetPowerUsage)>("nvmlDeviceGetPowerUsage");
+            auto temp = lib.sym<decltype(&nvmlDeviceGetTemperature)>("nvmlDeviceGetTemperature");
+            auto util = lib.sym<decltype(&nvmlDeviceGetUtilizationRates)>("nvmlDeviceGetUtilizationRates");
+            auto clock = lib.sym<decltype(&nvmlDeviceGetClockInfo)>("nvmlDeviceGetClockInfo");
+            if (power && power(device, &value) == NVML_SUCCESS) out.power_mw = value;
+            if (temp && temp(device, NVML_TEMPERATURE_GPU, &value) == NVML_SUCCESS) out.temperature_c = value;
+            if (util && util(device, &usage) == NVML_SUCCESS) out.utilization_pct = usage.gpu;
+            if (clock && clock(device, NVML_CLOCK_SM, &value) == NVML_SUCCESS) out.sm_mhz = value;
+        }
+    } sensors;
     EngineTelemetry telem;
 
     void refresh_session_telemetry(basalt::model::ModelSession& sess) {
@@ -391,6 +428,7 @@ BackendStatus BasaltLocalBackend::load_model(const ModelConfig& cfg) {
         impl_->telem.loaded = true;
         impl_->telem.arch = arch;
         impl_->telem.gpu_name = prop.name;
+        impl_->sensors.bind(cfg.gpu_device);
         impl_->telem.kv_format = lreq.kv;
         impl_->telem.context_capacity = impl_->context_capacity;
         impl_->telem.spec_window = impl_->started.sessions[0]->max_window();
@@ -495,6 +533,10 @@ std::optional<RequestMetrics> BasaltLocalBackend::last_metrics() const {
 std::optional<EngineTelemetry> BasaltLocalBackend::get_telemetry() const {
     std::lock_guard<std::mutex> tlk(impl_->telem_mu);
     EngineTelemetry out = impl_->telem;
+    if (!out.loaded) return out;
+    impl_->sensors.sample(out);
+    int current = -1;
+    if (cudaGetDevice(&current) != cudaSuccess || current != impl_->sensors.ordinal) return out;
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
         out.vram_free_mib = static_cast<int64_t>(free_b / (1024ULL * 1024ULL));

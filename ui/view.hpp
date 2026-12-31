@@ -1057,6 +1057,15 @@ struct View : State {
         } else if (monitorTab == 1) {
             // Hardware: GPU, VRAM bar, KV pool
             ui::Text("GPU: %s", t.gpu_name.empty() ? "Not loaded (idle)" : t.gpu_name.c_str());
+            if (t.loaded) {
+                auto reading = [](optional<unsigned> n, const char* unit) {
+                    return n ? to_string(*n) + unit : string("N/A");
+                };
+                auto watts = t.power_mw ? to_string((*t.power_mw + 500) / 1000) + " W" : "N/A";
+                ui::Text("Power %s    Temperature %s    GPU load %s    SM %s", watts.c_str(),
+                         reading(t.temperature_c, " C").c_str(), reading(t.utilization_pct, "%").c_str(),
+                         reading(t.sm_mhz, " MHz").c_str());
+            }
             if (t.vram_total_mib > 0) {
                 const float frac = clamp(float(t.vram_used_mib) / float(t.vram_total_mib), 0.f, 1.f);
                 ui::Text("VRAM: %lld / %lld MiB used  (%lld MiB free  |  KV cache: %lld MiB)",

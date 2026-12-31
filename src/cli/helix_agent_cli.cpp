@@ -442,6 +442,8 @@ int run_interactive(const std::string& model_path, const std::filesystem::path& 
     }
 
     helix::AgentCore agent(backend, ws, helix::get_builtin_profile(profile_name));
+    if (auto t = backend.get_telemetry(); t && t->power_mw && t->temperature_c)
+        std::printf("GPU: %s %.1f W %u C\n", t->gpu_name.c_str(), *t->power_mw / 1000., *t->temperature_c);
     const auto oh = agent.measure_base_overhead(enable_thinking);
     std::printf("HELIX Agent CLI (Phase 1C) | profile=%s | base_overhead=%lld tok | workspace=%s\n",
                 agent.profile().name.c_str(),

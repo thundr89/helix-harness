@@ -130,6 +130,7 @@ struct EngineTelemetry {
     bool is_decoding = false;
     std::string arch;
     std::string gpu_name;
+    std::optional<unsigned> power_mw, temperature_c, utilization_pct, sm_mhz;
     std::string kv_format;
     std::string kv_pool_line;
     int64_t context_capacity = 0;

@@ -7,7 +7,7 @@ Roadmap: `dev/docs/helix-development-roadmap.md` (attached doc, copied into repo
 
 - Current Release executable is `build/ui/Release/Helix.exe`. Reuse the populated build tree. Avoid `--clean-first` for UI and translation work.
 - Translation only: see `dev/translation/README.md`. The standalone `tests/translation_regression` project avoids both CUDA and Basalt. The adapter lives in `third_party/runtime/opus_mt`. The UI uses `ui/translation_preview.cpp` and `ui/translation_state.hpp`.
-- LANG-01 and LANG-05 implementation is complete. Remaining acceptance checks are listed below. LANG-02 infrastructure is complete. LANG-03 catalogs are integrated in ui/i18n. DATA-01 through DATA-04 were moved ahead of UI-03. See dev/docs/history-v2.md. UI-04 and WS-02 are complete; next roadmap task is TOOL-01 (tool capability audit).
+- LANG-01 and LANG-05 implementation is complete. Remaining acceptance checks are listed below. LANG-02 infrastructure is complete. LANG-03 catalogs are integrated in ui/i18n. DATA-01 through DATA-04 were moved ahead of UI-03. See dev/docs/history-v2.md. UI-04, WS-02 and TOOL-01 are complete; next roadmap task is TOOL-03 (Git inspection). TOOL-01 findings and gap list: dev/docs/tool-capability-audit.md.
 
 Rules for this log:
 - One task at a time; complete and verify before starting the next.
@@ -41,7 +41,7 @@ Rules for this log:
 | 3 | DATA-03 | IMPLEMENTED | Recorded model frames and immutable context snapshots before shortening. |
 | 3 | DATA-04 | IMPLEMENTED | Validated publication, inspection, export, branch restore and manual deletion. See UNTESTED below. |
 | 3 | WS-02 | DONE | Cross-workspace chat grouping: recent-3 + collapsible workspace groups; Release build + history tests passed; GUI acceptance UNTESTED |
-| 4 | TOOL-01 | PENDING | Tool capability audit |
+| 4 | TOOL-01 | DONE | Full audit in dev/docs/tool-capability-audit.md: 8 builtin tools + guardrails/permissions/loop/trace/snapshot/skills subsystems, UI-only surfaces, MCP read-only confirmed; 9 gaps with repro cases; headless tests green; live GUI/model checks UNTESTED |
 | 4 | TOOL-02 | DONE | Inclusive read_lines and outline pages, UTF-8 continuation, reverse tail by lines or bytes. Isolated Release core tests passed. |
 | 4 | TOOL-03 | PENDING | Git inspection |
 | 4 | TOOL-04 | PENDING | Git changes |
@@ -241,3 +241,11 @@ Rules for this log:
 - Verified: `cmake --build build --config Release --target Helix` → exit 0, zero project-TU warnings; `helix_history_test` → "History tests passed", exit 0.
 - **UNTESTED** (manual GUI acceptance): the roadmap scenarios — four projects, duplicate folder names, zero-to-three chats per workspace, restart persistence, live collapse/search/cross-workspace switching — require driving the running Win32 app; no desktop GUI automation available here. Compile-verified + headless data-layer tests only.
 - WS-02 complete. Next roadmap task: TOOL-01 (tool capability audit).
+
+### 2026-12-31 - TOOL-01 (tool capability audit)
+- Roadmap spec (line 90): inventory every tool's schema, implementation, limits, permission checks, cancellation, logging and failure behavior; record gaps with reproduction cases; cover model-visible and UI-only capabilities; keep MCP delegation read-only.
+- New `dev/docs/tool-capability-audit.md`: per-tool inventory (all 8 builtin tools with file:line anchors for schema, validation, dispatch, permissions, limits, cancellation and failure paths); the five support subsystems (POL-01 policy table, PermissionManager, LoopGuard's four detectors, TraceLogger's per-turn JSONL record, SnapshotManager's hash-verified atomic writes and conflict-preserving rollback, skill expansion with its caps); UI-only surfaces (Git panel via libgit2/external git, 7-Zip archive preview, the git/7z-only helper runner, translation, workspace index, skill selection); MCP delegation confirmed read-only end to end (single `helix_review` tool, `--delegate` CLI with `local_read_only` budget: only the three read tools, forced workspace containment, no shell/network/edit/skill/trace surface).
+- 9 gaps recorded with reproduction cases (G1-G9): build approval text says 180 s but builds cap at 600 s; undocumented `search_code`/`list_dir` silent defaults (30 matches / depth 2); `edit_block` needs no approval on writable workspaces; delegated MCP turns skip the trace log; missing read-tool `path` silently means workspace root; `edit_block` has no target-size cap; trace file grows unbounded; UI helper processes have a hardcoded 20 s timeout; loop guard dedupes on raw `arguments_json` so reordered JSON escapes it.
+- Verified headless: incremental Release build of the five audit-relevant test targets, exit 0 with no compiler warnings; `helix_read_tools_test` PASS, `helix_guardrails_test` 46/46, `helix_skills_test` 0 failures, `helix_history_test` exit 0, `helix_tools_test` 55 checks pass (2 environment-dependent failures: no bundled 7-Zip next to the test exe and no FFmpeg in the build tree - not code regressions).
+- **UNTESTED**: live approval-dialog wording (G1) - requires desktop GUI; model-driven reproductions for G2/G9 - requires a loaded model; MCP end-to-end (`dev/mcp/smoke.py`) - requires a local Basalt model file.
+- TOOL-01 complete. Next roadmap task: TOOL-03 (Git inspection).

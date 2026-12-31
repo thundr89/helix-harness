@@ -22,7 +22,7 @@ bool run_schema_unit_tests(const helix::SchemaValidator& validator) {
         }
     };
 
-    // Valid calls for all 6 tools
+    // Valid calls for the local tools
     expect("read_lines valid", {"c1", "read_lines", R"({"path":"src/main.cpp","start":1,"end":50,"mode":"lines"})"}, true);
     expect("edit_block valid", {"c2", "edit_block", R"({"path":"src/a.cpp","target":"int x=1;","replacement":"int x=2;"})"}, true);
     expect("search_code valid", {"c3", "search_code", R"({"query":"ModelSession","path":"include","max_results":10})"}, true);
@@ -41,7 +41,7 @@ bool run_schema_unit_tests(const helix::SchemaValidator& validator) {
     expect("wrong type", {"c13", "read_lines", R"({"path":"a.cpp","start":"1"})"}, false);
     expect("invalid enum", {"c14", "helix_action", R"({"action":"deploy"})"}, false);
     expect("end < start", {"c15", "read_lines", R"({"path":"a.cpp","start":50,"end":10})"}, false);
-    expect("span > 200", {"c16", "read_lines", R"({"path":"a.cpp","start":1,"end":250})"}, false);
+    expect("long range paged", {"c16", "read_lines", R"({"path":"a.cpp","start":1,"end":250})"}, true);
     expect("empty target", {"c17", "edit_block", R"({"path":"a.cpp","target":"","replacement":"x"})"}, false);
 
     std::printf("  passed=%d failed=%d -> %s\n\n", passed, failed, failed == 0 ? "PASS" : "FAIL");
@@ -74,12 +74,12 @@ int run_live_0c_tests(const std::string& model_path, int spec) {
         "Keep answers concise and call exactly one appropriate tool when asked.";
     const auto tool_schemas = validator.tool_schemas();
 
-    // 1. Verify base prompt token overhead with all 6 tool schemas (< 1500 tokens target)
+    // 1. Verify base prompt token overhead with all tool schemas (< 1500 tokens target)
     const auto base_toks = backend.count_tokens(
         {{helix::Role::System, base_system}, {helix::Role::User, "List files in src."}},
         tool_schemas,
         /*enable_thinking=*/true);
-    std::printf("=== [0C BUDGET] Base prompt + all 6 tool schemas ===\n");
+    std::printf("=== [0C BUDGET] Base prompt + all tool schemas ===\n");
     std::printf("  total_tokens=%lld (budget target: < 1500) -> %s\n\n",
                 static_cast<long long>(base_toks.value_or(-1)),
                 (base_toks.has_value() && *base_toks < 1500) ? "PASS" : "OVER_BUDGET");
@@ -88,7 +88,7 @@ int run_live_0c_tests(const std::string& model_path, int spec) {
         return 1;
     }
 
-    // 2. Test all 6 tools live: compare unconstrained vs grammar-constrained
+    // 2. Test the local tools live: compare unconstrained vs grammar-constrained
     struct ToolPrompt {
         const char* expected_tool;
         const char* user_prompt;

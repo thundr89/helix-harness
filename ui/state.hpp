@@ -343,7 +343,7 @@ struct Runtime {
         }
     }
 
-    void startAgent(const string &userPrompt, const fs::path &ws, const string &profileName, bool thinking,
+    void startAgent(vector<Message> previous, const string &userPrompt, const fs::path &ws, const string &profileName, bool thinking,
                     vector<ImageInput> userImages = {}) {
         if (busy)
             return;
@@ -355,10 +355,11 @@ struct Runtime {
         error.clear();
         metrics = {};
         ++id;
-        worker = thread([this, userPrompt, ws, profileName, thinking, userImages = move(userImages)]() mutable {
+        worker = thread([this, previous = move(previous), userPrompt, ws, profileName, thinking, userImages = move(userImages)]() mutable {
             try {
                 ensureLoaded(ws, profileName);
                 if (!stop) {
+                    if (!previous.empty()) agent->restore_chat(previous);
                     SamplingParams sp;
                     sp.enable_thinking = thinking;
                     sp.max_tokens = request.agentTokens;
@@ -388,13 +389,15 @@ struct Runtime {
                         pending += "< " + tc.name + (out.ok ? " [ok, " : " [err, ") +
                                    to_string(out.content.size()) + "B" +
                                    (out.truncated ? ", trunc" : "") + "]\n";
-                        if (tc.name == "run_cmd" || tc.name == "helix_action")
-                            pending += out.content + "\n";
+                        if (tc.name == "web_search" && out.ok)
+                            pending += out.content.substr(0, out.content.find('\n')) + "\n";
+                        if (!out.ok || tc.name == "run_cmd" || tc.name == "helix_action")
+                            pending += "~~~\n" + out.content + "\n~~~\n";
                     };
                     cb.on_loop_detected = [this](const string &reason) {
                         pushLog("loop_guard: " + reason);
                         lock_guard lock(gate);
-                        pending += "\n[LoopGuard stopped: " + reason + "]\n";
+                        pending += "\n[LoopGuard: " + reason + "]\n";
                     };
                     cb.on_step_metrics = [this](int step, const RequestMetrics &m) {
                         recordRequest("agent#" + to_string(step), m);
@@ -415,9 +418,13 @@ struct Runtime {
                     };
 
                     auto res = agent->run_user_turn(userPrompt, sp, budget, cb, move(userImages));
+                    if (res.thinking_fallback)
+                        pushLog("Thinking limit reached. Retried without thinking.");
                     {
                         lock_guard lock(gate);
                         metrics = res.last_metrics;
+                        if (res.stop_reason.starts_with("budget_"))
+                            pending += "\n[Agent stopped: " + res.stop_reason + "]\n";
                     }
                     if (!res.ok && !res.error.empty())
                         error = res.error;
@@ -444,6 +451,7 @@ struct Runtime {
             try {
                 ensureLoaded(ws, profileName);
                 if (!stop) {
+                    agent->reset(); // A subsequent agent turn must import this chat's visible history.
                     SamplingParams p;
                     p.enable_thinking = thinking;
                     p.max_tokens = request.chatTokens;
@@ -457,9 +465,12 @@ struct Runtime {
                         if (!check_skill_budget(*engine, input, {}, p, issue))
                             throw runtime_error(issue);
                     }
-                    auto r = engine->generate_stream(
-                        id, input, {}, p,
-                        [this](const StreamEvent &e) {
+                    string finish;
+                    bool visible = false;
+                    auto stream = [&](const StreamEvent &e) {
+                            if (e.kind == StreamEventKind::Finished) finish = e.finish_reason;
+                            if (e.kind == StreamEventKind::ContentDelta &&
+                                e.text.find_first_not_of(" \t\n\r") != string::npos) visible = true;
                             if (e.kind == StreamEventKind::ContentDelta) {
                                 lock_guard lock(gate);
                                 pending += e.text;
@@ -467,8 +478,14 @@ struct Runtime {
                             if (e.kind == StreamEventKind::Error)
                                 error = e.error_message;
                             return !stop;
-                        },
-                        &metrics);
+                    };
+                    auto r = engine->generate_stream(id, input, {}, p, stream, &metrics);
+                    if (r.ok && !stop && !visible && p.enable_thinking && error.empty() &&
+                        (finish == "thinking_cap" || (finish == "length" && metrics.reasoning_tokens))) {
+                        pushLog("Thinking limit reached. Retrying without thinking.");
+                        p.enable_thinking = false;
+                        r = engine->generate_stream(id, input, {}, p, stream, &metrics);
+                    }
                     if (!r.ok)
                         error = r.error;
                     else
@@ -744,7 +761,21 @@ struct State : Preferences {
         c.messages.push_back(move(userMsg));
         c.messages.push_back({Role::Assistant, {}});
         if (agentMode) {
-            llm.startAgent(prompt, root, profile, thinking, move(imgs));
+            vector<Message> previous;
+            if (!llm.agent || llm.agent->history().size() == 1) {
+                // Capture before the worker starts. Restore recent visible text only.
+                size_t first = c.messages.size() - 2;
+                size_t bytes = 0;
+                while (first >= 2 && previous.size() < 24) {
+                    const auto &u = c.messages[first - 2], &a = c.messages[first - 1];
+                    bytes += u.content.size() + a.content.size();
+                    if (bytes > 16384) break;
+                    previous.insert(previous.begin(), {Message{Role::User, u.content},
+                                                       Message{Role::Assistant, a.content}});
+                    first -= 2;
+                }
+            }
+            llm.startAgent(move(previous), prompt, root, profile, thinking, move(imgs));
         } else {
             vector<Message> input{
                 {Role::System,

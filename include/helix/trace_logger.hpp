@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace helix {
 
@@ -15,8 +16,12 @@ struct TraceRecord {
     std::string final_text;
     std::string stop_reason;
     std::string loop_reason;
+    std::string finish_reason;
+    bool thinking_enabled = false, thinking_fallback = false;
+    int64_t total_generated = 0;
     int steps = 0;
     int tool_calls = 0;
+    std::vector<std::string> tool_events;
     uint64_t tx_id = 0;
     RequestMetrics metrics;
 };

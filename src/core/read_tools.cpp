@@ -15,7 +15,7 @@ namespace {
 bool is_ignored_dir(const std::string& name) {
     static const std::unordered_set<std::string> kIgnored = {
         ".git", ".svn", ".hg", "build", "out", "dist", "node_modules",
-        ".venv", "venv", "third_party", ".vs", ".idea", ".helix_tool_logs",
+        ".venv", "venv", "third_party", ".vs", ".idea", ".helix_tool_logs", ".helix_traces",
     };
     return kIgnored.count(name) > 0;
 }
@@ -130,11 +130,9 @@ ToolOutput ReadTools::run_read_lines(const std::filesystem::path& file_path,
     int64_t start = 1;
     int64_t end = 200;
     if (const JsonValue* sv = args.get("start"); sv && sv->is_int()) start = std::max<int64_t>(1, sv->i);
-    if (const JsonValue* ev = args.get("end"); ev && ev->is_int()) {
-        end = std::min<int64_t>(ev->i, start + 199);
-    } else {
-        end = start + 199;
-    }
+    const auto* requested = args.get("end");
+    end = start > INT64_MAX - 199 ? INT64_MAX : start + 199;
+    if (requested && requested->is_int()) end = std::min(requested->i, end);
 
     std::ostringstream oss;
     std::string line;
@@ -164,6 +162,10 @@ ToolOutput ReadTools::run_read_lines(const std::filesystem::path& file_path,
     }
     total_lines = lineno;
 
+    if (start > total_lines)
+        return {false, "Start is past EOF. File has " + std::to_string(total_lines) + " lines.", false, {}};
+    if (requested && requested->i > end && total_lines > end)
+        oss << "Range limited to 200 lines. Continue at line " << end + 1 << ".\n";
     oss << "FILE " << to_rel_posix(file_path, workspace_root_)
         << " (lines " << start << "-" << std::min(end, total_lines) << " of " << total_lines << "):\n"
         << body.str();
@@ -221,7 +223,7 @@ ToolOutput ReadTools::run_search_code(const std::filesystem::path& search_root,
             const auto& entry = *it;
             if (guardrails::link(entry.path())) { it.disable_recursion_pending(); continue; }
             if (entry.is_directory(ec)) {
-                if (is_ignored_dir(entry.path().filename().string())) {
+                if (entry.path().filename() == ".worktrees" || is_ignored_dir(entry.path().filename().string())) {
                     it.disable_recursion_pending();
                 }
                 continue;

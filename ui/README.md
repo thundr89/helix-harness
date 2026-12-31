@@ -139,3 +139,17 @@ A parancssori változathoz elég a Basalt almodul. A -DHELIX_BUILD_UI=OFF kapcso
 A **General → RivaTuner overlay** alatt külön állítható a Hide in Helix és a Hide in OpenCode Desktop. A pipa elrejti a számlálót. Az RTSS saját profilja tárolja az EnableOSD beállítást a Helix.exe és az opencode-desktop.exe fájlnévhez. Az azonos nevű más programokra is vonatkozhat. Az alkalmazásfelismerés és a globális kijelzés változatlan marad.
 
 A HelixOverlay.exe segédprogram a Helix.exe mellett legyen. A profilmentéshez Windows-jóváhagyásra lehet szükség. Ha a változás nem azonnali, indítsd újra az érintett alkalmazást. Az opencode-cli.exe és a terminálablakok külön folyamatok.
+
+## Chat és webes keresés
+
+Az Agent Window és az IDE a válaszokat Markdownként jeleníti meg. A Copy az eredeti szöveget másolja. A read_lines legfeljebb 200 sort ad vissza, a search_code literális keresés. Másik worktree kereséséhez add meg a path mezőben annak könyvtárát. Az agent lépésenként legfeljebb nyolc olvasást kezel. Az utolsó lépés után a megmaradt idő- és tokenkeretből még készülhet egy összegzés.
+
+A web_search a modell által összeállított keresőkifejezést külön jóváhagyás nélkül küldi külső szolgáltatónak. Csak nyilvános keresőkifejezést használj. A kérés legfeljebb 512 bájt, a válasz legfeljebb 2 MiB. A Stop megszakítja a keresést. A teljes időkorlát 30 másodperc vagy az agent rövidebb hátralévő ideje.
+
+- Alapesetben a DuckDuckGo Lite kapja meg a keresést. Ha nem ad találatot vagy blokkolja a kérést, az angol Wikipédia keresője is megkapja ugyanazt a kifejezést. Ez csak lexikoncikkeket keres. Blokkoláskor a folyamat öt percig kihagyja a DuckDuckGót.
+- Ha a HELIX indításakor létezik a HELIX_BRAVE_SEARCH_KEY környezeti változó, a kereső kizárólag a Brave Search API-t használja. A kulcsot ne tedd a repóba vagy a chatbe.
+- A .helix_traces/session.jsonl tool_events mezőjében megjelenik az eszköz neve, eredménye és webes keresésnél a szolgáltató. A teljes napló tartalmazza a felhasználói kérést és a végső választ, ezért kezeld privát adatként.
+
+A helix_web_test hálózat nélkül is futtatható. A --live kapcsoló valódi találatot vár el, a CAPTCHA önmagában sikertelen próba.
+
+[MediaWiki kereső API](https://www.mediawiki.org/wiki/API:Search) · [Brave Search API](https://api-dashboard.search.brave.com/api-reference/web/search/get)

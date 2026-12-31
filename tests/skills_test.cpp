@@ -8,7 +8,8 @@ using namespace helix;
 namespace fs = std::filesystem;
 struct Probe : ILlmBackend {
     int calls = 0;
-    bool request = false;
+    bool request = false, force_cap = false, last_thinking = false;
+    std::vector<ParsedToolCall> batch;
     int64_t capacity = 32768;
     bool marker = false;
     bool edit = false, shell = false;
@@ -23,9 +24,15 @@ struct Probe : ILlmBackend {
         return 100;
     }
     BackendStatus generate_stream(RequestId id, const std::vector<Message> &messages,
-                                  const std::vector<ToolSchema> &tools, const SamplingParams &,
+                                  const std::vector<ToolSchema> &tools, const SamplingParams &sampling,
                                   StreamCallback emit, RequestMetrics *) override {
         ++calls;
+        last_thinking = sampling.enable_thinking;
+        if (force_cap && sampling.enable_thinking) {
+            emit({id, StreamEventKind::ReasoningDelta, "hidden"});
+            emit({id, StreamEventKind::Finished, {}, {}, "thinking_cap"});
+            return {};
+        }
         edit = shell = false;
         for (auto &tool : tools) {
             edit |= tool.name == "edit_block";
@@ -35,7 +42,10 @@ struct Probe : ILlmBackend {
         for (auto &m : messages)
             if (m.content.find("fixture-marker") != std::string::npos)
                 marker = true;
-        if (request) {
+        if (!batch.empty()) {
+            for (const auto& tc : batch) emit({id, StreamEventKind::ToolCallComplete, {}, tc});
+            batch.clear();
+        } else if (request) {
             request = false;
             emit({id, StreamEventKind::ToolCallComplete, {},
                   ParsedToolCall{"probe", "run_cmd", R"({"cmd":"echo approved-test"})"}});
@@ -122,6 +132,67 @@ int main() {
               "preflight read-only tools");
     }
 #endif
+    {
+        Probe backend;
+        AgentCore agent(backend, ws, get_builtin_profile("General"));
+        fs::create_directories(ws / ".worktrees/other");
+        std::ofstream(ws / ".worktrees/other/sample.cpp") << "needle-other";
+        std::ofstream source(ws / "sample.cpp");
+        source << "needle-main\n";
+        for (int i = 2; i <= 250; ++i) source << i << "\n";
+        source.close();
+        backend.batch = {{"a", "search_code", R"({"query":"needle-"})"},
+                         {"b", "search_code", R"({"query":"needle-","path":".worktrees/other"})"},
+                         {"c", "read_lines", R"({"path":"sample.cpp","start":1,"end":250})"}};
+        AgentCallbacks cb;
+        std::vector<ToolOutput> output;
+        cb.on_tool_result = [&](const auto&, const ToolOutput& o) { output.push_back(o); };
+        const auto result = agent.run_user_turn("inspect", {}, {}, cb);
+        check(result.ok && result.tool_calls_executed == 3 && output.size() == 3 &&
+              output[0].content.find("needle-main") != std::string::npos &&
+              output[0].content.find("needle-other") == std::string::npos &&
+              output[1].content.find("needle-other") != std::string::npos &&
+              output[2].content.find("L200:") != std::string::npos &&
+              output[2].content.find("L201:") == std::string::npos, "ordered reads, scope and paging");
+        backend.batch = {{"d", "list_dir", "{}"}, {"e", "list_dir", "{}"}};
+        const auto recovery = agent.run_user_turn("repeat", {}, {}, cb);
+        check(recovery.ok && recovery.final_text == "OK" && !recovery.loop_reason.empty() &&
+              !backend.edit && recovery.tool_calls_executed == 1, "duplicate blocked, final answer without tools");
+        ExecutionBudget one;
+        one.max_steps = 1;
+        backend.batch = {{"f", "list_dir", "{}"}};
+        auto summary = agent.run_user_turn("last step", {}, one, cb);
+        check(summary.ok && summary.steps_taken == 2 && summary.final_text == "OK" && !backend.edit,
+              "last read gets a tool-free summary");
+        backend.batch = {{"g", "list_dir", "{}"}, {"h", "list_dir", "{}"}};
+        summary = agent.run_user_turn("last duplicate", {}, one, cb);
+        check(summary.ok && summary.steps_taken == 2 && summary.final_text == "OK" && !backend.edit &&
+              !summary.loop_reason.empty(), "duplicate on last step gets a summary");
+        LoopGuard guard;
+        const std::string path = ".worktrees/runtime-multimodal-sandbox/src/core/read_tools.cpp";
+        guard.feed_stream_text("Read " + path);
+        guard.feed_stream_text(" and search " + path);
+        check(!guard.feed_stream_text(" then inspect " + path).triggered, "recurring filename");
+    }
+    {
+        Probe backend;
+        AgentCore agent(backend, ws, get_builtin_profile("General"));
+        agent.restore_chat({{Role::User,"old"}, {Role::Assistant,"discard this"}});
+        agent.restore_chat({{Role::User,"current"}, {Role::Assistant,"remember this"}});
+        auto root = fs::weakly_canonical(ws).generic_u8string();
+        check(agent.history().size() == 3 && agent.history()[1].content == "current" &&
+              agent.history()[0].content.find(std::string(root.begin(), root.end())) != std::string::npos,
+              "workspace and selected chat");
+        backend.force_cap = true;
+        ExecutionBudget one;
+        one.max_steps = 1;
+        auto r = agent.run_user_turn("question", {}, one, {});
+        check(r.ok && r.thinking_fallback && backend.calls == 2 && !backend.last_thinking &&
+              r.final_text == "OK" && agent.history().size() == 5, "one bounded thinking recovery");
+        backend.force_cap = false;
+        check(agent.run_user_turn("next", {}, one, {}).ok && backend.last_thinking,
+              "thinking setting retained for next turn");
+    }
     fs::remove_all(temp);
     std::cout << "Skill tests failed: " << failures << "\n";
     return failures ? 1 : 0;

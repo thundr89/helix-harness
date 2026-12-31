@@ -9,6 +9,7 @@
 #include "helix/snapshot_manager.hpp"
 #include "helix/tool_schema.hpp"
 #include "helix/trace_logger.hpp"
+#include "helix/web_tools.hpp"
 
 #include <atomic>
 #include <functional>
@@ -46,6 +47,8 @@ struct AgentTurnResult {
     int64_t total_generated_tokens = 0;
     TransactionId tx_id = 0;
     RequestMetrics last_metrics;
+    std::string finish_reason;
+    bool thinking_fallback = false;
 };
 
 class AgentCore {
@@ -56,6 +59,8 @@ public:
 
     /// Resets conversation history and backend KV session (keeps profile & tools).
     void reset();
+    // Restore only visible chat turns. Never replay actions or pending approvals.
+    void restore_chat(const std::vector<Message>& previous);
 
     /// Switch active profile (resets session so prefix cache stays consistent).
     void set_profile(ProfileConfig profile);
@@ -87,6 +92,7 @@ private:
     PermissionManager perm_;
     SnapshotManager snapshots_;
     ReadTools read_tools_;
+    WebTools web_tools_;
     EditTools edit_tools_;
     LoopGuard loop_guard_;
     TraceLogger trace_logger_;

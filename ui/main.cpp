@@ -109,7 +109,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
                                                  : 32,
                                   QS_ALLINPUT);
     }
+    app.chatMarkdown.clear();
     app.artifact.clear();
+    Artifact::releaseCache();
     app.llm.unload();
     imgui_window::shutdown();
     ImGui::DestroyContext();

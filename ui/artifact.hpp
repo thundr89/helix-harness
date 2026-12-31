@@ -6,7 +6,7 @@
 
 struct Artifact {
     struct Picture {
-        std::unique_ptr<imgui_window::Texture> texture;
+        std::shared_ptr<imgui_window::Texture> texture;
         unsigned width = 0, height = 0;
         std::string error;
     };
@@ -15,6 +15,7 @@ struct Artifact {
         Kind kind;
         std::string text;
         int level = 0;
+        bool thumb = false;
         std::vector<std::vector<std::string>> rows;
     };
     bool memoryImage = false;
@@ -24,9 +25,12 @@ struct Artifact {
     std::string title, markdown, error;
     std::vector<Block> blocks;
     std::vector<Picture> pictures;
+    std::filesystem::path chatRoot;
+    static void releaseCache();
     void clear();
     void open(const std::filesystem::path &root, const std::filesystem::path &path);
     void archived(const std::filesystem::path &name, const std::string &data, bool image);
+    void chatText(const std::string &text, const std::filesystem::path &root);
     void reply(const std::filesystem::path &root, const std::string &text);
     bool standalone() const {
         return (memoryImage || !file.empty()) && markdown.empty() && !pictures.empty();
@@ -34,6 +38,7 @@ struct Artifact {
 
   private:
     size_t pixelBudget = 0;
-    void parse(const std::filesystem::path &root);
-    void picture(const std::filesystem::path &root, const std::filesystem::path &path, std::string caption);
+    void parse(const std::filesystem::path &root, bool chat = false);
+    void picture(const std::filesystem::path &root, const std::filesystem::path &path, std::string caption,
+                 bool thumb = false);
 };

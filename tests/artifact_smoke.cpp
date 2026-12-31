@@ -58,6 +58,14 @@ int main() {
         check(!a.error.empty()&&a.markdown.empty(),"outside document");
         a.clear();
         app.chats[0].messages.push_back({Role::Assistant,"# Hello\n![image](ui/agent.png)"});
+        frame(0);
+        check(!app.chatMarkdown.empty() && !app.chatMarkdown[0].blocks.empty() &&
+              app.chatMarkdown[0].blocks.front().kind == Artifact::Heading &&
+              app.chatMarkdown[0].pictures.size() == 1 && app.chatMarkdown[0].pictures[0].texture, "inline Markdown workspace thumbnail");
+        app.chats[0].messages[0].content += "\n- **bold** and `code`\n~~~cpp\nint x;\n~~~\nA|B\n---|---\n1|2";
+        frame(0);
+        check(!app.chatMarkdown[0].blocks.empty() && app.chatMarkdown[0].blocks.back().kind == Artifact::Table &&
+              app.chatMarkdown[0].markdown == app.chats[0].messages[0].content, "incremental chat formatting");
         app.toggleArtifact();
         id=imageId();
         check(a.title=="Agent response"&&id&&frame(id),"chat preview");
@@ -70,6 +78,7 @@ int main() {
             a.clear();
         }
     }
+    Artifact::releaseCache();
     imgui_window::shutdown();
     ImGui::DestroyContext();
     DestroyWindow(hwnd);

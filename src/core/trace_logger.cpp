@@ -81,8 +81,19 @@ bool TraceLogger::log_turn(const TraceRecord& rec, std::string& err) const {
         << "\"final_text\":" << json_str(rec.final_text) << ","
         << "\"stop_reason\":" << json_str(rec.stop_reason) << ","
         << "\"loop_reason\":" << json_str(rec.loop_reason) << ","
+        << "\"thinking_enabled\":" << (rec.thinking_enabled ? "true" : "false") << ","
+        << "\"thinking_fallback\":" << (rec.thinking_fallback ? "true" : "false") << ","
+        << "\"finish_reason\":" << json_str(rec.finish_reason) << ","
+        << "\"reasoning_tokens\":" << rec.metrics.reasoning_tokens << ","
+        << "\"turn_generated_tokens\":" << rec.total_generated << ","
         << "\"steps\":" << rec.steps << ","
         << "\"tool_calls\":" << rec.tool_calls << ","
+        << "\"tool_events\":[";
+    for (size_t i = 0; i < rec.tool_events.size(); ++i) {
+        if (i) oss << ",";
+        oss << json_str(rec.tool_events[i]);
+    }
+    oss << "],"
         << "\"tx_id\":" << rec.tx_id << ","
         << "\"prompt_tokens\":" << rec.metrics.prompt_tokens << ","
         << "\"reused_prompt_tokens\":" << rec.metrics.reused_prompt_tokens << ","

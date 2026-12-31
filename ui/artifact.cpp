@@ -3,6 +3,7 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <cmath>
+#include <map>
 
 namespace {
 using Microsoft::WRL::ComPtr;
@@ -11,7 +12,71 @@ bool validUtf8(const string &s) {
            (s.empty() ||
             MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), int(s.size()), nullptr, 0) > 0);
 }
+// Decoded textures outlive Artifact::clear() so chat re-parses during
+// streaming reuse the GPU upload instead of decoding every frame.
+struct PicCache {
+    struct Entry {
+        uintmax_t size = 0;
+        fs::file_time_type mtime{};
+        std::shared_ptr<imgui_window::Texture> tex;
+        unsigned width = 0, height = 0;
+    };
+    std::map<fs::path, Entry> entries;
+    uint64_t pixels = 0;
+
+    bool find(const fs::path &path, uintmax_t size, fs::file_time_type mtime, unsigned &w, unsigned &h,
+              std::shared_ptr<imgui_window::Texture> &out) const {
+        auto it = entries.find(path);
+        if (it == entries.end() || it->second.size != size || it->second.mtime != mtime || !it->second.tex)
+            return false;
+        w = it->second.width;
+        h = it->second.height;
+        out = it->second.tex;
+        return true;
+    }
+    void put(const fs::path &path, uintmax_t size, fs::file_time_type mtime,
+             const std::shared_ptr<imgui_window::Texture> &tex, unsigned w, unsigned h) {
+        const uint64_t px = uint64_t(w) * h;
+        if (auto it = entries.find(path); it != entries.end() && it->second.tex)
+        {
+            pixels -= uint64_t(it->second.width) * it->second.height;
+            entries.erase(it);
+        }
+        while (pixels + px > 16 * 1024 * 1024 && !entries.empty()) {
+            pixels -= uint64_t(entries.begin()->second.width) * entries.begin()->second.height;
+            entries.erase(entries.begin());
+        }
+        entries[path] = Entry{size, mtime, tex, w, h};
+        pixels += px;
+    }
+};
+PicCache pic_cache;
+
 bool decode(Artifact::Picture &pic, const fs::path &path, size_t &budget, const string *data = nullptr) {
+    uintmax_t size = 0;
+    fs::file_time_type mtime{};
+    bool stat_ok = false;
+    if (!data && !path.empty()) {
+        error_code ec;
+        size = fs::file_size(path, ec);
+        mtime = fs::last_write_time(path, ec);
+        stat_ok = !ec;
+        if (stat_ok) {
+            unsigned w, h;
+            std::shared_ptr<imgui_window::Texture> tex;
+            if (pic_cache.find(path, size, mtime, w, h, tex)) {
+                if (uint64_t(w) * h > budget) {
+                    pic.error = "Image memory limit reached.";
+                    return false;
+                }
+                budget -= size_t(w) * h;
+                pic.width = w;
+                pic.height = h;
+                pic.texture = std::move(tex);
+                return true;
+            }
+        }
+    }
     ComPtr<IWICImagingFactory> factory;
     ComPtr<IWICBitmapDecoder> decoder;
     ComPtr<IWICBitmapFrameDecode> frame;
@@ -64,6 +129,8 @@ bool decode(Artifact::Picture &pic, const fs::path &path, size_t &budget, const 
     if (!pic.texture)
         return false;
     budget -= w * h;
+    if (stat_ok)
+        pic_cache.put(path, size, mtime, pic.texture, pic.width, pic.height);
     return true;
 }
 string trimLine(string s) {
@@ -79,6 +146,7 @@ vector<string> cells(const string &row) {
     return values;
 }
 } // namespace
+void Artifact::releaseCache() { pic_cache = {}; }
 void Artifact::clear() {
     float saved = width;
     *this = Artifact{};
@@ -86,12 +154,12 @@ void Artifact::clear() {
     resetScroll = true;
     pixelBudget = 16 * 1024 * 1024;
 }
-void Artifact::picture(const fs::path &root, const fs::path &path, string caption) {
+void Artifact::picture(const fs::path &root, const fs::path &path, string caption, bool thumb) {
     if (pictures.size() >= 8) {
         blocks.push_back({Quote, "Only the first eight images are shown."});
         return;
     }
-    blocks.push_back({Image, move(caption), int(pictures.size())});
+    blocks.push_back({Image, move(caption), int(pictures.size()), thumb});
     auto &pic = pictures.emplace_back();
     auto ext = path.extension().wstring();
     CharLowerBuffW(ext.data(), DWORD(ext.size()));
@@ -162,13 +230,20 @@ void Artifact::reply(const fs::path &root, const string &text) {
     markdown = text;
     parse(root);
 }
-void Artifact::parse(const fs::path &root) {
+void Artifact::chatText(const string &text, const fs::path &root) {
+    if (markdown == text && chatRoot == root) return;
+    clear();
+    chatRoot = root;
+    markdown = text;
+    parse(root, true);
+}
+void Artifact::parse(const fs::path &root, bool chat) {
     istringstream stream(markdown);
     string raw, fence;
     bool table = false;
     while (getline(stream, raw)) {
         if (blocks.size() >= 4096) {
-            blocks.push_back({Quote, "Preview truncated. Use Source to read the entire document."});
+            blocks.push_back({Quote, "Preview truncated. Copy the original to read the entire document."});
             break;
         }
         if (!raw.empty() && raw.back() == '\r')
@@ -204,7 +279,10 @@ void Artifact::parse(const fs::path &root) {
         }
         auto hashes = s.find_first_not_of('#');
         if (hashes >= 1 && hashes <= 6 && hashes < s.size() && s[hashes] == ' ') {
-            blocks.push_back({Heading, s.substr(hashes + 1), int(hashes)});
+            auto label = s.substr(hashes + 1);
+            if (label.size() >= 4 && label.starts_with("**") && label.ends_with("**"))
+                label = label.substr(2, label.size() - 4);
+            blocks.push_back({Heading, move(label), int(hashes)});
             continue;
         }
         auto end = s.find("](");
@@ -215,7 +293,7 @@ void Artifact::parse(const fs::path &root) {
             fs::path rel = fromUtf(name), path;
             if (!root.empty() && !rel.has_root_path() && name.find(':') == name.npos && name.find('\\') != 0)
                 path = ((file.empty() ? root : file.parent_path()) / rel).lexically_normal();
-            picture(root, path, s.substr(2, end - 2));
+            picture(root, path, s.substr(2, end - 2), chat);
             continue;
         }
         if (s.find('|') != s.npos && s.find("---") != s.npos && s.find_first_not_of("|-: \t") == s.npos &&
@@ -355,9 +433,14 @@ void View::artifactPanel(float x, float w) {
         ui::SetScrollY(0);
         a.resetScroll = false;
     }
+    renderMarkdown(a, w - 48, top);
+    ui::EndChild();
+    ui::PopStyleVar();
+}
+
+void View::renderMarkdown(const Artifact &a, float content, float top) {
     auto previous = dl;
     dl = ui::GetWindowDrawList();
-    const float content = w - 48;
     auto wrapped = [&](const string &s, ImFont *font, C color, float limit) {
         ui::PushFont(font);
         ui::PushStyleColor(ImGuiCol_Text, color);
@@ -417,10 +500,12 @@ void View::artifactPanel(float x, float w) {
             case A::Image: {
                 const auto &pic = a.pictures[block.level];
                 if (!pic.texture) {
-                    wrapped(pic.error, caption, muted, content);
+                    wrapped(block.thumb && !s.empty() ? s : pic.error, caption, muted, content);
                     break;
                 }
                 float factor = min(1.f, content / pic.width);
+                if (block.thumb)
+                    factor = min(factor, 128.f / pic.height);
                 if (a.standalone())
                     factor = a.zoom > 0 ? a.zoom : min(factor, (bodyH - top - 62) / pic.height);
                 float iw = pic.width * factor, ih = pic.height * factor;
@@ -455,6 +540,4 @@ void View::artifactPanel(float x, float w) {
             }
         }
     dl = previous;
-    ui::EndChild();
-    ui::PopStyleVar();
 }

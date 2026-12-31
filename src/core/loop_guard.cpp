@@ -24,31 +24,17 @@ LoopVerdict LoopGuard::feed_stream_text(std::string_view text) {
         stream_window_.erase(0, stream_window_.size() - kMaxWindow);
     }
 
-    // Check if the trailing 36-byte block appears >= 3 times inside the rolling window
-    constexpr size_t kBlock = 36;
-    if (stream_window_.size() < kBlock * 3) return {};
-
-    const std::string_view tail(stream_window_.data() + stream_window_.size() - kBlock, kBlock);
-    // Ignore pure whitespace/punctuation blocks
-    bool has_alnum = false;
-    for (unsigned char c : tail) {
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
-            has_alnum = true;
-            break;
-        }
-    }
-    if (!has_alnum) return {};
-
-    int count = 0;
-    size_t pos = 0;
-    while (true) {
-        const size_t hit = stream_window_.find(tail, pos);
-        if (hit == std::string::npos) break;
-        ++count;
-        if (count >= 3) {
-            return {true, "stream_repetition_loop"};
-        }
-        pos = hit + kBlock;
+    // Recurring path names or identifiers in different sentences are not a loop.
+    // Require three adjacent identical spans, allowing for token boundaries.
+    const std::string_view text_window(stream_window_);
+    for (size_t span = 36; span <= text_window.size() / 3; ++span) {
+        const auto tail = text_window.substr(text_window.size() - span);
+        if (tail != text_window.substr(text_window.size() - 2 * span, span) ||
+            tail != text_window.substr(text_window.size() - 3 * span, span)) continue;
+        if (std::any_of(tail.begin(), tail.end(), [](unsigned char ch) {
+                return ch >= 128 || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                       (ch >= '0' && ch <= '9');
+            })) return {true, "stream_repetition_loop"};
     }
     return {};
 }

@@ -22,6 +22,8 @@ struct View : State {
     bool focus = false, scroll = false;
     string filter;
     Artifact artifact;
+    vector<Artifact> chatMarkdown;
+    void renderMarkdown(const Artifact &doc, float content, float top = 0.f);
     local::Tools tools;
     void openLocal(fs::path p);
     void archiveRows(const fs::path&, const wstring&, int, int&);
@@ -485,7 +487,10 @@ struct View : State {
                 continue;
             float y = top + rows++ * 36.f - ui::GetScrollY();
             if (hit("history" + to_string(i), 11, y, left - 54, 32, "", i != chat) && !llm.busy) {
-                if (chat != i) artifact.clear();
+                if (chat != i) {
+                    artifact.clear();
+                    llm.resetSession();
+                }
                 chat = i;
                 scroll = true;
             }
@@ -503,6 +508,7 @@ struct View : State {
         dl = ui::GetWindowDrawList();
         if (del >= 0 && MessageBoxW(win, L"Delete this local conversation?", L"Helix", MB_YESNO) == IDYES) {
             artifact.clear();
+            llm.resetSession();
             chats.erase(chats.begin() + del);
             if (chats.empty())
                 chats.emplace_back();
@@ -622,6 +628,7 @@ struct View : State {
     void agent(float l, float area, bool compact) {
         auto &c = chats[chat];
         float w = min(764.f, area - (compact ? 30 : 64)), x = l + (area - w) * .5f;
+        chatMarkdown.resize(c.messages.size());
         bool empty = c.messages.empty();
         float h = compact ? 155.f : 152.f;
         float y = empty && !compact ? (bodyH - 40) * .5f - 3 : bodyH - h - 51;
@@ -681,12 +688,17 @@ struct View : State {
                     ui::SetClipboardText(m.content.c_str());
                 ui::PopFont();
                 ui::Spacing();
-                ui::PushTextWrapPos(w - 16);
-                if (m.content.empty() && llm.busy)
+                if (m.content.empty() && llm.busy) {
                     ui::TextDisabled("%s", llm.loaded ? "Generating..." : "Loading model...");
-                else
+                } else if (user || m.content.size() > 1024 * 1024) {
+                    ui::PushTextWrapPos(w - 16);
                     ui::TextUnformatted(m.content.c_str());
-                ui::PopTextWrapPos();
+                    ui::PopTextWrapPos();
+                } else if (!m.content.empty()) {
+                    auto &doc = chatMarkdown[i];
+                    doc.chatText(m.content, root);
+                    renderMarkdown(doc, max(32.f, ui::GetContentRegionAvail().x - 6));
+                }
                 ui::Dummy({1, 20});
                 ui::PopID();
             }

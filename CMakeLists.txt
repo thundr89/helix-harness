@@ -25,6 +25,7 @@ add_library(helix_core STATIC
     src/core/guardrails.cpp
     src/core/permission_manager.cpp
     src/core/read_tools.cpp
+    src/core/web_tools.cpp
     src/core/snapshot_manager.cpp
     src/core/edit_tools.cpp
     src/core/loop_guard.cpp
@@ -37,7 +38,9 @@ target_include_directories(helix_core PUBLIC
 )
 target_compile_features(helix_core PUBLIC cxx_std_20)
 if(WIN32)
-    target_link_libraries(helix_core PUBLIC shell32 ole32 uuid user32 userenv advapi32)
+    target_link_libraries(helix_core PUBLIC shell32 ole32 uuid user32 userenv advapi32 winhttp)
+    add_executable(helix_web_test EXCLUDE_FROM_ALL tests/web_test.cpp)
+    target_link_libraries(helix_web_test PRIVATE helix_core)
     add_executable(helix_shell_test EXCLUDE_FROM_ALL tests/shell_test.cpp)
     target_link_libraries(helix_shell_test PRIVATE helix_core)
     add_executable(helix_guardrails_test EXCLUDE_FROM_ALL tests/guardrails_test.cpp)

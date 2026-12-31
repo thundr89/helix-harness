@@ -137,6 +137,13 @@ PermissionResult PermissionManager::check_tool(const ParsedToolCall& call, const
         return res;
     }
 
+    // Read-only network tool: HTTPS to search providers, no filesystem access.
+    if (call.name == "web_search") {
+        res.decision = PermissionDecision::Allow;
+        res.reason = "public HTTPS search";
+        return res;
+    }
+
     res.decision = PermissionDecision::Deny;
     res.reason = "unknown tool '" + call.name + "'";
     return res;

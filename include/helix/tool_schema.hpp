@@ -67,7 +67,7 @@ struct ToolSpec {
     ToolSchema to_tool_schema() const;
 };
 
-/// Returns the 6 core HELIX tools with their Phase 0C / v2 design token limits.
+/// Returns the 7 core HELIX tools with their Phase 0C / v2 design token limits.
 std::vector<ToolSpec> builtin_helix_tools();
 
 /// Builds the Basalt Guard grammar JSON object for a tool list.

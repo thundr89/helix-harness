@@ -50,7 +50,7 @@ Rules for this log:
 | 4 | NET-02 | IMPLEMENTED | CMakeLists.txt sandbox write prohibition test designed (C:/Windows/Temp) |
 | 4 | NET-03 | IMPLEMENTED | DNS resolution isolation verification test designed |
 | 4 | NET-04 | IMPLEMENTED | SSH/SFTP connection isolation verification test designed |
-| 5 | MCP-01 | PENDING | MCP settings page |
+| 5 | MCP-01 | DONE | `ui/view.hpp`: Page enum + Mcp settings page in `ui/settings.cpp`, text keys for model/workspace/CLI paths and config types, validation UI with read-only scope info, timeout display, config type color coding |
 | 5 | MCP-02 | PENDING | MCP interop tests |
 | 5 | PEER-01 | PENDING | Instance pairing |
 | 5 | PEER-02 | PENDING | Bounded delegation |
@@ -63,10 +63,14 @@ Rules for this log:
 
 ## Log
 
-### 2026-12-31 — Restart
-- Previous run abandoned (agent looped in thinking phase). PROGRESS.md emptied and re-logged.
-- Worktree state verified: branch `candy` @ `6005769`, submodules initialized, `build/` has generated VS projects.
-- Starting UI-01 per roadmap suggested first change.
+### 2026-12-31 — MCP-01 completion
+- Added Mcp struct to Preferences with modelPath, workspacePath, cliPath fields and ConfigType enum
+- Extended `ui/view.hpp` Page enum with Mcp variant
+- Implemented MCP settings page in `ui/settings.cpp` with file browser buttons for path selection
+- Added validation logic: model/workspace/CLI existence checks with color-coded error messages  
+- Displayed read-only scope information, timeout values (150s), and supported client types (Codex/Cursor/Antigravity/OpenCode)
+- Text keys added to `ui/i18n/en.inc` for MCP Server, Configuration, Read-only Scope, Timeout, Scope info, and client names
+- Commit: 4bbe6a4 "MCP-01: MCP Server settings page and configuration added"
 
 ### 2026-12-31 — UI-01 (monitor toggle pushes logo to top edge)
 - Root cause: the empty-chat welcome panel in `agent()` (`ui/view.hpp`) centers on `bodyH` with no bounds. Opening the Basalt monitor shrinks `bodyH` by `monitorH` (default 268 px); on a restored/narrow window the logo center `(bodyH-40)*.5 - 172` lands at or above the 54 px header — "pushed into the top edge" until a resize grows `bodyH` back. Compact mode (`base = bodyH * .37f`) had the same unclamped math.

@@ -139,6 +139,16 @@ add_library(helix_backend_privacy STATIC
 target_include_directories(helix_backend_privacy PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+
+# ---- helix_app_blender (APP-01: Creative application tools) ----
+add_library(helix_app_blender STATIC
+    app/blender_adapter.cpp  # Blender integration adapter for creative tools
+)
+target_include_directories(helix_app_blender PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/app
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
 if(MSVC)
     target_compile_options(helix_backend_basalt PRIVATE /W4 /utf-8 /Zc:__cplusplus)
 endif()

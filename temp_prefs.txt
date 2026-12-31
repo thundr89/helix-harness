@@ -1,0 +1,7 @@
+At line:1 char:44
++  = Get-Content 'ui/preferences.hpp' -Raw;  | Select-Object -First 100
++                                            ~
+An empty pipe element is not allowed.
+    + CategoryInfo          : ParserError: (:) [], ParentContainsErrorRecordException
+    + FullyQualifiedErrorId : EmptyPipeElement
+ 

@@ -27,6 +27,7 @@ AgentCore::AgentCore(ILlmBackend& backend,
       validator_(builtin_helix_tools()),
       perm_(workspace_root, std::move(profile)),
       read_tools_(perm_.workspace_root(), log_root(perm_.workspace_root()) / ".helix_tool_logs"),
+      git_tools_(perm_.workspace_root(), log_root(perm_.workspace_root()) / ".helix_tool_logs"),
       edit_tools_(perm_.workspace_root(), snapshots_),
       trace_logger_(log_root(perm_.workspace_root()) / ".helix_traces" / "session.jsonl"),
       tool_schemas_(validator_.tool_schemas()) {
@@ -42,7 +43,7 @@ void AgentCore::reset() {
     tool_schemas_ = validator_.tool_schemas();
     std::erase_if(tool_schemas_, [can_edit](const ToolSchema& tool) {
         return tool.name != "read_lines" && tool.name != "list_dir" && tool.name != "search_code" &&
-               tool.name != "web_search" &&
+               tool.name != "web_search" && tool.name != "git_inspect" &&
                !(can_edit && (tool.name == "download_file" || tool.name == "edit_block" || tool.name == "run_cmd" || tool.name == "helix_action"));
     });
     auto system = perm_.profile().system_prompt +
@@ -340,7 +341,7 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
             const auto& call = step_calls[index];
             if (cb.on_tool_call) cb.on_tool_call(call);
             const bool read = call.name == "read_lines" || call.name == "list_dir" || call.name == "search_code" ||
-                              call.name == "web_search";
+                              call.name == "web_search" || call.name == "git_inspect";
             const bool expired = std::chrono::duration<double>(Clock::now() - t0).count() >= budget.max_wall_seconds;
             ToolOutput tout;
             const ValidationResult vr = validator_.validate(call);
@@ -406,6 +407,12 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                         const auto deadline = t0 + std::chrono::duration_cast<Clock::duration>(
                             std::chrono::duration<double>(budget.max_wall_seconds));
                         tout = web_tools_.execute(call, vr.parsed_args, limit, &cancel_requested_, deadline);
+                        ++result.tool_calls_executed;
+                    } else if (call.name == "git_inspect") {
+                        const int limit = vr.matched_spec ? vr.matched_spec->output_token_limit : 1500;
+                        const auto deadline = t0 + std::chrono::duration_cast<Clock::duration>(
+                            std::chrono::duration<double>(budget.max_wall_seconds));
+                        tout = git_tools_.execute(call, vr.parsed_args, limit, &cancel_requested_, deadline);
                         ++result.tool_calls_executed;
                     } else if (call.name == "run_cmd" || call.name == "helix_action") {
                         const auto end = t0 + std::chrono::duration_cast<Clock::duration>(

@@ -91,6 +91,23 @@ PermissionResult PermissionManager::check_tool(const ParsedToolCall& call, const
         return res;
     }
 
+    // Read-only Git inspection of the selected repository (TOOL-03).
+    if (call.name == "git_inspect") {
+        std::string p;
+        if (const JsonValue* pv = parsed_args.get("path"); pv && pv->is_string()) {
+            p = pv->s;
+        }
+        std::string perr;
+        if (!resolve_workspace_path(p, res.resolved_path, perr)) {
+            res.decision = PermissionDecision::Deny;
+            res.reason = perr;
+            return res;
+        }
+        res.decision = PermissionDecision::Allow;
+        res.reason = "read-only Git inspection";
+        return res;
+    }
+
     // Workspace-scoped file modification (requires snapshot in Phase 1B)
     if (call.name == "download_file") {
         auto url = parsed_args.get("url"), path = parsed_args.get("path");

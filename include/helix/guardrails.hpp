@@ -28,6 +28,8 @@ inline std::vector<ToolPolicy> effective_policy(bool can_edit) {
     const Access write = can_edit ? Access::Approval : Access::Disabled;
     return {
         {"read_lines", "Read, list and search files", Access::Allowed, "no network"},
+        {"git_inspect", "Git status, diff, log, show, blame and branches", Access::Allowed,
+         "no network: read-only inspection of the selected repository (libgit2 or hardened git.exe)"},
         {"web_search", "Web search", Access::Allowed, "network: public HTTPS to search providers, no file access"},
         {"download_file", "Download file", write,
          "network: one approved direct public HTTPS URL, up to 64 MiB, no redirects, new workspace file only"},

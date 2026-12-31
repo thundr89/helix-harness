@@ -32,10 +32,12 @@ add_library(helix_core STATIC
     src/core/shell_tools.cpp
     src/core/trace_logger.cpp
     src/core/agent_core.cpp
+    src/core/git_tools.cpp
 )
 target_include_directories(helix_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+target_link_libraries(helix_core PRIVATE libgit2package)
 target_compile_features(helix_core PUBLIC cxx_std_20)
 if(WIN32)
     target_link_libraries(helix_core PUBLIC shell32 ole32 uuid user32 userenv advapi32 winhttp ws2_32)
@@ -59,6 +61,13 @@ add_executable(helix_read_tools_test EXCLUDE_FROM_ALL tests/read_tools_test.cpp)
 target_link_libraries(helix_read_tools_test PRIVATE helix_core)
 if(MSVC)
     target_compile_options(helix_read_tools_test PRIVATE /utf-8 /W4)
+endif()
+
+# TOOL-03: dual-backend Git inspection compared on a rename/untracked/Unicode/binary fixture.
+add_executable(helix_git_test EXCLUDE_FROM_ALL tests/git_inspect_test.cpp)
+target_link_libraries(helix_git_test PRIVATE helix_core libgit2package)
+if(MSVC)
+    target_compile_options(helix_git_test PRIVATE /utf-8 /W4)
 endif()
 
 add_executable(helix_skills_test EXCLUDE_FROM_ALL tests/skills_test.cpp)

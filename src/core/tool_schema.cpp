@@ -410,6 +410,20 @@ std::vector<ToolSpec> builtin_helix_tools() {
             },
         },
         ToolSpec{
+            "git_inspect",
+            "Read-only Git status for the selected repository: status, diff, staged diff, log, show, blame and branch listing. Never modifies the working tree, index, refs or configuration.",
+            1500,
+            {
+                {"operation", ParamType::String, true, true, std::nullopt, std::nullopt,
+                 {"status", "diff", "staged_diff", "log", "show", "blame", "branches"},
+                 "Inspection to run"},
+                {"path", ParamType::String, false, false, std::nullopt, std::nullopt, {}, "Workspace-relative file (show/blame/diff) or subfolder (status); default whole repo"},
+                {"rev", ParamType::String, false, false, std::nullopt, std::nullopt, {}, "Revision or ref for diff/show/log; default HEAD. Blame always inspects HEAD and rejects rev"},
+                {"limit", ParamType::Integer, false, false, 1, 200, {}, "Max entries for log/branches (default 30)"},
+                {"start_line", ParamType::Integer, false, false, 1, std::nullopt, {}, "First line for blame output"},
+            },
+        },
+        ToolSpec{
             "download_file",
             "Download a public HTTPS URL to a new relative workspace file. No redirects. Requires approval.",
             300,

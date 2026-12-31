@@ -8,10 +8,8 @@ endfunction()
 require_submodule(basalt CMakeLists.txt)
 add_subdirectory(basalt)
 
-if(NOT HELIX_BUILD_UI)
-    return()
-endif()
-
+# libgit2 backs helix_core's read-only Git inspection backend (TOOL-03), so
+# it is configured even when the UI is disabled.
 require_submodule(libgit2 CMakeLists.txt)
 block()
     set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
@@ -26,6 +24,11 @@ block()
     add_subdirectory(libgit2 EXCLUDE_FROM_ALL)
 endblock()
 target_include_directories(libgit2package SYSTEM INTERFACE "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/libgit2/include>")
+
+if(NOT HELIX_BUILD_UI)
+    return()
+endif()
+
 require_submodule(imgui imgui.cpp)
 require_submodule(ImGuiColorTextEdit TextEditor.cpp)
 if(NOT DEFINED ENV{VULKAN_SDK} AND NOT DEFINED Vulkan_ROOT)

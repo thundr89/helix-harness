@@ -17,6 +17,8 @@ struct Component {
 };
 
 inline constexpr Component components[] = {
+    {"libcurl", "Daniel Stenberg and contributors", "curl license", "https://curl.se/", "HTTP transport for compatible providers."},
+    {"JSON for Modern C++", "Niels Lohmann", "MIT License", "https://json.nlohmann.me/", "Provider and connector messages."},
     {"Basalt", "Jesús Gulfo", "MIT License", "https://github.com/jesdga95/basalt",
      "Local inference engine that runs the coding models."},
     {"Dear ImGui", "Omar Cornut", "MIT License", "https://github.com/ocornut/imgui",

@@ -127,7 +127,8 @@ static string runProcess(const fs::path &exe, const fs::path &cwd, const vector<
     DWORD code = 0;
     if (WaitForSingleObject(pi.hProcess, 1000) != WAIT_OBJECT_0 || !GetExitCodeProcess(pi.hProcess, &code) ||
         code)
-        throw runtime_error(exe == sevenZip()
+        throw runtime_error(exe.filename() == L"python.exe" ? "MCP failed. Check dev/mcp/requirements.txt and paths." :
+                            exe == sevenZip()
                                 ? "7-Zip cannot read this archive or member. Check encryption and format."
                                 : "Git failed. Check repository, identity and permissions.");
     return result;
@@ -137,6 +138,22 @@ string run(const fs::path &exe, const fs::path &cwd, const vector<wstring> &args
     if (exe.empty() || (exe != gitExe() && exe != sevenZip()))
         throw runtime_error("Install Git for Windows or 7-Zip in Program Files.");
     return runProcess(exe, cwd, args, limit);
+}
+
+string mcpConfig(const fs::path &python, const fs::path &server, const fs::path &workspace,
+                 const fs::path &model, const fs::path &cli, const wstring &client) {
+    if (!model.native().starts_with(L"lmstudio:") && (!model.is_absolute() || !fs::is_regular_file(model)))
+        throw runtime_error("Select a Basalt model or enter lmstudio:MODEL_ID.");
+    for (auto &path : {python,server,cli})
+        if (!path.is_absolute() || !fs::is_regular_file(path))
+            throw runtime_error("Select existing absolute paths for Python, server, model and CLI.");
+    if (!workspace.is_absolute() || !fs::is_directory(workspace) || workspace == workspace.root_path())
+        throw runtime_error("Select a project directory.");
+    if (python.filename() != L"python.exe" || cli.filename() != L"helix_agent_cli.exe")
+        throw runtime_error("Select python.exe and helix_agent_cli.exe.");
+    return runProcess(python,server.parent_path(),{L"-I",L"-X",L"utf8",server.native(),
+        L"--workspace",workspace.native(),L"--model",model.native(),L"--cli",cli.native(),
+        L"--config",client},65536);
 }
 
 string translate(const string &text, bool toHungarian, const atomic_bool *cancel) {

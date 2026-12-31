@@ -31,6 +31,7 @@ add_library(helix_core STATIC
     src/core/loop_guard.cpp
     src/core/shell_tools.cpp
     src/core/trace_logger.cpp
+    src/core/connectors.cpp
     src/core/agent_core.cpp
     src/core/git_tools.cpp
 )
@@ -54,9 +55,9 @@ if(WIN32)
     # host (control) and inside the AppContainer sandbox (renamed/nested/scripted/build hook).
     add_executable(helix_net_probe EXCLUDE_FROM_ALL tests/net_probe.cpp)
     target_link_libraries(helix_net_probe PRIVATE ws2_32)
-    # NET-01 / POL-02: network isolation test that runs probe inside AppContainer via run_cmd
+    # net_test exercises real denial and path constraints, without contacting external hosts.
     add_executable(net_test EXCLUDE_FROM_ALL tests/net_test.cpp)
-    target_link_libraries(net_test PRIVATE shell32 ole32 uuid user32 advapi32 ws2_32 userenv)
+    target_link_libraries(net_test PRIVATE helix_core helix_backend_privacy helix_backend_cloud)
     add_executable(helix_guardrails_test EXCLUDE_FROM_ALL tests/guardrails_test.cpp)
     target_link_libraries(helix_guardrails_test PRIVATE helix_core)
 endif()
@@ -118,36 +119,14 @@ target_link_libraries(helix_backend_basalt
         CUDA::cudart_static
 )
 
-# ---- helix_backend_cloud (Azure/OpenAI API backend, API-01) -----
-add_library(helix_backend_cloud STATIC
-    src/backend/cloud_provider.cpp
-    src/backend/azure_backend.cpp  # New: Azure/OpenAI HTTP API implementation
-)
-target_include_directories(helix_backend_cloud PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend
-)
-target_link_libraries(helix_backend_cloud
-    PRIVATE
-        helix_core
-)
-
-# ---- helix_backend_privacy (API-02: Privacy & Reliability controls) -----
-add_library(helix_backend_privacy STATIC
-    src/backend/cloud_privacy.cpp  # Privacy redaction, rate limiting, metrics
-)
-target_include_directories(helix_backend_privacy PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-)
-
-# ---- helix_app_blender (APP-01: Creative application tools) ----
-add_library(helix_app_blender STATIC
-    app/blender_adapter.cpp  # Blender integration adapter for creative tools
-)
-target_include_directories(helix_app_blender PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/app
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-)
+include(third_party/http.cmake)
+target_link_libraries(helix_core PRIVATE nlohmann_json::nlohmann_json)
+add_library(helix_backend_privacy STATIC src/backend/cloud_privacy.cpp)
+target_include_directories(helix_backend_privacy PUBLIC include)
+target_link_libraries(helix_backend_privacy PRIVATE nlohmann_json::nlohmann_json)
+add_library(helix_backend_cloud STATIC src/backend/cloud_provider.cpp)
+target_include_directories(helix_backend_cloud PUBLIC include)
+target_link_libraries(helix_backend_cloud PRIVATE helix_backend_privacy CURL::libcurl nlohmann_json::nlohmann_json)
 
 if(MSVC)
     target_compile_options(helix_backend_basalt PRIVATE /W4 /utf-8 /Zc:__cplusplus)
@@ -183,7 +162,7 @@ basalt_embed_manifest(helix_0c_cli)
 add_executable(helix_agent_cli
     src/cli/helix_agent_cli.cpp
 )
-target_link_libraries(helix_agent_cli PRIVATE
+target_link_libraries(helix_agent_cli PRIVATE helix_backend_cloud
     helix_backend_basalt
     helix_core
 )
@@ -191,6 +170,14 @@ if(MSVC)
     target_compile_options(helix_agent_cli PRIVATE /W4 /utf-8 /Zc:__cplusplus)
 endif()
 basalt_embed_manifest(helix_agent_cli)
+function(helix_http_licenses target)
+    add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/third_party/curl-COPYING.txt"
+            "${CMAKE_SOURCE_DIR}/third_party/nlohmann-json-LICENSE.txt"
+            "$<TARGET_FILE_DIR:${target}>/")
+endfunction()
+helix_http_licenses(helix_agent_cli)
 
 function(helix_attach_qwen4 target)
     add_custom_command(TARGET ${target} POST_BUILD

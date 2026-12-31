@@ -12,14 +12,14 @@ import peer
 
 
 @asynccontextmanager
-async def channels():
+async def channels(timeout=7):
     ready = asyncio.get_running_loop().create_future()
     server = await asyncio.start_server(lambda r, w: ready.set_result(peer.Channel(r, w)), "127.0.0.1", 0)
     async with server:
         client = peer.Channel(*await asyncio.open_connection(*server.sockets[0].getsockname()))
         host = await ready
         try:
-            async with asyncio.timeout(7):
+            async with asyncio.timeout(timeout):
                 yield host, client
         finally:
             client.writer.close()

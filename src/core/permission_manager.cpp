@@ -1,3 +1,4 @@
+#include <helix/connectors.hpp>
 #include "helix/git_tools.hpp"
 #include "helix/guardrails.hpp"
 #include "helix/permission_manager.hpp"
@@ -74,6 +75,9 @@ bool PermissionManager::resolve_workspace_path(const std::string& rel_or_abs,
 
 PermissionResult PermissionManager::check_tool(const ParsedToolCall& call, const JsonValue& parsed_args) const {
     PermissionResult res;
+
+    if (call.name=="ssh" || call.name=="ftp" || call.name=="blender" || call.name=="comfyui")
+        return connectors::preview(workspace_root_,call);
 
     // Workspace-scoped read-only tools
     if (call.name == "read_lines" || call.name == "search_code" || call.name == "list_dir") {

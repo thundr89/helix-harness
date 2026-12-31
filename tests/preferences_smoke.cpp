@@ -24,11 +24,15 @@ int main() {
     base.translatePreviews = false;
     base.fontSize = 20;
     base.profile = "General";
+    base.mcp = {"a b.basalt","D:\\workspace","helix_agent_cli.exe","python.exe",3};
+    base.models.at("compatible").values["endpoint"] = "https://example.test/v1/chat/completions";
     std::ostringstream out;
     base.write(out);
     Preferences restarted;
     std::istringstream in(out.str());
     restarted.read(in);
+    check(restarted.mcp == base.mcp, "MCP configuration round trip");
+    check(restarted.models.at("compatible") == base.models.at("compatible"), "compatible endpoint round trip");
     check(!restarted.translatePreviews, "off survives restart");
     check(restarted.fontSize == 20 && restarted.profile == "General", "other fields survive");
 

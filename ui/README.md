@@ -42,7 +42,9 @@ A **Refresh** a lemezre mentett állapotot olvassa be. Kattints egy fájlra a di
 
 A **Settings → Backends → Basalt media runtime** a Basalt saját betöltőjének eredményét mutatja. Az állóképekhez a Basalt stb_image-et, az Artifact a Windows képdekóderét használja. Videóhoz az avformat, avcodec, avutil és swscale egymással kompatibilis DLL-jei szükségesek. Az ffmpeg.exe önmagában nem elég. A HELIX chat továbbra is szöveges.
 
-A betöltő a program könyvtárában és a PATH-on keres. Opcionálisan állítsd be a HELIX_FFMPEG_DIR CMake-változót egy megbízható DLL-könyvtárra. Ezt a HELIX csak az induláskori betöltéshez adja hozzá a folyamat keresési útvonalához. A rendszerbeállítások nem változnak.
+Windows alatt a build az EXE melletti `ffmpeg` és `7zip` mappákba másolja a jegyzék szerinti fájlokat. A `third_party/runtime/stage.cmake` csomagonként teljes, SHA-256 alapján ellenőrzött készletet keres. Elsőként a megadott `HELIX_FFMPEG_DIR` vagy `HELIX_7ZIP_DIR` mappát vizsgálja, majd a megfelelő `third_party/runtime` almappát. Ha nincs explicit forrás, a Program Files alatti Blender és 7-Zip telepítéseket is ellenőrzi. Az érvényes célmappát megőrzi.
+
+Kiadási konfigurálásnál a `-DHELIX_REQUIRE_RUNTIME=ON` kötelezővé teszi mindkét készletet. Enélkül hiány esetén figyelmeztetést kapsz. Már lefordított alkalmazás mellett a `cmake --build build --config Release --target helix_runtime` külön is futtatható, mindig szigorú ellenőrzéssel. A DLL-ek nem kerülnek a Git-tárba.
 
 ~~~powershell
 git submodule update --init third_party/libgit2

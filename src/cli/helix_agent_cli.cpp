@@ -1,3 +1,4 @@
+#include <helix/cloud_provider.hpp>
 #include "helix/agent_core.hpp"
 #include "helix/skills.hpp"
 #include "helix/guardrails.hpp"
@@ -430,9 +431,13 @@ int delegate_read(const std::string& model, const std::filesystem::path& ws) {
     while (std::cin.get(c) && task.size() <= 16384) task.push_back(c);
     if (task.empty() || task.size() > 16384 || !std::filesystem::is_directory(ws) ||
         !helix::guardrails::writable(ws, ws)) return 2;
-    helix::BasaltLocalBackend backend;
+    const bool lm = model.starts_with("lmstudio:");
+    std::unique_ptr<helix::ILlmBackend> instance;
+    if (lm) instance = helix::compatible_backend("http://127.0.0.1:1234/v1/chat/completions",false,true);
+    else instance = std::make_unique<helix::BasaltLocalBackend>();
+    auto &backend = *instance;
     helix::ModelConfig cfg;
-    cfg.model_path = model;
+    cfg.model_path = lm ? model.substr(9) : model;
     cfg.max_context = 32768;
     cfg.kv_format = "fp8";
     cfg.kv_pool_full = true;
@@ -445,13 +450,21 @@ int delegate_read(const std::string& model, const std::filesystem::path& ws) {
         "Only inspect the requested workspace. Cite relative paths and lines. Do not return secrets.";
     helix::AgentCore agent(backend, ws, profile);
     helix::SamplingParams sp;
-    sp.max_tokens = 1536;
+    sp.max_tokens = lm ? 512 : 1536;
+    if (lm) sp.temperature = 0.f;
     sp.enable_thinking = false;
     helix::ExecutionBudget budget;
     budget.local_read_only = true;
     budget.max_steps = 6;
     budget.max_wall_seconds = 100;
-    auto result = agent.run_user_turn(task, sp, budget, {});
+    helix::AgentCallbacks cb;
+    bool inspected = false;
+    cb.on_tool_result = [&](const auto &, const auto &output) { inspected |= output.ok; };
+    auto result = agent.run_user_turn(task, sp, budget, cb);
+    if (result.ok && !inspected) {
+        std::cerr << "No successful workspace read. Refusing an unverified review.\n";
+        return 5;
+    }
     if (!result.ok || result.final_text.empty()) {
         std::cerr << result.stop_reason << " " << result.error << "\n";
         return 4;

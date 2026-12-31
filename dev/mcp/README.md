@@ -4,6 +4,8 @@ A külső kliens stdio-n indítja a Python MCP-szervert. Az egyetlen eszköz a `
 
 A külső agent a megadott mappa olvasható tartalmát lekérheti és a választ felhőbe továbbíthatja. Csak megosztható projektet adj meg. A szerver nem szűri megbízhatóan a forrásba írt titkokat. A modell kizárólag listázást, keresést és fájlolvasást kap, külső hálózatot, shellt, letöltést, szerkesztést, skillbetöltést és perzisztens beszélgetésnaplót nem. A visszatérő szöveg ellenőrizendő javaslat.
 
+Az LM Studio helyben betöltött modellje is választható a modellfájl helyett. Például a `lmstudio:qwen/qwen3.5-9b` érték a 127.0.0.1:1234 végpontra irányítja a kérést. Ekkor nincs új Basalt-betöltés. A HELIX Settings → MCP lapon a Test a megadott Python és a függőségek elérhetőségét ellenőrzi. Az Export új fájlt készít a HelixUI mappában, meglévőt nem ír felül.
+
 ## Telepítés
 
 A worktree gyökeréből, a Release helix_agent_cli cél fordítása után, Python 3.11 használatával. A modell elérési útja a saját helyi csomagra mutasson.

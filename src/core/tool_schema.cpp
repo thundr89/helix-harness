@@ -373,7 +373,19 @@ ToolSchema ToolSpec::to_tool_schema() const {
 }
 
 std::vector<ToolSpec> builtin_helix_tools() {
+    auto connector = [](std::string name,std::string description,std::vector<std::string> ops) {
+        return ToolSpec{name,description,2000,{
+            {"profile",ParamType::String,true,true,{},{},{},"User-configured profile name"},
+            {"action",ParamType::String,true,true,{},{},ops,"Operation requiring explicit approval"},
+            {"path",ParamType::String,false,true,{},{},{},"Workspace file. Downloads require a new name"},
+            {"item",ParamType::String,false,true,{},{},{},"Remote filename, command alias or prompt ID"},
+            {"index",ParamType::Integer,false,false,0,1000,{},"Output image index"}}};
+    };
     return {
+        connector("ssh","Managed SSH and SFTP. Only configured command aliases.",{"list","download","upload","command"}),
+        connector("ftp","Managed FTP or FTPS transfers.",{"list","download","upload"}),
+        connector("blender","Inspect a trusted blend or render a disposable copy.",{"version","inspect","preview"}),
+        connector("comfyui","Approved ComfyUI API workflow or owned job.",{"discover","validate","submit","status","cancel","collect"}),
         ToolSpec{
             "read_lines",
             "Read 1-based inclusive lines or outline (200 results per page). For log suffixes use mode=tail with lines or bytes.",

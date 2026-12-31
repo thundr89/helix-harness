@@ -52,7 +52,22 @@ add_library(helix_imgui STATIC
 )
 target_include_directories(helix_imgui SYSTEM PUBLIC imgui imgui/misc/cpp)
 
-add_library(helix_editor STATIC ImGuiColorTextEdit/TextEditor.cpp)
+find_package(Git REQUIRED)
+set(editor_dir "${CMAKE_CURRENT_BINARY_DIR}/editor")
+set(editor_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/editor-shift.patch")
+file(MAKE_DIRECTORY "${editor_dir}/staging")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${editor_patch}" ImGuiColorTextEdit/TextEditor.cpp)
+file(READ ImGuiColorTextEdit/TextEditor.cpp editor_source)
+file(WRITE "${editor_dir}/staging/TextEditor.cpp" "${editor_source}")
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}"
+    "${GIT_EXECUTABLE}" apply --no-index --whitespace=nowarn "${editor_patch}"
+    WORKING_DIRECTORY "${editor_dir}/staging" COMMAND_ERROR_IS_FATAL ANY)
+configure_file("${editor_dir}/staging/TextEditor.cpp" "${editor_dir}/TextEditor.cpp" COPYONLY)
+file(READ "${editor_dir}/TextEditor.cpp" patched_source)
+if(NOT patched_source MATCHES "IDE-01: Shift")
+    message(FATAL_ERROR "Editor selection patch did not apply")
+endif()
+add_library(helix_editor STATIC "${editor_dir}/TextEditor.cpp")
 target_include_directories(helix_editor SYSTEM PUBLIC ImGuiColorTextEdit)
 target_link_libraries(helix_editor PUBLIC helix_imgui)
 

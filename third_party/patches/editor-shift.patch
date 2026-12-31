@@ -1,0 +1,35 @@
+diff --git a/TextEditor.cpp b/TextEditor.cpp
+index 28145d7..5eab6d5 100644
+--- a/TextEditor.cpp
++++ b/TextEditor.cpp
+@@ -783,12 +783,25 @@ void TextEditor::HandleMouseInputs()
+ 
+ 	if (ImGui::IsWindowHovered())
+ 	{
+-		if (!shift && !alt)
++		auto click = ImGui::IsMouseClicked(0);
++		auto doubleClick = ImGui::IsMouseDoubleClicked(0);
++		auto t = ImGui::GetTime();
++		auto tripleClick = click && !doubleClick && (mLastClick != -1.0f && (t - mLastClick) < io.MouseDoubleClickTime);
++
++		// IDE-01: Shift+click extends the selection from the selection anchor
++		// to the clicked position (the caret follows the click). Previously
++		// the whole handler was gated on !shift && !alt, so Shift+click did
++		// nothing at all.
++		if (click && shift && !doubleClick && !tripleClick)
++		{
++			auto pos = ScreenPosToCoordinates(ImGui::GetMousePos());
++			mState.mCursorPosition = pos;
++			mInteractiveEnd = pos;
++			SetSelection(mInteractiveStart, pos, SelectionMode::Normal);
++			mLastClick = -1.0f; // a shifted click must not seed double/triple chains
++		}
++		else if (!shift && !alt)
+ 		{
+-			auto click = ImGui::IsMouseClicked(0);
+-			auto doubleClick = ImGui::IsMouseDoubleClicked(0);
+-			auto t = ImGui::GetTime();
+-			auto tripleClick = click && !doubleClick && (mLastClick != -1.0f && (t - mLastClick) < io.MouseDoubleClickTime);
+ 
+ 			/*
+ 			Left mouse button triple click

@@ -1,5 +1,7 @@
 # Candy branch review
 
+**Historical findings.** For the subsequent fixes, retired placeholders, test coverage and remaining limitations see [the remediation notes](candy-remediation.md).
+
 Scope covers the changes between main at 1c4f692 and candy at aaa0ef8 before PEER. The review used the Bugbot checklist in place, targeted Release builds and existing tests. The build reused existing dependency libraries with BuildProjectReferences=false. These results do not certify a clean or full build.
 
 | Severity | Location (file:line) | Finding |

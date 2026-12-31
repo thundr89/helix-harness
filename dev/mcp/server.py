@@ -9,14 +9,17 @@ import sys
 from mcp.server.mcpserver import MCPServer
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--model", type=Path, required=True)
+parser.add_argument("--model", required=True)
 parser.add_argument("--workspace", type=Path, required=True)
 parser.add_argument("--cli", type=Path, default=Path(__file__).resolve().parents[2] /
                     "build/Release/helix_agent_cli.exe")
 parser.add_argument("--config", choices=["codex", "cursor", "antigravity", "opencode"])
 args = parser.parse_args()
-model, workspace, cli = (p.resolve(strict=True) for p in (args.model, args.workspace, args.cli))
-if not workspace.is_dir() or workspace.parent == workspace or not cli.is_file() or not model.is_file():
+workspace, cli = (p.resolve(strict=True) for p in (args.workspace, args.cli))
+lm = args.model.startswith("lmstudio:")
+model = args.model if lm else Path(args.model).resolve(strict=True)
+valid_model = bool(model[9:].strip()) if lm else model.is_file()
+if not workspace.is_dir() or workspace.parent == workspace or not cli.is_file() or not valid_model:
     parser.error("Expected a project folder, HELIX CLI and a Basalt model file")
 command = [sys.executable, "-I", str(Path(__file__).resolve()), "--workspace", str(workspace),
            "--model", str(model), "--cli", str(cli)]

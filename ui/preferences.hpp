@@ -55,15 +55,10 @@ struct Preferences {
     std::vector<CustomProfile> customProfiles;
 
     struct Mcp {
-        std::string modelPath;
-        std::string workspacePath;
-        std::string cliPath;
-        enum class ConfigType { codex, opencode } config = Mcp::ConfigType::codex;
-        int configIndex = 0; // 0 = codex, 1 = opencode
+        std::string model, workspace, cli, python;
+        int client = 0;
+        bool operator==(const Mcp &) const = default;
     } mcp;
-
-    static const auto &mcpConfigTypes() { return std::vector<const char *>{McpConfigName(0), McpConfigName(1)}; }
-    inline const char* McpConfigName(int i) { return i == 0 ? "codex" : "opencode"; }
 
     const CustomProfile *custom(const std::string &key) const {
         for (const auto &c : customProfiles)
@@ -134,6 +129,8 @@ struct Preferences {
             << timeout << ' ' << agentTokens << ' ' << chatTokens << ' ' << temperature << ' ' << profile
             << ' ' << provider().id << ' ' << showMonitor << ' ' << externalGit << ' ' << powershell
             << ' ' << translatePreviews << ' ' << helix::i18n::code(uiLanguage) << '\n';
+        out << "mcp " << mcp.client << ' ' << std::quoted(mcp.model) << ' ' << std::quoted(mcp.workspace)
+            << ' ' << std::quoted(mcp.cli) << ' ' << std::quoted(mcp.python) << '\n';
         for (const auto &[id, m] : models) {
             out << id << ' ' << std::quoted(m.model) << ' ' << m.context;
             for (const auto &[key, val] : m.values)
@@ -187,6 +184,14 @@ struct Preferences {
                 p.providerIndex = i;
         while (std::getline(in, row)) {
             std::istringstream line(row);
+            if (row.starts_with("mcp ")) {
+                Mcp m;
+                std::string tag;
+                if (line >> tag >> m.client >> std::quoted(m.model) >> std::quoted(m.workspace)
+                         >> std::quoted(m.cli) >> std::quoted(m.python) && m.client >= 0 && m.client < 4)
+                    p.mcp = std::move(m);
+                continue;
+            }
             if (row.starts_with("cprof ")) {
                 std::string tag, pid, nm, ins, act;
                 if (line >> tag >> pid >> std::quoted(nm) >> std::quoted(ins) && pid.starts_with("custom:")) {
@@ -217,7 +222,9 @@ struct Preferences {
                 if (context == 8192 || context == 16384 || context == 32768 || context == 65536)
                     m.context = context;
                 while (line >> key >> std::quoted(val))
-                    for (auto &option : backend.options)
+                    if (backend.id != "basalt" && key == "endpoint")
+                        m.values[key] = val;
+                    else for (auto &option : backend.options)
                         if (option.key == key && std::find(option.choices.begin(), option.choices.end(),
                                                            val) != option.choices.end())
                             m.values[key] = val;

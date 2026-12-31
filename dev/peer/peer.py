@@ -273,8 +273,14 @@ async def run(a):
         invite = Invitation()
     else:
         a.cli = a.cli.resolve(strict=True)
-        a.model = a.model.resolve(strict=True)
-        if not a.cli.is_file() or a.cli.suffix.lower() != ".exe" or not a.model.is_file():
+        if a.model.startswith("lmstudio:"):
+            if not a.model[9:].strip():
+                raise ValueError("Missing LM Studio model ID")
+        else:
+            a.model = Path(a.model).resolve(strict=True)
+            if not a.model.is_file():
+                raise ValueError("Model file required")
+        if not a.cli.is_file() or a.cli.suffix.lower() != ".exe":
             raise ValueError("Invalid worker or model")
         print("Serving", ascii(record["peer"]), "read-only", ascii(record["root"]))
 
@@ -329,7 +335,7 @@ def main():
             p.add_argument("workspace", type=Path)
         if name == "serve":
             p.add_argument("--cli", type=Path, required=True)
-            p.add_argument("--model", type=Path, required=True)
+            p.add_argument("--model", required=True, help="Local Basalt pack or lmstudio:MODEL_ID")
         if name == "review":
             p.add_argument("task")
             p.add_argument("--id")

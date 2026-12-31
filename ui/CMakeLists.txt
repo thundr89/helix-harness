@@ -5,6 +5,11 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
 
 set(HELIX_FFMPEG_DIR "" CACHE PATH "Optional trusted directory with FFmpeg shared libraries for Basalt video")
 
+set(HELIX_7ZIP_DIR "" CACHE PATH "Optional trusted directory with pinned 7-Zip runtime files")
+option(HELIX_REQUIRE_RUNTIME "Require both pinned FFmpeg and 7-Zip bundles" OFF)
+set(stage_runtime_command "${CMAKE_COMMAND}"
+    "-DFFMPEG_DIR=${HELIX_FFMPEG_DIR}" "-DSEVENZIP_DIR=${HELIX_7ZIP_DIR}")
+set(stage_runtime_script "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/runtime/stage.cmake")
 include(translation.cmake)
 
 # UI-04: version + build revision stamp (mirrors basalt's git_stamp pattern),
@@ -34,6 +39,7 @@ function(configure_ui target)
         helix_imgui
         helix_editor
         helix_imgui_platform
+        helix_backend_cloud
         helix_backend_basalt
         helix_core
         libgit2package
@@ -44,17 +50,11 @@ function(configure_ui target)
         ole32
         shell32
     )
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/runtime/ffmpeg")
+    if(WIN32)
         add_custom_command(TARGET ${target} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_directory
-                "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/runtime/ffmpeg"
-                "$<TARGET_FILE_DIR:${target}>/ffmpeg")
-    endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/runtime/7zip")
-        add_custom_command(TARGET ${target} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_directory
-                "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/runtime/7zip"
-                "$<TARGET_FILE_DIR:${target}>/7zip")
+            COMMAND ${stage_runtime_command} "-DDEST=$<TARGET_FILE_DIR:${target}>"
+                "-DSTRICT=${HELIX_REQUIRE_RUNTIME}" -P "${stage_runtime_script}"
+            VERBATIM)
     endif()
     if(HELIX_NATIVE_TRANSLATOR_ON)
         helix_translation_deps(${target})
@@ -63,10 +63,21 @@ endfunction()
 
 add_executable(Helix WIN32 main.cpp)
 configure_ui(Helix)
+if(WIN32)
+    # Repair an existing output tree without relinking the UI or building CUDA.
+    add_custom_target(helix_runtime
+        COMMAND ${stage_runtime_command} "-DDEST=$<TARGET_FILE_DIR:Helix>"
+            -DSTRICT=ON -P "${stage_runtime_script}"
+        VERBATIM)
+endif()
+helix_http_licenses(Helix)
 helix_attach_qwen4(Helix)
 add_custom_command(TARGET Helix POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/THIRD_PARTY.txt" "$<TARGET_FILE_DIR:Helix>/"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libgit2/COPYING" "$<TARGET_FILE_DIR:Helix>/libgit2-COPYING.txt")
+add_executable(helix_settings_focus_test EXCLUDE_FROM_ALL ../tests/settings_focus_test.cpp)
+configure_ui(helix_settings_focus_test)
+
 add_executable(helix_artifact_test EXCLUDE_FROM_ALL ../tests/artifact_smoke.cpp)
 configure_ui(helix_artifact_test)
 
@@ -78,7 +89,7 @@ add_executable(helix_prefs_test EXCLUDE_FROM_ALL ../tests/preferences_smoke.cpp)
 target_sources(helix_prefs_test PRIVATE backend_registry.cpp)
 target_compile_options(helix_prefs_test PRIVATE /utf-8 /W4 /Zc:__cplusplus)
 target_compile_definitions(helix_prefs_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(helix_prefs_test PRIVATE helix_backend_basalt)
+target_link_libraries(helix_prefs_test PRIVATE helix_backend_cloud helix_backend_basalt)
 
 add_executable(HelixOverlay rtss_profile.cpp)
 target_link_libraries(HelixOverlay PRIVATE advapi32)

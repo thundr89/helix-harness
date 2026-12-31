@@ -520,7 +520,7 @@ struct Runtime {
         if (!loaded) {
             const auto &backend = request.provider();
             pushLog("Loading model: " + shortName(fromUtf(request.model().model)) + " (" + backend.name + ")");
-            engine = backend.create();
+            engine = backend.create(request.model());
             ModelConfig cfg = backend.configuration(request.model());
             auto r = engine->load_model(cfg);
             if (!r.ok) {
@@ -1038,6 +1038,18 @@ struct State : Preferences {
         if ((c.draft.find_first_not_of(" \n\t\r") == string::npos && c.pendingImages.empty()) || llm.busy)
             return;
         error_code ec;
+        if (!provider().fileFilter) {
+            if (!c.pendingImages.empty()) {
+                MessageBoxW(win,L"This provider accepts text only.",L"Helix",MB_OK);
+                return;
+            }
+            auto notice = "Send to " + model().values.at("endpoint") + "\nModel: " + model().model +
+                "\n\nIncludes conversation history, system instructions, selected text and attachments. "
+                "Agent mode also sends tool definitions and results, including project contents. "
+                "This approval covers all steps of this turn.";
+            if (MessageBoxW(win, fromUtf(notice).c_str(), L"Helix - confirm destination",
+                            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES) return;
+        }
         if (provider().fileFilter && !fs::is_regular_file(fromUtf(model().model), ec)) {
             auto p = pick(win, provider().fileFilter);
             if (p.empty())

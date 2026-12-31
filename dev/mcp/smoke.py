@@ -12,7 +12,7 @@ async def main():
         source.write_text("constexpr int helix_fixture = 754193;\n")
         params = mcp.StdioServerParameters(command=sys.executable, args=[
             "-I", str(Path(__file__).with_name("server.py").resolve()),
-            "--workspace", str(root), "--model", str(Path(sys.argv[1]).resolve())])
+            "--workspace", str(root), "--model", sys.argv[1] if sys.argv[1].startswith("lmstudio:") else str(Path(sys.argv[1]).resolve())])
         async with mcp.stdio_client(params) as streams:
             async with mcp.ClientSession(*streams) as client:
                 await client.initialize()

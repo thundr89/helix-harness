@@ -119,5 +119,6 @@ Start in `src/core/agent_core.cpp`, `src/core/read_tools.cpp`, the tool schemas,
 |---|---|---|
 | RT-01 | Native Gemma 4 12B vision | A compatible conversion path or the resources for a dedicated implementation are available. The current 12B pack lacks the image embedder. Validate conversion, image positions, preprocessing and image answers against a reference before enabling the capability. |
 | RT-02 | VRAM reclamation | Dedicated GPU profiling time is available. Reproduce the approximately 336 MiB decrease in free VRAM per repeated Qwen4 unload. Separate persistent runtime caches from live allocations. Verify at least ten load, inference and unload cycles with model switching, cancellation and both KV modes. Record memory after synchronization and check that usage stabilizes. |
+| RT-03 | Portable HTTP transport | Migrate the WinHTTP web search and download paths to the same libcurl transport as the compatible API provider. Keep policy checks before every connection, TLS verification, redirect and private address restrictions, response limits, timeouts, streaming and cancellation. Verify proxy handling, CA stores and failure cases on Windows and Linux Mint before removing WinHTTP. |
 
 See [the local runtime measurements](local-subagent-plan.md) for the current model tests and known limitations.

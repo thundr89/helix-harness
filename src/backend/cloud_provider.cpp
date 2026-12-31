@@ -1,208 +1,203 @@
-#include "helix/cloud_provider_impl.hpp"
+#include <helix/cloud_provider.hpp>
+#include <helix/cloud_privacy.hpp>
+#include <curl/curl.h>
+#include <nlohmann/json.hpp>
+#include <atomic>
 #include <chrono>
-#include <regex>
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <set>
 
 namespace helix {
-
-// -----------------------------------------------------------------------------
-// CloudHttpClient implementation (WinHTTP-based)
-// -----------------------------------------------------------------------------
-
-void CloudHttpClient::initialize() {
-    // WinHTTP is initialized lazily per-handle for HTTPS on Windows 10+
-}
-
-std::future<RequestResult> CloudHttpClient::send_request(
-    const std::string& url,
-    const std::vector<std::pair<const char*, const char*>>& headers,
-    const std::string& body,
-    bool stream
-) {
-    // NOTE: Full WinHTTP implementation requires handle management
-    // This is a placeholder - actual HTTP client will be implemented separately
-    auto result = RequestResult{};
-    result.error = "send_request requires full WinHTTP implementation";
-    return std::move(result);
-}
-
-// -----------------------------------------------------------------------------
-// OpenAIApiClient (CloudProvider) implementation  
-// -----------------------------------------------------------------------------
-
-BackendStatus OpenAIApiClient::initialize(const Config& cfg) {
-    impl_.config = cfg;
-    
-    // Validate base URL
-    if (cfg.base_url.empty() || cfg.base_url.front() != 'h') {
-        return BackendStatus::fail("base_url must be a valid HTTPS endpoint");
-    }
-
-    impl_.initialized = true;
-    return BackendStatus::success();
-}
-
-std::optional<CloudModelCapabilities> OpenAIApiClient::get_model_capabilities(
-    const std::string& model_id
-) const {
-    if (!impl_.initialized || model_id.empty()) {
-        // Return reasonable defaults for common models
-        CloudModelCapabilities caps;
-        caps.context_window = 128000;       // e.g., GPT-4o, o3/o4-mini
-        caps.max_output_tokens = 4096;      // Standard limit
-        caps.supported_temp = {0.0f, 0.1f, 0.2f, 0.3f, 0.5f, 0.7f, 0.8f, 0.9f};
-        caps.supported_top_p = {0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 1.0f};
-        caps.supports_thinking = true;
-        caps.supports_vision = impl_.config.enable_vision;
-        caps.supports_tools = true;         // All major APIs support function calling
-        return std::move(caps);
-    }
-    
-    // For real implementation, we'd call endpoint's models/list or /v1/models
-    return std::nullopt;
-}
-
-BackendStatus OpenAIApiClient::probe_endpoint(
-    const std::string& base_url,
-    const std::string& api_key
-) {
-    if (!impl_.initialized) {
-        Config cfg{.base_url = base_url, .api_key = api_key};
-        auto status = initialize(cfg);
-        if (status.ok && !status.error.empty()) return status;
-    }
-
-    // For now: just validate the URL is reachable (would use actual HTTP HEAD/GET)
-    // In real impl: http.head("/v1") or /v1/models?format=alt for OpenAI
-    return BackendStatus::success();
-}
-
-std::string OpenAIApiClient::build_body(
-    const std::vector<Message>& messages,
-    const SamplingParams& sampling
-) const {
-    // Construct JSON using simple string formatting (in real impl, use proper serialization)
-    struct JsonPair {
-        std::string key;
-        std::string value;
-        bool operator==(const JsonPair& o) const = default;
-    };
-
-    std::vector<JsonPair> params{
-        {"model", impl_.config.model_id},
-        {"messages", "[]"}  // In real impl, encode as JSON string
-    };
-
-    // For actual implementation, we'd need proper JSON serialization library
-    // This is a placeholder - would use helix::json or similar
-    return R"(
-{
-  "model": "",
-  "messages": [],
-  "stream": true,
-  "max_tokens": 512,
-  "temperature": 0.2,
-  "top_p": 0.95,
-  "stop": ["</think>"]
-}
-)";
-}
-
-void OpenAIApiClient::parse_stream(
-    RequestId request_id,
-    const std::string& stream_data,
-    StreamCallback on_event
-) {
-    // Parse SSE events (data: ... pattern from OpenAI)
-    // Simple example - would need proper streaming parser for full implementation
-    
-    if (stream_data.empty()) return;
-
-    struct StreamEventImpl {
-        StreamEventKind kind = StreamEventKind::ContentDelta;
-        std::string text;
-        std::optional<std::string> finish_reason;
-        bool complete = false;
-    } event;
-
-    // Placeholder: in real impl, parse SSE chunks and convert to Helix events
-    if (stream_data == "[DONE]") {
-        // Stream finished
-        return;
-    }
-}
-
-void OpenAIApiClient::record_first_token(RequestMetrics& metrics) {
-    // Called when first token arrives
-    auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()
-    ).count();
-    
-    if (impl_.pending_request.stream_start_ms > 0 && !metrics.ttft_first_generated_ms.has_value()) {
-        metrics.ttft_first_generated_ms = now_ms - impl_.pending_request.stream_start_ms;
-        metrics.total_ms = std::nullopt;  // Need to wait for more data or end
-    }
-}
-
-// -----------------------------------------------------------------------------
-// Backend registration (factory)
-// -----------------------------------------------------------------------------
-
 namespace {
+using Json = nlohmann::json;
+using Clock = std::chrono::steady_clock;
 
-struct CloudBackendFactory {
-    using FactoryFunc = std::function<std::unique_ptr<ILlmBackend>()>;
+Json payload(const std::string &model, const std::vector<Message> &messages,
+             const std::vector<ToolSchema> &tools, const SamplingParams &params) {
+    Json body{{"model",model},{"stream",true},{"temperature",params.temperature},
+              {"max_tokens",params.max_tokens},{"messages",Json::array()}};
+    for (auto &m : messages) {
+        if (!m.images.empty()) throw std::invalid_argument("Images unsupported");
+        static constexpr const char *roles[]{"system","user","assistant","tool"};
+        Json item{{"role",roles[int(m.role)]},{"content",m.content}};
+        if (m.role == Role::Tool) item["tool_call_id"] = m.tool_call_id;
+        for (auto &call : m.tool_calls)
+            item["tool_calls"].push_back({{"id",call.call_id},{"type","function"},
+                {"function",{{"name",call.name},{"arguments",call.arguments_json}}}});
+        body["messages"].push_back(std::move(item));
+    }
+    for (auto &tool : tools)
+        body["tools"].push_back({{"type","function"},{"function",{{"name",tool.name},
+            {"description",tool.description},{"parameters",Json::parse(tool.parameters_json_schema)}}}});
+    return body;
+}
 
-    struct Entry {
-        std::string type;
-        std::string name;
-        FactoryFunc factory;
-    };
-
-    static const std::vector<Entry>& registry() {
-        static const std::vector<Entry> entries{
-            {"azure", "Azure/OpenAI (compatible)", &create_azure_backend},
-        };
-        return entries;
+struct Stream {
+    RequestId id;
+    StreamCallback callback;
+    std::atomic<RequestId> &cancelled;
+    std::string buffer, finish;
+    std::map<int, ParsedToolCall> calls;
+    bool done = false, stopped = false, bad = false;
+    size_t bytes = 0;
+    bool emit(StreamEvent ev) {
+        if (cancelled == id || !callback(ev)) stopped = true;
+        return !stopped;
+    }
+    void line(std::string s) {
+        if (!s.empty() && s.back() == '\r') s.pop_back();
+        if (!s.starts_with("data:")) return;
+        s.erase(0, s.find_first_not_of(" \t", 5));
+        if (s == "[DONE]") { done = true; return; }
+        auto event = Json::parse(s);
+        if (event.contains("error") || done) throw std::runtime_error("provider");
+        auto &choices = event.at("choices");
+        if (choices.empty()) return;
+        auto &choice = choices.at(0);
+        auto &d = choice.at("delta");
+        if (d["content"].is_string())
+            emit({id,StreamEventKind::ContentDelta,d["content"].get<std::string>()});
+        for (auto &call : d["tool_calls"]) {
+            auto &out = calls[call.at("index").get<int>()];
+            if (call["id"].is_string()) out.call_id += call["id"].get<std::string>();
+            auto &f = call["function"];
+            if (f["name"].is_string()) out.name += f["name"].get<std::string>();
+            if (f["arguments"].is_string()) out.arguments_json += f["arguments"].get<std::string>();
+        }
+        if (choice["finish_reason"].is_string()) finish = choice["finish_reason"].get<std::string>();
+    }
+    static size_t receive(char *ptr, size_t size, size_t count, void *ctx) noexcept {
+        auto &s = *static_cast<Stream *>(ctx);
+        try {
+            auto n = size * count;
+            if ((s.bytes += n) > 8 * 1024 * 1024) return 0;
+            s.buffer.append(ptr,n);
+            for (size_t pos; (pos = s.buffer.find('\n')) != std::string::npos;) {
+                s.line(s.buffer.substr(0,pos));
+                s.buffer.erase(0,pos+1);
+                if (s.stopped) return 0;
+            }
+            return n;
+        } catch (...) { s.bad = true; return 0; }
+    }
+    static int progress(void *ctx, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+        auto &s = *static_cast<Stream *>(ctx);
+        return s.cancelled == s.id;
     }
 };
 
-} // namespace
-
-std::unique_ptr<ILlmBackend> create_azure_backend() {
-    // Create and initialize OpenAIApiClient with defaults
-    auto client = std::make_unique<OpenAIApiClient>();
-    
-    // Initialize with empty config - user must configure via UI
-    return std::move(client);
-}
-
-// -----------------------------------------------------------------------------
-// Backend registry integration  
-// -----------------------------------------------------------------------------
-
-namespace {
-
-struct ProviderEntry {
-    std::string key;         // Unique identifier (e.g., "azure", "basalt")
-    std::string name;        // Display name
-    const char* file_filter; // File extension or null for model ID
-    std::unique_ptr<ILlmBackend> (*create)();  // Factory function
-};
-
-const std::vector<ProviderEntry>& helix_provider_entries() {
-    static const std::vector<ProviderEntry> entries{
-        {"azure", "Azure/OpenAI (local proxy)", "", create_azure_backend},
-    };
-    return entries;
-}
-
-// Register cloud providers for UI selection
-void register_cloud_providers(std::vector<std::string>& list) {
-    for (const auto& entry : helix_provider_entries()) {
-        list.push_back(entry.key);
+class Compatible final : public ILlmBackend {
+    std::string endpoint, model;
+    bool azure, review;
+    int64_t capacity = 0;
+    std::atomic<RequestId> cancelled{UINT64_MAX};
+    mutable std::mutex mu;
+    std::optional<RequestMetrics> last;
+    Clock::time_point retry_after{};
+public:
+    Compatible(std::string url, bool useAzure, bool delegate) : endpoint(std::move(url)), azure(useAzure), review(delegate) {}
+    BackendStatus load_model(const ModelConfig &cfg) override {
+        static const auto init = curl_global_init(CURL_GLOBAL_DEFAULT);
+        if (init || !allowed_endpoint(endpoint) || cfg.model_path.empty())
+            return BackendStatus::fail("Check the completions URL and model identifier.");
+        model = cfg.model_path;
+        capacity = cfg.max_context;
+        return BackendStatus::success();
     }
+    void unload_model() override { model.clear(); }
+    void reset_session() override {}
+    bool is_loaded() const override { return !model.empty(); }
+    BackendCapabilities get_capabilities() const override {
+        BackendCapabilities caps;
+        caps.supports_cancel_before_first_token = true;
+        return caps;
+    }
+    int64_t get_context_capacity() const override { return capacity; }
+    std::optional<int64_t> count_tokens(const std::vector<Message>&,const std::vector<ToolSchema>&,bool) const override {
+        return std::nullopt;
+    }
+    void cancel(RequestId id) override { cancelled = id; }
+    std::optional<RequestMetrics> last_metrics() const override { std::lock_guard lock(mu); return last; }
+    BackendStatus generate_stream(RequestId id, const std::vector<Message> &messages,
+            const std::vector<ToolSchema> &tools, const SamplingParams &params, StreamCallback cb,
+            RequestMetrics *metrics) override {
+        if (!is_loaded()) return BackendStatus::fail("Provider not configured.");
+        auto started = Clock::now();
+        if (started < retry_after) return BackendStatus::fail("Provider rate limit. Retry later.");
+        std::string body;
+        try {
+            auto data = payload(model,messages,tools,params);
+            if (review && !tools.empty() && !messages.empty() && messages.back().role == Role::User)
+                data["tool_choice"] = "required";
+            body = data.dump();
+        }
+        catch (...) { return BackendStatus::fail("Unsupported attachment or invalid request."); }
+        if (body.size() > 4*1024*1024) return BackendStatus::fail("Request exceeds 4 MiB.");
+        std::unique_ptr<CURL,decltype(&curl_easy_cleanup)> h(curl_easy_init(),curl_easy_cleanup);
+        if (!h) return BackendStatus::fail("HTTP unavailable.");
+        Stream stream{id,std::move(cb),cancelled};
+        std::unique_ptr<curl_slist,decltype(&curl_slist_free_all)> headers(
+            curl_slist_append(nullptr,"Content-Type: application/json"),curl_slist_free_all);
+        if (!headers) return BackendStatus::fail("HTTP header allocation failed.");
+        if (endpoint.starts_with("https://")) {
+            auto bound = std::getenv(azure ? "HELIX_AZURE_ENDPOINT" : "HELIX_CLOUD_ENDPOINT");
+            if (!bound || endpoint != bound) return BackendStatus::fail("Credential endpoint does not match URL.");
+            auto key = std::getenv(azure ? "HELIX_AZURE_API_KEY" : "HELIX_CLOUD_API_KEY");
+            if (!key || !*key || std::string_view(key).find_first_of("\r\n") != std::string_view::npos)
+                return BackendStatus::fail("Missing or invalid provider credential.");
+            std::string auth = std::string(azure ? "api-key: " : "Authorization: Bearer ") + key;
+            if (!curl_slist_append(headers.get(),auth.c_str())) return BackendStatus::fail("HTTP header allocation failed.");
+        }
+        auto c = h.get();
+        curl_easy_setopt(c,CURLOPT_URL,endpoint.c_str());
+        curl_easy_setopt(c,CURLOPT_PROTOCOLS_STR,"http,https");
+        curl_easy_setopt(c,CURLOPT_NOPROXY,"127.0.0.1");
+        curl_easy_setopt(c,CURLOPT_HTTPHEADER,headers.get());
+        curl_easy_setopt(c,CURLOPT_POSTFIELDS,body.c_str());
+        curl_easy_setopt(c,CURLOPT_CONNECTTIMEOUT,10L);
+        curl_easy_setopt(c,CURLOPT_TIMEOUT,120L);
+        curl_easy_setopt(c,CURLOPT_FAILONERROR,1L);
+        curl_easy_setopt(c,CURLOPT_WRITEFUNCTION,Stream::receive);
+        curl_easy_setopt(c,CURLOPT_WRITEDATA,&stream);
+        curl_easy_setopt(c,CURLOPT_NOPROGRESS,0L);
+        curl_easy_setopt(c,CURLOPT_XFERINFOFUNCTION,Stream::progress);
+        curl_easy_setopt(c,CURLOPT_XFERINFODATA,&stream);
+        auto code = curl_easy_perform(c);
+        long status = 0;
+        curl_easy_getinfo(c,CURLINFO_RESPONSE_CODE,&status);
+        if (stream.stopped || cancelled == id) {
+            stream.callback({id,StreamEventKind::Cancelled});
+            return BackendStatus::fail("Cancelled");
+        }
+        if (status == 429) {
+            retry_after = Clock::now()+std::chrono::seconds(30);
+            return BackendStatus::fail("Rate limited. Wait 30 seconds.");
+        }
+        if (status == 401 || status == 403) return BackendStatus::fail("Provider rejected credentials.");
+        if (code == CURLE_OPERATION_TIMEDOUT) return BackendStatus::fail("Provider timeout.");
+        if (code || status != 200 || !stream.done || stream.finish.empty() || stream.bad)
+            return BackendStatus::fail("Invalid or incomplete provider stream (HTTP "+std::to_string(status)+").");
+        std::set<std::string> seen;
+        for (auto &[index,call] : stream.calls) {
+            if (stream.finish != "tool_calls" || call.call_id.empty() || !seen.insert(call.call_id).second ||
+                call.name.empty() || !Json::parse(call.arguments_json,nullptr,false).is_object())
+                return BackendStatus::fail("Incomplete tool call.");
+        }
+        for (auto &[index,call] : stream.calls)
+            if (!stream.emit({id,StreamEventKind::ToolCallComplete,{},call})) return BackendStatus::fail("Cancelled");
+        RequestMetrics m;
+        m.request_id = id;
+        m.total_ms = std::chrono::duration<double,std::milli>(Clock::now()-started).count();
+        if (metrics) *metrics = m;
+        { std::lock_guard lock(mu); last = m; }
+        stream.emit({id,StreamEventKind::Finished,{},std::nullopt,stream.finish});
+        return BackendStatus::success();
+    }
+};
 }
-
-} // namespace
-
-} // namespace helix
+std::unique_ptr<ILlmBackend> compatible_backend(std::string endpoint,bool azure,bool review) {
+    return std::make_unique<Compatible>(std::move(endpoint),azure,review);
+}
+}

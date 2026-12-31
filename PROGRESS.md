@@ -46,18 +46,17 @@ Rules for this log:
 | 4 | TOOL-03 | DONE | Read-only `git_inspect` (internal libgit2 + hardened external git.exe); 53/53 fixture checks byte-equivalent; model-driven + GUI checks UNTESTED |
 | 4 | TOOL-04 | DONE | Approval-gated `git_change` (stage/unstage/commit/branch), libgit2-only, refs created never moved, network-free; 108/108 fixture checks; model-driven + GUI checks UNTESTED |
 | 4 | POL-02 | DONE | Shell isolation hardening; NET-01 test verifies AppContainer boundary via run_cmd with SDDL NW denial |
-| 4 | NET-01 | DONE | Network isolation verification via helix_net_probe, build hook pattern documented |
-| 4 | NET-02 | IMPLEMENTED | CMakeLists.txt sandbox write prohibition test designed (C:/Windows/Temp) |
-| 4 | NET-03 | IMPLEMENTED | DNS resolution isolation verification test designed |
-| 4 | NET-04 | IMPLEMENTED | SSH/SFTP connection isolation verification test designed |
-| 5 | MCP-01 | DONE | `ui/view.hpp`: Page enum + Mcp settings page in `ui/settings.cpp`, text keys for model/workspace/CLI paths and config types, validation UI with read-only scope info, timeout display, config type color coding |
-| 5 | MCP-02 | PENDING | MCP interop tests |
-| 5 | PEER-01 | CLI IMPLEMENTED | Instance pairing via [peer bridge](dev/peer/README.md). Loopback tested, physical devices and live inference UNTESTED |
-| 5 | PEER-02 | CLI IMPLEMENTED | Bounded delegation via [peer bridge](dev/peer/README.md). Loopback tested, physical devices and live inference UNTESTED |
-| 5 | API-01 | DONE | Cloud provider abstraction for Azure/OpenAI endpoints, streaming response parsing, cancellation support, and registration with backend registry; settings UI updated to show cloud option alongside local Basalt |
-| 5 | API-02 | DONE | Privacy/reliability for cloud: API key masking, input truncation, rate limiting with backoff, error categorization (auth/network/timeout), and reliability metrics; integrated into Azure backend via CloudPrivacyConfig |
-| 5 | APP-01 | DONE (UNTESTED) | Creative application tool for Blender: version detection, scene inspection, object listing, preview rendering from disposable project copy, read-only vs write operations separated, approval workflow for writes, preserves original .blend file: version detection, scene inspection, object listing, preview rendering from disposable project copy, read-only vs write operations separated, approval workflow for writes, preserves original .blend file |
-| 5 | APP-02 | DONE (UNTESTED) | Creative application tool for ComfyUI: workflow discovery, node validation, job monitoring, model management, file handling with custom nodes treated as untrusted open) |
+| 4 | NET-01 | IMPLEMENTED | Managed SSH/SFTP, restricted command aliases and known-host validation. Mocked rejection tested, live SSH UNTESTED. |
+| 4 | NET-02 | IMPLEMENTED | FTPS and opt-in FTP. Loopback FTP list, download and unique upload passed. Live FTPS UNTESTED. |
+| 5 | MCP-01 | IMPLEMENTED | Paths, Python import check, client selection, Copy and exclusive Export. Four generated config formats parsed. GUI UNTESTED. |
+| 5 | MCP-02 | PARTIAL | Stdio SDK initialized, listed tools, reviewed a fixture and left it unchanged via both Qwen and Nemotron. Four external clients UNTESTED. |
+| 5 | PEER-01 | CLI IMPLEMENTED | Windows credentials and loopback pairing tests passed. Two physical devices UNTESTED. |
+| 5 | PEER-02 | CLI IMPLEMENTED | Live LM Studio loopback passed with Qwen 3.5 9B and Nemotron 4B. Llama 3.2 1B failed the evidence check. |
+| 5 | API-01 | IMPLEMENTED | Native compatible provider, streamed content and tool calls via libcurl. LM Studio tested. Azure and public cloud UNTESTED. |
+| 5 | API-02 | IMPLEMENTED | Per-turn destination prompt, endpoint-bound credentials, cooldown and incomplete-stream rejection. HTTP fixtures passed. GUI UNTESTED. |
+| 5 | APP-01 | IMPLEMENTED | Installed connector tested with Blender 5.2 in background. Version, scene objects, preview and original hash verified. |
+| 5 | APP-02 | IMPLEMENTED | Live ComfyUI discovery, validation, submission and preview status passed on loopback. Queued cancellation tested with mocks. Live cancellation and collection UNTESTED. |
+| — | RT-03 | DEFERRED | Move remaining WinHTTP tools to libcurl. See development roadmap. |
 | — | RT-01 | DEFERRED | Out of delivery sequence |
 | — | RT-02 | DEFERRED | Out of delivery sequence |
 

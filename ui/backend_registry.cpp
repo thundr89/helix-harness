@@ -1,4 +1,5 @@
 #include "backend_registry.hpp"
+#include <helix/cloud_provider.hpp>
 #include <helix/basalt_local_backend.hpp>
 
 namespace helix::ui_backend {
@@ -30,9 +31,17 @@ const std::vector<Provider> &providers() {
           {"pool", "KV allocation", {"Full", "Dynamic"}},
           {"spec", "Draft window (0 = off)", {"7", "0", "2", "4"}},
           {"reserve", "VRAM reserve (MiB)", {"1024", "1536", "2048", "3072", "4096"}}},
-         []() -> std::unique_ptr<ILlmBackend> { return std::make_unique<BasaltLocalBackend>(); },
+         [](const Selection &) -> std::unique_ptr<ILlmBackend> { return std::make_unique<BasaltLocalBackend>(); },
          basaltConfig,
-         basaltName}};
+         basaltName},
+        {"compatible", "OpenAI compatible / LM Studio", "Model ID", nullptr, "", {},
+         [](const Selection &s) { return compatible_backend(s.values.at("endpoint")); },
+         [](const Selection &s) { ModelConfig cfg; cfg.model_path = s.model; cfg.max_context = s.context; return cfg; },
+         [](const std::string &name) { return name; }},
+        {"azure", "Azure OpenAI v1", "Deployment ID", nullptr, "", {},
+         [](const Selection &s) { return compatible_backend(s.values.at("endpoint"),true); },
+         [](const Selection &s) { ModelConfig cfg; cfg.model_path = s.model; cfg.max_context = s.context; return cfg; },
+         [](const std::string &name) { return name; }}};
     return entries;
 }
 } // namespace helix::ui_backend

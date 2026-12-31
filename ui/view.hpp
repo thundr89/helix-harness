@@ -26,7 +26,7 @@ struct View : State, TranslationState {
     float W, H, bodyH = 0, left;
     float monitorH = 268.f;
     int monitorTab = 0;
-    bool focus = false, scroll = false;
+    bool focus = true, scroll = false;
     // UI-02: read-only chat text selection (message blocks).
     int selLo = -1, selHi = -1; // selected message range (inclusive), -1 = none
     int chatRectChat = -1;      // chat the selection and message rects belong to
@@ -889,23 +889,20 @@ struct View : State, TranslationState {
         }
         ui::PushStyleColor(ImGuiCol_FrameBg, 0u);
         ui::SetCursorScreenPos({x + 10, y + inset});
-        if (focus) {
+        if (focus && !settingsRequested && !ui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
             ui::SetKeyboardFocusHere();
             focus = false;
         }
         bool send = ui::InputTextMultiline("##prompt", &c.draft, {w - 20, h - inset - 48},
                                            ImGuiInputTextFlags_EnterReturnsTrue);
         ui::PopStyleColor();
-        // UI-02: right-click context menu for the draft. BeginPopupContextItem()
-        // anchors to the input-text item (LastItemData.ID), which is also the id
-        // owning the shared ImGuiInputTextState, so every action operates on the
-        // live editor state. When the composer has no state yet we request focus so
-        // the state exists on the next frame (caret lands at 0, matching the
-        // keyboard-focus path used by attach/translate).
+        // ImGui shares one text editor state between all inputs. Another field
+        // owning it is normal. Only a right-click on the composer should request
+        // its state for the context menu that opens on mouse release.
         const ImGuiID promptId = ui::GetItemID();
         ImGuiInputTextState* st = ui::GetInputTextState(promptId);
-        if (st == NULL)
-            focus = true;
+        if (!st && ui::IsItemClicked(ImGuiMouseButton_Right))
+            ui::SetKeyboardFocusHere(-1);
         if (ui::BeginPopupContextItem()) {
             const bool hasSel = st != NULL && st->HasSelection();
             const int lo = st != NULL ? min(st->GetSelectionStart(), st->GetSelectionEnd()) : 0;

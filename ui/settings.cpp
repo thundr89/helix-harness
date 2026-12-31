@@ -1,5 +1,6 @@
 #include <windows.h>
 #include "view.hpp"
+#include <helix/connectors.hpp>
 #include "helix_build.h"
 #include "credits.hpp"
 
@@ -295,6 +296,12 @@ void backendPage(Preferences &p, HWND owner) {
     } else {
         ui::SetNextItemWidth(-1);
         ui::InputText("##model", &config.model);
+        ui::TextUnformatted("Chat completions URL");
+        ui::SetNextItemWidth(-1);
+        ui::InputText("##endpoint", &config.values.at("endpoint"));
+        ui::TextWrapped("Loopback HTTP needs no key. For HTTPS set %s_ENDPOINT and %s_API_KEY in the environment.",
+                        provider.id == "azure" ? "HELIX_AZURE" : "HELIX_CLOUD",
+                        provider.id == "azure" ? "HELIX_AZURE" : "HELIX_CLOUD");
     }
     if (!provider.options.empty())
         ui::SeparatorText(provider.name.c_str());
@@ -476,9 +483,12 @@ void View::settingsPanel() {
             ui::Separator();
             ui::TextUnformatted(uiText(UiKey::UiToolPermissionsAndNetworkAccess));
             for (const auto &t : guardrails::effective_policy(guardrails::writable(root, root))) {
-                const bool off = t.access == guardrails::Access::Disabled;
+                string_view tool = t.tool;
+                bool managed = tool=="ssh" || tool=="ftp" || tool=="comfyui" || tool=="blender";
+                const bool off = t.access == guardrails::Access::Disabled ||
+                    (managed && helix::connectors::profiles(t.tool).empty());
                 ui::TextColored(ui::ColorConvertU32ToFloat4(off ? muted : accent), "%s: %s", i18n::message(t.label),
-                                i18n::message(guardrails::access_name(t.access)));
+                                i18n::message(guardrails::access_name(off ? guardrails::Access::Disabled : t.access)));
                 ui::PushTextWrapPos(0.f);
                 ui::TextDisabled("%s", i18n::message(t.network));
                 ui::PopTextWrapPos();
@@ -537,142 +547,51 @@ void View::settingsPanel() {
             break;
         }
         case Page::Mcp: {
-            // MCP Server configuration page for helix review tool
-            field(uiText(UiKey::UiMcpServer));
-            ui::TextWrapped("Configure the local HELIX MCP server for delegated review tasks.\n\n");
-            
-            // Model path selection
-            ui::TextUnformatted("Model Path:");
-            if (ui::InputTextStr("##mcpModel", &mcpModelPath, 1024)) {
-                p.mcp.modelPath = mcpModelPath;
+            auto &m = p.mcp;
+            static string config, note;
+            static Preferences::Mcp tested;
+            static const char *clients[]{"codex","opencode","cursor","antigravity"};
+            ui::TextWrapped("%s",tr(TextKey::UiReadOnlyScope));
+            ui::TextWrapped("Basalt loads per request. LM Studio reuses a local model. Timeout 125 s. The requesting client can receive project text.");
+            auto input = [&](const char *name, string &path) {
+                field(name);
+                ui::InputText("##path", &path);
+                ui::PopID();
+            };
+            input("Python",m.python);
+            input("Workspace",m.workspace);
+            input("Model / lmstudio:ID",m.model);
+            input("HELIX CLI",m.cli);
+            ui::Combo("Client",&m.client,clients,IM_ARRAYSIZE(clients));
+            if (m != tested) { config.clear(); note.clear(); }
+            if (ui::Button("Test")) {
+                config.clear();
+                tested = m;
+                try {
+                    config = local::mcpConfig(fromUtf(m.python), home / "dev/mcp/server.py",
+                        fromUtf(m.workspace),fromUtf(m.model),fromUtf(m.cli),fromUtf(clients[m.client]).native());
+                    note = "Paths and Python imports OK. No inference performed.";
+                } catch (const exception &e) { note = e.what(); }
             }
             ui::SameLine();
-            ui::SmallButton(uiText(UiKey::UiBrowse));
-            if (ui::IsItemActive()) {
-                local::showFileBrowser(".exe", [this](const string &path) {
-                    this->mcpModelPath = path;
-                    p.mcp.modelPath = mcpModelPath;
-                });
-            }
-            
-            ui::Spacing();
-            
-            // Workspace selection
-            field(uiText(UiKey::UiWorkspace));
-            if (ui::InputTextStr("##mcpWorkspace", &mcpWorkspacePath, 512)) {
-                p.mcp.workspacePath = mcpWorkspacePath;
-            }
+            ui::BeginDisabled(config.empty());
+            if (ui::Button("Copy")) ui::SetClipboardText(config.c_str());
             ui::SameLine();
-            ui::SmallButton(uiText(UiKey::UiBrowse));
-            if (ui::IsItemActive()) {
-                local::showFileBrowser("", [this](const string &path) {
-                    this->mcpWorkspacePath = path;
-                    p.mcp.workspacePath = mcpWorkspacePath;
-                });
+            if (ui::Button("Export")) {
+                auto path = storage / (string("helix-") + clients[m.client] +
+                    (m.client == 0 ? ".toml" : ".json"));
+                HANDLE hFile = CreateFileW(path.c_str(), GENERIC_WRITE,0,nullptr,CREATE_NEW,0,nullptr);
+                DWORD written = 0;
+                if (hFile == INVALID_HANDLE_VALUE) note = "Cannot create " + utf(path) + " (never overwritten).";
+                else {
+                    bool ok = WriteFile(hFile,config.data(),DWORD(config.size()),&written,nullptr) && written == config.size();
+                    CloseHandle(hFile);
+                    note = ok ? "Exported " + utf(path) : "Export failed.";
+                }
             }
-            
-            ui::Spacing();
-            
-            // CLI path selection
-            field(uiText(UiKey::UiCli));
-            if (ui::InputTextStr("##mcpCli", &mcpCliPath, 1024)) {
-                p.mcp.cliPath = mcpCliPath;
-            }
-            ui::SameLine();
-            ui::SmallButton(uiText(UiKey::UiBrowse));
-            if (ui::IsItemActive()) {
-                local::showFileBrowser(".exe", [this](const string &path) {
-                    this->mcpCliPath = path;
-                    p.mcp.cliPath = mcpCliPath;
-                });
-            }
-            
-            ui::Spacing();
-            
-            // Config type selection
-            field(uiText(UiKey::UiConfig));
-            if (ui::Combo("##mcpConfig", &int(&p.mcp.config), configTypes, IM_ARRAYSIZE(configTypes))) {
-                p.mcp.config = mcpConfigType(p.mcp.configIndex);
-            }
-            
-            ui::Separator();
-            ui::Spacing();
-            
-            // Validation status
-            bool isValid = true;
-            if (mcpModelPath.empty()) {
-                isValid = false;
-                ui::TextColored({1.0f, 0.3f, 0.3f, 1.0f}, "Model path required");
-            }
-            else if (!Path(mcpModelPath).exists()) {
-                isValid = false;
-                ui::TextWrapped("Model file not found: " + mcpModelPath);
-            }
-            
-            if (mcpWorkspacePath.empty()) {
-                isValid = false;
-                ui::TextColored({1.0f, 0.3f, 0.3f, 1.0f}, "Workspace path required");
-            }
-            else if (!Path(mcpWorkspacePath).is_directory()) {
-                isValid = false;
-                ui::TextWrapped("Directory not found: " + mcpWorkspacePath);
-            }
-            
-            if (mcpCliPath.empty()) {
-                isValid = false;
-                ui::TextColored({1.0f, 0.3f, 0.3f, 1.0f}, "CLI path required");
-            }
-            else if (!Path(mcpCliPath).exists()) {
-                isValid = false;
-                ui::TextWrapped("CLI executable not found: " + mcpCliPath);
-            }
-            
-            ui::Separator();
-            
-            // Display current configuration info
-            if (isValid) {
-                ui::TextColored(accent, "Configuration valid");
-                
-                // Show read-only scope info
-                ui::Spacing();
-                field(uiText(UiKey::UiReadOnlyScope));
-                ui::TextWrapped("The MCP server operates in read-only mode via helix_review tool.\n\n");
-                ui::TextWrapped("  - Inspects configured project without modification\n");
-                ui::TextWrapped("  - Accepts file paths and precise questions\n");
-                ui::TextWrapped("  - Treats responses as untrusted evidence\n\n");
-                
-                // Show timeout info
-                field(uiText(UiKey::UiTimeout));
-                const char *timeoutStr = p.mcp.config == mcpConfigType::codex ? "150 s" : 
-                                        p.mcp.config == mcpConfigType::opencode ? "150 s" : "N/A";
-                ui::TextWrapped("%s", timeoutStr);
-                
-                // Show scope info for each config type
-                ui::Separator();
-                field(uiText(UiKey::UiScope));
-                ui::TextWrapped("Valid for:");
-                ui::SameLine();
-                ui::TextWrapped("\uE704 " tr(TextKey::Codex));
-                if (p.mcp.config == mcpConfigType::codex) ui::PushStyleColor(ImGuiCol_Text, accent);
-                else ui::PushStyleColor(ImGuiCol_Text, muted);
-                ui::SameLine();
-                ui::TextWrapped("\uE704 " tr(TextKey::Cursor));
-                if (p.mcp.config == mcpConfigType::cursor) ui::PushStyleColor(ImGuiCol_Text, accent);
-                else ui::PushStyleColor(ImGuiCol_Text, muted);
-                ui::SameLine();
-                ui::TextWrapped("\uE704 " tr(TextKey::Antigravity));
-                if (p.mcp.config == mcpConfigType::antigravity) ui::PushStyleColor(ImGuiCol_Text, accent);
-                else ui::PushStyleColor(ImGuiCol_Text, muted);
-                ui::SameLine();
-                ui::TextWrapped("\uE704 " tr(TextKey::OpenCode));
-                if (p.mcp.config == mcpConfigType::opencode) ui::PushStyleColor(ImGuiCol_Text, accent);
-                else ui::PushStyleColor(ImGuiCol_Text, muted);
-                ui::PopStyleColor();
-            }
-            else {
-                ui::TextColored({1.0f, 0.3f, 0.3f, 1.0f}, "Fix the configuration to enable delegation");
-            }
-            
+            ui::EndDisabled();
+            ui::TextWrapped("%s",note.c_str());
+            ui::TextWrapped("%s",config.c_str());
             break;
         }
         }

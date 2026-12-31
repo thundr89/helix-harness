@@ -117,6 +117,20 @@ target_link_libraries(helix_backend_basalt
         CUDA::cuda_driver
         CUDA::cudart_static
 )
+
+# ---- helix_backend_cloud (Azure/OpenAI API backend, API-01) -----
+add_library(helix_backend_cloud STATIC
+    src/backend/cloud_provider.cpp
+    src/backend/azure_backend.cpp  # New: Azure/OpenAI HTTP API implementation
+)
+target_include_directories(helix_backend_cloud PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend
+)
+target_link_libraries(helix_backend_cloud
+    PRIVATE
+        helix_core
+)
 if(MSVC)
     target_compile_options(helix_backend_basalt PRIVATE /W4 /utf-8 /Zc:__cplusplus)
 endif()

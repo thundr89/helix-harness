@@ -110,6 +110,7 @@ void contextPanel(float top) {
             search.clear();
             ui::CloseCurrentPopup();
             persist();
+            sidebarStale = true; // WS-02: the restored branch joins the listing
         } else if (saveCopy) exportCopy(copies.at(selectedCopy));
         else if (removeCopy && MessageBoxW(win,fromUtf(tr(TextKey::RemoveConfirm)).c_str(),
                              L"Helix",MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)==IDYES) {

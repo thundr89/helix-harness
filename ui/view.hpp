@@ -9,6 +9,7 @@
 #include "state.hpp"
 #include "artifact.hpp"
 #include "workspace_tools.hpp"
+#include "workspace_index.hpp"
 #include "monitor.hpp"
 #include <imgui_stdlib.h>
 #include "stb_textedit_state.hpp"
@@ -217,6 +218,7 @@ struct View : State, TranslationState {
         llm.resetSession();
         focus = true;
         ide = false;
+        sidebarStale = true; // WS-02: the scratch chat rejoins the listing
     }
     void runUndo() {
         RollbackReport rep;
@@ -392,6 +394,7 @@ struct View : State, TranslationState {
         filter.clear();
         findOpen = findFocus = scroll = false;
         focus = true;
+        sidebarStale = true; // WS-02: the workspace set and its chats changed
         return true;
     }
     enum class CreateKind { Workspace, File, Folder };
@@ -466,7 +469,126 @@ struct View : State, TranslationState {
         ui::PopStyleVar();
     }
 #include "context_panel.inl"
+    // WS-02: cross-workspace chat listing. Rebuilt only when chats, workspaces
+    // or their indexes change (sidebarStale) — never per frame. The three
+    // latest chats appear under Recent with their workspace named; every
+    // remaining chat stays under a collapsible heading of its workspace.
+    struct SidebarWorkspace {
+        fs::path root, history;
+        string label;
+        bool missing = false; // the root folder no longer exists on disk
+        bool current = false; // this is the active workspace
+        vector<helix::workspaces::ChatRow> chats; // last activity first
+    };
+    struct RecentChat {
+        int ws = -1;
+        helix::workspaces::ChatRow row;
+    };
+    vector<SidebarWorkspace> chatWorkspaces;
+    vector<RecentChat> recentChats;
+    vector<pair<int, vector<helix::workspaces::ChatRow>>> chatGroups;
+    set<string> collapsedWorkspaces; // root keys of folded groups
+    bool sidebarStale = true;
+
+    void refreshSidebar() {
+        sidebarStale = false;
+        chatWorkspaces.clear();
+        recentChats.clear();
+        chatGroups.clear();
+        std::error_code ec;
+        auto entries = helix::workspaces::list(storage, home);
+        // The active workspace is always listed, even when its storage failed
+        // to open; a later duplicate of the same root is dropped.
+        bool haveCurrent = false;
+        for (auto &e : entries) {
+            std::error_code eq;
+            if (!root.empty() && (fs::equivalent(e.root, root, eq) || e.root == root)) {
+                e.history = historyStorage;
+                haveCurrent = true;
+                break;
+            }
+        }
+        if (!haveCurrent && !root.empty())
+            entries.push_back({root, historyStorage});
+        // Display names: the folder name, qualified with the parent when two
+        // workspaces share it, so same-name roots stay distinct (WS-01 rule).
+        vector<pair<string, int>> nameCount;
+        for (auto &e : entries) {
+            auto name = shortName(e.root);
+            bool counted = false;
+            for (auto &c : nameCount)
+                if (c.first == name) {
+                    c.second++;
+                    counted = true;
+                    break;
+                }
+            if (!counted)
+                nameCount.push_back({name, 1});
+        }
+        for (auto &e : entries) {
+            SidebarWorkspace w;
+            w.root = e.root;
+            w.history = e.history;
+            w.missing = !fs::is_directory(w.root, ec);
+            auto name = shortName(w.root);
+            bool duplicate = false;
+            for (auto &c : nameCount)
+                if (c.first == name && c.second > 1) {
+                    duplicate = true;
+                    break;
+                }
+            if (duplicate && w.root.has_parent_path())
+                w.label = shortName(w.root.parent_path()) + "/" + name;
+            else
+                w.label = name;
+            std::error_code eq;
+            if (!root.empty() && (fs::equivalent(w.root, root, eq) || w.root == root))
+                w.current = true;
+            try {
+                w.chats = helix::workspaces::readIndex(w.history);
+            } catch (...) {
+                w.chats.clear();
+            }
+            std::sort(w.chats.begin(), w.chats.end(), [](const auto &a, const auto &b) {
+                return a.modified != b.modified ? a.modified > b.modified : a.position < b.position;
+            });
+            w.chats.erase(std::remove_if(w.chats.begin(), w.chats.end(),
+                             [](const auto &c) { return c.title.empty(); }),
+                           w.chats.end());
+            chatWorkspaces.push_back(std::move(w));
+        }
+        // Three latest chats across all workspaces; ties keep workspace order.
+        vector<pair<int64_t, pair<int, int>>> order; // (modified, (workspace, row))
+        for (size_t i = 0; i < chatWorkspaces.size(); ++i)
+            for (size_t j = 0; j < chatWorkspaces[i].chats.size(); ++j)
+                order.push_back({chatWorkspaces[i].chats[j].modified, {int(i), int(j)}});
+        std::sort(order.begin(), order.end(), [](const auto &a, const auto &b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+        set<pair<int, int>> taken;
+        for (size_t i = 0; i < order.size() && i < 3; ++i) {
+            recentChats.push_back({order[i].second.first, chatWorkspaces[order[i].second.first].chats[order[i].second.second]});
+            taken.insert(order[i].second);
+        }
+        // Every remaining chat stays under its workspace heading; the groups
+        // themselves are ordered by their newest chat.
+        for (size_t i = 0; i < chatWorkspaces.size(); ++i) {
+            vector<helix::workspaces::ChatRow> rest;
+            for (size_t j = 0; j < chatWorkspaces[i].chats.size(); ++j)
+                if (!taken.count({int(i), int(j)}))
+                    rest.push_back(chatWorkspaces[i].chats[j]);
+            if (!rest.empty())
+                chatGroups.push_back({int(i), std::move(rest)});
+        }
+        std::sort(chatGroups.begin(), chatGroups.end(), [](const auto &a, const auto &b) {
+            return a.second.front().modified != b.second.front().modified
+                       ? a.second.front().modified > b.second.front().modified
+                       : a.first < b.first;
+        });
+    }
     void history() {
+        if (sidebarStale)
+            refreshSidebar();
         if (button("new", 12, 72, left - 24, "\uE710", tr(TextKey::NewChat), true))
             newChat();
         text(left - 65, 80, "Ctrl+N", accent, caption);
@@ -500,45 +622,142 @@ struct View : State, TranslationState {
         ui::PushID(utf(root).c_str());
         ui::BeginChild("history", {left - 18, max(40.f, bodyH - top - 100)});
         dl = ui::GetWindowDrawList();
-        int rows = 0, del = -1;
-        for (int i = 0; i < int(chats.size()); ++i) {
-            if (chats[i].messages.empty())
+        // WS-02: three latest chats across all workspaces (each names its
+        // workspace), then the remaining chats under collapsible workspace
+        // headings. A chat is listed once; search spans every group.
+        string openId, delId;
+        fs::path openRoot;
+        int shown = 0;
+        float cy = top - ui::GetScrollY();
+        auto matches = [&](const string &title) {
+            return search.empty() || StrStrIW(fromUtf(title).c_str(), fromUtf(search).c_str());
+        };
+        auto chatIndex = [&](const string &id) {
+            for (int i = 0; i < int(chats.size()); ++i)
+                if (chats[i].id == id)
+                    return i;
+            return -1;
+        };
+        bool recentShown = false;
+        for (const auto &r : recentChats) {
+            if (!matches(r.row.title))
                 continue;
-            string s = chats[i].messages[0].content;
-            s = s.substr(0, s.find('\n'));
-            if (!search.empty() && !StrStrIW(fromUtf(s).c_str(), fromUtf(search).c_str()))
-                continue;
-            float y = top + rows++ * 36.f - ui::GetScrollY();
-            if (hit("history" + to_string(i), 11, y, left - 54, 32, "", i != chat) && !llm.busy) {
-                if (chat != i) {
-                    artifact.clear();
-                    llm.resetSession();
+            const auto &w = chatWorkspaces[r.ws];
+            const int sel = w.current ? chatIndex(r.row.id) : -1;
+            if (hit("recent:" + r.row.id, 11, cy, left - 54, 44, "", sel < 0) && !llm.busy) {
+                if (sel >= 0) {
+                    if (sel != chat) {
+                        artifact.clear();
+                        llm.resetSession();
+                    }
+                    chat = sel;
+                    scroll = true;
+                } else {
+                    // Another workspace: changeWorkspace refuses busy sessions
+                    // and asks about unsaved docs and drafts before switching.
+                    openRoot = w.root;
+                    openId = r.row.id;
                 }
-                chat = i;
-                scroll = true;
             }
-            if (i == chat)
-                rect(11, y, left - 54, 32, hover, 7);
-            text(21, y + 7, s, ink, body, left - 68);
-            if (button("remove" + to_string(i), left - 42, y, 30, "\uE74D", "", false, tr(TextKey::DeleteChat)) &&
+            if (sel >= 0)
+                rect(11, cy, left - 54, 44, hover, 7);
+            text(21, cy + 3, r.row.title, ink, body, left - 68);
+            text(21, cy + 24, w.label, muted, caption, left - 68);
+            if (w.current && button("rmc:" + r.row.id, left - 42, cy + 6, 30, "\uE74D", "", false, tr(TextKey::DeleteChat)) &&
                 !llm.busy)
-                del = i;
+                delId = r.row.id;
+            ++shown;
+            recentShown = true;
+            cy += 48;
         }
-        if (!rows)
+        if (recentShown) {
+            rect(11, cy, left - 54, 1, line);
+            cy += 10;
+        }
+        for (const auto &g : chatGroups) {
+            const auto &w = chatWorkspaces[g.first];
+            const auto key = utf(w.root);
+            const bool folded = collapsedWorkspaces.count(key) > 0;
+            if (hit("ws:" + key, 11, cy, left - 54, 32, "", true)) {
+                if (folded)
+                    collapsedWorkspaces.erase(key);
+                else
+                    collapsedWorkspaces.insert(key);
+            }
+            text(15, cy + 9, folded && search.empty() ? "\uE76C" : "\uE70D", muted, icon);
+            const string count = to_string(g.second.size());
+            const float labelW = left - 86 - width(caption, count); // leave room for the count
+            text(35, cy + 8, ellipsize(bold, w.label, labelW), ink, bold);
+            text(left - 47 - width(caption, count), cy + 10, count, muted, caption);
+            cy += 36;
+            if (folded && search.empty())
+                continue; // an active search reveals matches inside folded groups
+            for (const auto &row : g.second) {
+                if (!matches(row.title))
+                    continue;
+                const int sel = w.current ? chatIndex(row.id) : -1;
+                if (hit("row:" + row.id, 11, cy, left - 54, 32, "", sel < 0) && !llm.busy) {
+                    if (sel >= 0) {
+                        if (sel != chat) {
+                            artifact.clear();
+                            llm.resetSession();
+                        }
+                        chat = sel;
+                        scroll = true;
+                    } else {
+                        openRoot = w.root;
+                        openId = row.id;
+                    }
+                }
+                if (sel >= 0)
+                    rect(11, cy, left - 54, 32, hover, 7);
+                text(21, cy + 7, row.title, ink, body, left - 68);
+                if (w.current && button("rm:" + row.id, left - 42, cy, 30, "\uE74D", "", false, tr(TextKey::DeleteChat)) &&
+                    !llm.busy)
+                    delId = row.id;
+                ++shown;
+                cy += 36;
+            }
+            cy += 6;
+        }
+        if (!shown)
             text(22, top + 5, search.empty() ? tr(TextKey::NoChats) : tr(TextKey::NoMatches), muted, caption);
         ui::EndChild();
         ui::PopID();
         dl = ui::GetWindowDrawList();
-        if (del >= 0 && MessageBoxW(win, fromUtf(uiText(UiKey::UiDeleteThisLocalConversation)).c_str(), L"Helix", MB_YESNO) == IDYES) {
-            artifact.clear();
-            llm.resetSession();
-            try { histories.remove(chats[del].id); }
-            catch (const exception &e) { historyError(e); return; }
-            chats.erase(chats.begin() + del);
-            if (chats.empty())
-                chats.emplace_back();
-            chat = 0;
-            persist();
+        if (!delId.empty()) {
+            const int del = chatIndex(delId);
+            if (del >= 0 && MessageBoxW(win, fromUtf(uiText(UiKey::UiDeleteThisLocalConversation)).c_str(), L"Helix", MB_YESNO) == IDYES) {
+                artifact.clear();
+                llm.resetSession();
+                try { histories.remove(delId); }
+                catch (const exception &e) { historyError(e); return; }
+                chats.erase(chats.begin() + del);
+                if (chats.empty())
+                    chats.emplace_back();
+                chat = 0;
+                persist();
+                sidebarStale = true;
+            }
+        }
+        if (!openRoot.empty()) {
+            // Opening another workspace's chat. A vanished root is reported
+            // instead of switched to; otherwise changeWorkspace handles busy
+            // sessions, unsaved documents and drafts before the switch.
+            if (!llm.busy) {
+                std::error_code ec2;
+                if (!fs::is_directory(openRoot, ec2))
+                    MessageBoxW(win, fromUtf(uiText(UiKey::UiWorkspaceFolderMissing)).c_str(), L"Helix", MB_ICONWARNING);
+                else if (changeWorkspace(openRoot, false)) {
+                    const int found = chatIndex(openId);
+                    if (found >= 0) {
+                        chat = found;
+                        scroll = true;
+                    }
+                }
+            }
+            openRoot.clear();
+            openId.clear();
         }
         rect(16, bodyH - 98, left - 32, 1, line);
         if (button("local", 13, bodyH - 82, left - 26, "\uE7F4", tr(TextKey::LocalWorkspace), false, tr(TextKey::ModelSettings)))
@@ -1741,6 +1960,7 @@ struct View : State, TranslationState {
             if (showMonitor)
                 llm.pollTelemetry(true);
             persist();
+            sidebarStale = true; // WS-02: the finished chat re-indexes the sidebar
         }
         if (llm.filesChanged.exchange(false))
             reloadCleanDocs();

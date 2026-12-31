@@ -1,8 +1,10 @@
 #include "../ui/history.hpp"
+#include "../ui/workspace_index.hpp"
 #include <iostream>
 
 using namespace helix;
 namespace h = helix::history;
+namespace w = helix::workspaces;
 namespace fs = std::filesystem;
 static void check(bool ok, const char *why) { if (!ok) throw std::runtime_error(why); }
 template<class F> void rejects(F f) {
@@ -110,6 +112,70 @@ int wmain(int argc, wchar_t **argv) try {
         for (size_t i=0;i<migrated.size();++i)
             check(migrated[i].id==reopened[i].id && migrated[i].messages.size()==reopened[i].messages.size(),
                   "migration identity");
+    }
+    // WS-02: cross-workspace discovery and index reads for the sidebar.
+    {
+        auto storage=root/"ws-storage";
+        auto projA=root/"projA", projB=root/"projB";
+        fs::create_directories(storage/"workspaces"/"0");
+        fs::create_directories(storage/"workspaces"/"1");
+        fs::create_directory(projA);
+        fs::create_directory(projB);
+        auto writeRoot=[](const fs::path &file, const fs::path &p) {
+            auto name=p.u8string();
+            std::ofstream out(file,std::ios::binary);
+            out.write(reinterpret_cast<const char *>(name.data()),name.size());
+        };
+        writeRoot(storage/"workspaces"/"0"/"root.txt",projA);
+        writeRoot(storage/"workspaces"/"1"/"root.txt",projB);
+        // The Helix home keeps its history directly in the storage folder.
+        h::Store homeStore;
+        homeStore.open(storage);
+        h::Store storeA, storeB;
+        storeA.open(storage/"workspaces"/"0");
+        storeB.open(storage/"workspaces"/"1");
+        h::Conversation c1;
+        storeA.begin(c1,Message{Role::User,"First"},"General");
+        c1.messages={Message{Role::User,"First"},{Role::Assistant,"done"}};
+        storeA.finish(c1,"complete");
+        auto idA=storeA.load()[0].id;
+        h::Conversation d1, d2;
+        storeB.begin(d1,Message{Role::User,"Árvíz"},"General");
+        d1.messages={Message{Role::User,"Árvíz"},{Role::Assistant,"x"}};
+        storeB.finish(d1,"complete");
+        storeB.begin(d2,Message{Role::User,"Second"},"General");
+        d2.messages={Message{Role::User,"Second"},{Role::Assistant,"y"}};
+        storeB.finish(d2,"complete");
+        auto loadedB=storeB.load();
+        check(loadedB.size()==2,"two chats");
+        auto found=w::list(storage,root);
+        check(found.size()==3 && found[0].root==root && found[0].history==storage &&
+              found[1].root==projA && found[2].root==projB,"workspace list");
+        auto rowsA=w::readIndex(storeA.root.parent_path());
+        check(rowsA.size()==1 && rowsA[0].id==idA && rowsA[0].title=="First" && rowsA[0].modified>0,"index read");
+        auto rowsB=w::readIndex(storeB.root.parent_path());
+        check(rowsB.size()==2,"index rows before fallback");
+        // Missing or damaged index degrades to the conversation-folder scan.
+        fs::remove(storeB.root/"index.sqlite");
+        auto fallback=w::readIndex(storeB.root.parent_path());
+        bool first=false, second=false, idsOk=true;
+        for (auto &row : fallback) {
+            if (row.title=="Árvíz") first=true;
+            else if (row.title=="Second") second=true;
+            idsOk &= row.id==loadedB[0].id || row.id==loadedB[1].id;
+        }
+        check(fallback.size()==2 && first && second && idsOk,"fallback scan");
+        // A vanished root folder keeps its chats listed; the sidebar marks it.
+        fs::remove_all(projB);
+        auto vanished=w::list(storage,root);
+        check(vanished.size()==3 && vanished[2].root==projB && !fs::exists(projB),"missing root still listed");
+        check(w::readIndex(storeB.root.parent_path()).size()==2,"missing root keeps index");
+        // Slots without a usable root.txt are ignored.
+        fs::create_directory(storage/"workspaces"/"9");
+        writeRoot(storage/"workspaces"/"9"/"root.txt","relative/junk");
+        fs::create_directory(storage/"workspaces"/"10");
+        check(w::list(storage,root).size()==3,"junk slots skipped");
+        check(w::excerpt("árgú",2)=="á","utf-8 safe cut");
     }
     std::cout << "History tests passed\n";
     fs::remove_all(root);

@@ -381,7 +381,7 @@ struct Runtime {
                         pending += "\n> " + tc.name + " " + tc.arguments_json + "\n";
                     };
                     cb.on_tool_result = [this](const ParsedToolCall &tc, const ToolOutput &out) {
-                        if (tc.name == "edit_block" && out.ok)
+                        if ((tc.name == "edit_block" || tc.name == "download_file") && out.ok)
                             filesChanged = true;
                         pushLog("tool_result: " + tc.name + (out.ok ? " ok " : " err ") +
                                 to_string(out.content.size()) + "B");

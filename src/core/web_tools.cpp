@@ -2,7 +2,10 @@
 #define NOMINMAX
 #include "helix/web_tools.hpp"
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include "helix/guardrails.hpp"
 #include <winhttp.h>
 
 #include <algorithm>
@@ -297,12 +300,12 @@ struct Response {
     std::string body, error;
 };
 Response fetch(const wchar_t* host, const std::string& path, Clock::time_point deadline,
-               const std::atomic<bool>* cancel, const std::wstring& headers = {}) {
+               const std::atomic<bool>* cancel, const std::wstring& headers = {}, std::wstring address = {}) {
     auto failure = [](std::string reason) { return Response{0, {}, std::move(reason)}; };
     if (cancel && cancel->load()) return failure("cancelled");
     if (Clock::now() >= deadline) return failure("timeout");
     Internet session{WinHttpOpen(L"HelixHarness/1.0 (https://github.com/thundr89/helix-harness)",
-                                 WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, WINHTTP_FLAG_ASYNC)};
+                                 address.empty() ? WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY : WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, WINHTTP_FLAG_ASYNC)};
     if (!session.h) return failure("cannot open WinHTTP");
     WinHttpSetTimeouts(session.h, 6000, 10000, 10000, 15000);
     Internet conn{WinHttpConnect(session.h, host, INTERNET_DEFAULT_HTTPS_PORT, 0)};
@@ -312,6 +315,13 @@ Response fetch(const wchar_t* host, const std::string& path, Clock::time_point d
     DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
     if (!req.h || !WinHttpSetOption(req.h, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)))
         return failure("request setup failed");
+    if (!address.empty()) {
+        DWORD features = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
+        if (!WinHttpSetOption(req.h, WINHTTP_OPTION_DISABLE_FEATURE, &features, sizeof(features)) ||
+            !WinHttpSetOption(req.h, WINHTTP_OPTION_RESOLUTION_HOSTNAME, address.data(),
+                              DWORD(address.size() * sizeof(wchar_t))))
+            return failure("cannot pin approved public address");
+    }
     auto owner = std::make_unique<Transfer>();
     auto context = reinterpret_cast<DWORD_PTR>(owner.get());
     constexpr DWORD events = WINHTTP_CALLBACK_FLAG_HANDLES | WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE |
@@ -347,7 +357,8 @@ Response fetch(const wchar_t* host, const std::string& path, Clock::time_point d
     if (result.status != 200) return failure("HTTP " + std::to_string(result.status));
     while (wait(WinHttpReadData(req.h, state->buffer, sizeof(state->buffer), nullptr), "read")) {
         if (!state->bytes) break;
-        if (result.body.size() + state->bytes > 2 * 1024 * 1024) return failure("response over 2 MiB");
+        if (result.body.size() + state->bytes > (address.empty() ? 2 : 64) * 1024 * 1024)
+            return failure("response too large");
         result.body.append(state->buffer, state->bytes);
     }
     return result;
@@ -371,6 +382,76 @@ std::vector<SearchHit> json_hits(const std::string& body, bool wiki) {
     return hits;
 }
 }  // namespace
+
+bool WebTools::valid_url(const std::string& url) {
+    if (!url.starts_with("https://") || url.size() > 2048 || url.find_first_of("\\#") != url.npos)
+        return false;
+    for (unsigned char c : url) if (c <= 32 || c >= 127) return false;
+    auto end = url.find('/', 8);
+    if (end == url.npos) return false;
+    auto host = url.substr(8, end - 8);
+    return !host.empty() && host.size() <= 253 && host.find('.') != host.npos &&
+           host.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.") == host.npos &&
+           isalpha((unsigned char)host.back()) && !host.starts_with('.') && host.find("..") == host.npos;
+}
+
+ToolOutput WebTools::download(const std::string& url, const std::filesystem::path& root,
+                              const std::filesystem::path& target, const std::atomic<bool>& cancel,
+                              Clock::time_point deadline) const {
+    namespace fs = std::filesystem;
+    auto fail = [](std::string reason) { return ToolOutput{false, "download: " + reason, false, {}}; };
+    auto safe = [&](const fs::path& p) {
+        std::error_code ec;
+        for (auto& part : p.lexically_relative(root))
+            if (part.native().starts_with(L".")) return false;
+        return guardrails::within(root,p) && guardrails::writable(root,p) &&
+               fs::is_directory(p.parent_path(), ec) && !fs::exists(p,ec) && !ec;
+    };
+    if (!valid_url(url) || !safe(target)) return fail("unsafe URL or destination");
+    deadline = std::min(deadline, Clock::now() + 90s);
+    if (cancel || Clock::now() >= deadline) return fail("stopped");
+    const auto slash = url.find('/', 8);
+    auto host = utf8_to_wide(url.substr(8, slash - 8));
+    WSADATA data{};
+    if (WSAStartup(MAKEWORD(2,2), &data)) return fail("network unavailable");
+    struct Cleanup { ~Cleanup() { WSACleanup(); } } cleanup;
+    ADDRINFOW hints{}, *list = nullptr;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (GetAddrInfoW(host.c_str(), nullptr, &hints, &list)) return fail("DNS failure");
+    wchar_t address[32]{};
+    for (auto* i = list; i; i = i->ai_next) {
+        auto ip = reinterpret_cast<sockaddr_in*>(i->ai_addr)->sin_addr;
+        auto n = ntohl(ip.s_addr);
+        auto a = n >> 24, b = (n >> 16) & 255;
+        if (!a || a == 10 || a == 127 || a >= 224 || (a == 100 && b >= 64 && b < 128) ||
+            (a == 169 && b == 254) || (a == 172 && b >= 16 && b <= 31) ||
+            (a == 192 && (b == 0 || b == 168 || b == 88)) ||
+            (a == 198 && (b == 18 || b == 19 || b == 51)) || (n >> 8) == 0xcb0071) continue;
+        if (InetNtopW(AF_INET, &ip, address, std::size(address))) break;
+    }
+    FreeAddrInfoW(list);
+    if (!*address) return fail("public IPv4 destination required");
+    auto reply = fetch(host.c_str(), url.substr(slash), deadline, &cancel, {}, address);
+    if (!reply.error.empty()) return fail(reply.error);
+    GUID guid{};
+    wchar_t suffix[40]{};
+    if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, suffix, 40)) return fail("temporary name");
+    auto temp = target.parent_path() / (std::wstring(suffix) + L".part");
+    if (cancel || !safe(temp)) return fail("stopped or unsafe path");
+    HANDLE f = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return fail("cannot create temporary file");
+    DWORD written = 0;
+    bool ok = WriteFile(f, reply.body.data(), DWORD(reply.body.size()), &written, nullptr) &&
+              written == reply.body.size() && FlushFileBuffers(f);
+    CloseHandle(f);
+    if (!ok || cancel || Clock::now() >= deadline || !safe(target) ||
+        !MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temp.c_str());
+        return fail("stopped, write failed or destination already exists");
+    }
+    return {true, "Downloaded " + std::to_string(written) + " bytes. File not executed.", false, {}};
+}
 
 ToolOutput WebTools::execute(const ParsedToolCall& call,
                              const JsonValue& parsed_args,

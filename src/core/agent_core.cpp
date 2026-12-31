@@ -40,7 +40,7 @@ void AgentCore::reset() {
     std::erase_if(tool_schemas_, [can_edit](const ToolSchema& tool) {
         return tool.name != "read_lines" && tool.name != "list_dir" && tool.name != "search_code" &&
                tool.name != "web_search" &&
-               !(can_edit && (tool.name == "edit_block" || tool.name == "run_cmd" || tool.name == "helix_action"));
+               !(can_edit && (tool.name == "download_file" || tool.name == "edit_block" || tool.name == "run_cmd" || tool.name == "helix_action"));
     });
     auto system = perm_.profile().system_prompt +
         "\nGuardrails: if available, shell and build each require approval. They run in a fresh temporary "
@@ -104,6 +104,7 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
     const auto t0 = Clock::now();
     auto turn_tools = tool_schemas_;
     std::erase_if(turn_tools, [&](const ToolSchema& t) {
+        if (t.name == "download_file") return !cb.on_approval_request;
         if (t.name != "run_cmd" && t.name != "helix_action") return false;
         const bool build = t.name == "helix_action";
         return !cb.on_approval_request || (build && perm_.profile().allowed_helix_actions.empty()) ||
@@ -348,6 +349,12 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                     } else if (call.name == "read_lines" || call.name == "search_code" || call.name == "list_dir") {
                         const int limit = vr.matched_spec ? vr.matched_spec->output_token_limit : 1000;
                         tout = read_tools_.execute(call, vr.parsed_args, pr.resolved_path, limit);
+                        ++result.tool_calls_executed;
+                    } else if (call.name == "download_file") {
+                        const auto end = t0 + std::chrono::duration_cast<Clock::duration>(
+                            std::chrono::duration<double>(budget.max_wall_seconds));
+                        tout = web_tools_.download(vr.parsed_args.get("url")->s, perm_.workspace_root(),
+                                                   pr.resolved_path, cancel_requested_, end);
                         ++result.tool_calls_executed;
                     } else if (call.name == "web_search") {
                         const int limit = vr.matched_spec ? vr.matched_spec->output_token_limit : 1200;

@@ -2,6 +2,7 @@
 #include "helix/permission_manager.hpp"
 
 #include "helix/shell_tools.hpp"
+#include "helix/web_tools.hpp"
 #include <algorithm>
 
 namespace helix {
@@ -91,6 +92,19 @@ PermissionResult PermissionManager::check_tool(const ParsedToolCall& call, const
     }
 
     // Workspace-scoped file modification (requires snapshot in Phase 1B)
+    if (call.name == "download_file") {
+        auto url = parsed_args.get("url"), path = parsed_args.get("path");
+        std::error_code ec;
+        res.reason = "Expected direct public HTTPS and a new workspace file";
+        if (!url || !path || !WebTools::valid_url(url->s) ||
+            !resolve_workspace_path(path->s, res.resolved_path, res.reason) ||
+            !guardrails::within(workspace_root_, res.resolved_path) ||
+            !guardrails::writable(workspace_root_, res.resolved_path) ||
+            std::filesystem::exists(res.resolved_path, ec) || ec) return res;
+        res.decision = PermissionDecision::RequireApproval;
+        res.reason = "Download up to 64 MiB. No redirects or execution.\n" + url->s + "\n" + path->s;
+        return res;
+    }
     if (call.name == "edit_block") {
         const JsonValue* pv = parsed_args.get("path");
         if (!pv || !pv->is_string()) {

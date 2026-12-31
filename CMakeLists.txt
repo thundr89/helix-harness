@@ -50,6 +50,13 @@ if(WIN32)
     target_link_libraries(helix_web_test PRIVATE helix_core)
     add_executable(helix_shell_test EXCLUDE_FROM_ALL tests/shell_test.cpp)
     target_link_libraries(helix_shell_test PRIVATE helix_core)
+    # POL-02: the network-isolation probe run by helix_shell_test, both on the
+    # host (control) and inside the AppContainer sandbox (renamed/nested/scripted/build hook).
+    add_executable(helix_net_probe EXCLUDE_FROM_ALL tests/net_probe.cpp)
+    target_link_libraries(helix_net_probe PRIVATE ws2_32)
+    # NET-01 / POL-02: network isolation test that runs probe inside AppContainer via run_cmd
+    add_executable(net_test EXCLUDE_FROM_ALL tests/net_test.cpp)
+    target_link_libraries(net_test PRIVATE shell32 ole32 uuid user32 advapi32 ws2_32 userenv)
     add_executable(helix_guardrails_test EXCLUDE_FROM_ALL tests/guardrails_test.cpp)
     target_link_libraries(helix_guardrails_test PRIVATE helix_core)
 endif()

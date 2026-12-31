@@ -5,6 +5,7 @@
 #include "preferences.hpp"
 #include "history.hpp"
 #include <TextEditor.h>
+#include "cod1_syntax.hpp"
 #include <condition_variable>
 #include <chrono>
 #include <ctime>
@@ -102,7 +103,7 @@ inline fs::path pick(HWND window, const wchar_t *filter = nullptr) {
     dialog.nMaxFile = 32768;
     const wchar_t *filters =
         filter ? filter
-              : L"Text files\0*.cpp;*.hpp;*.c;*.h;*.md;*.txt;*.json;*.py;*.glsl;*.gsc\0Images\0*.png;*.jpg;*.jpeg;*.bmp;*.gif\0Archives\0*.7z;*.zip;*.rar;*.tar;*.gz;*.xz;*.bz2;*.zst;*.cab;*.iso;*.jar;*.apk;*.nupkg\0All files\0*.*\0";
+              : L"Text files\0*.cpp;*.hpp;*.c;*.h;*.md;*.txt;*.json;*.py;*.glsl;*.gsc;*.menu;*.arena;*.shader;*.efx;*.map;*.str;*.csv;*.cfg;*.atr;*.sun;*.shock;*.camera\0Images\0*.png;*.jpg;*.jpeg;*.bmp;*.gif\0Archives\0*.7z;*.zip;*.rar;*.tar;*.gz;*.xz;*.bz2;*.zst;*.cab;*.iso;*.jar;*.apk;*.nupkg\0All files\0*.*\0";
     // Win32 filters are pairs of NUL-terminated display names and patterns.
     std::wstring localized;
     while (*filters) {
@@ -143,7 +144,9 @@ struct Document {
             bytes.erase(0, 3);
         editor.SetShowWhitespaces(false);
         editor.SetTabSize(4);
-        if (p.extension() == ".glsl")
+        if (cod1::apply(editor, p)) {
+            // CoD1 formats (.gsc .menu .shader .efx .map .str .csv .cfg ...), see cod1_syntax.cpp
+        } else if (p.extension() == ".glsl")
             editor.SetLanguageDefinition(TextEditor::LanguageDefinition::GLSL());
         else if (p.extension() == ".md" || p.extension() == ".txt") {
             TextEditor::LanguageDefinition plain;

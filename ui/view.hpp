@@ -1,5 +1,7 @@
 #pragma once
 #include <set>
+#include <future>
+#include "local_process.hpp"
 #include <shlwapi.h>
 #include "state.hpp"
 #include "artifact.hpp"
@@ -13,6 +15,12 @@ using V = ImVec2;
 using C = ImU32;
 inline C rgb(unsigned hex) { return IM_COL32(hex >> 16, (hex >> 8) & 255, hex & 255, 255); }
 struct View : State {
+    std::future<std::string> draftTask;
+    std::string draftOriginal, draftEnglish, draftError;
+    std::future<std::string> translationTask;
+    std::string translationSource, translationPreview;
+    int translationIndex = -1;
+    bool translationToHu = false;
     ImFont *body, *bold, *caption, *title, *icon, *mono;
     ImDrawList *dl;
     C bg, panel, ink, muted, line, hover, accent, tint, card, green;
@@ -608,8 +616,40 @@ struct View : State {
         text(m + modelWidth - 20, row + 10, "\uE70D", muted, icon);
         if (w > 490 && button("think", m + 148, row, 92, "\uEA80", "Think", thinking, "Toggle thinking"))
             thinking = !thinking;
-        if (w > 570)
+        if (draftTask.valid() && draftTask.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            try { draftEnglish = draftTask.get(); }
+            catch (const std::exception &e) { draftError = e.what(); }
+        }
+        if (w > 570 && !c.draft.empty() && c.draft.size() <= 8192) {
+            if (button("translate-draft", x + w - 140, row, 80, "\uE8C1", "EN", false,
+                       "Preview Hungarian draft in English on CPU") && !draftTask.valid()) {
+                draftOriginal = c.draft;
+                draftEnglish.clear();
+                draftError.clear();
+                draftTask = std::async(std::launch::async, local::translate, draftOriginal, false);
+                ui::OpenPopup("English preview");
+            }
+        } else if (w > 570)
             text(x + w - 144, row + 8, "Ctrl+Enter", muted, caption);
+        if (ui::BeginPopupModal("English preview", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ui::TextDisabled("Check before sending. Technical lines may be unchanged.");
+            ui::BeginChild("draft-result", {460, 180});
+            ui::PushTextWrapPos(0);
+            ui::TextUnformatted(draftTask.valid() ? "Translating on CPU..." :
+                                draftError.empty() ? draftEnglish.c_str() : draftError.c_str());
+            ui::PopTextWrapPos();
+            ui::EndChild();
+            if (ui::Button("Keep original")) ui::CloseCurrentPopup();
+            ui::SameLine();
+            ui::BeginDisabled(draftEnglish.empty() || draftOriginal != c.draft || draftEnglish == c.draft);
+            if (ui::Button("Use English draft")) {
+                c.draft = draftEnglish;
+                focus = true;
+                ui::CloseCurrentPopup();
+            }
+            ui::EndDisabled();
+            ui::EndPopup();
+        }
         bool click =
             hit("send", x + w - 48, row, 34, 34, llm.busy ? "Stop   Esc" : "Send   Ctrl+Enter", false);
         dl->AddCircleFilled({x + w - 31, row + 17}, 17, llm.busy ? rgb(0xc04659) : rgb(0x7154df), 40);
@@ -686,6 +726,26 @@ struct View : State {
                 }
                 if (ui::SmallButton("Copy"))
                     ui::SetClipboardText(m.content.c_str());
+                if (translationTask.valid() &&
+                    translationTask.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                    try { translationPreview = translationTask.get(); }
+                    catch (const std::exception &e) { translationPreview = e.what(); }
+                }
+                bool hasTranslation = translationIndex == i && translationSource == m.content && translationToHu == !user;
+                if (!m.content.empty() && m.content.size() <= 8192 && (!llm.busy || i+1 < int(c.messages.size()))) {
+                    ui::SameLine();
+                    ui::BeginDisabled(translationTask.valid());
+                    if (ui::SmallButton(hasTranslation ? "Hide preview" : user ? "To EN" : "To HU")) {
+                        translationIndex = hasTranslation ? -1 : i;
+                        translationPreview.clear();
+                        if (!hasTranslation) {
+                            translationToHu = !user;
+                            translationSource = m.content;
+                            translationTask = std::async(std::launch::async, local::translate, m.content, !user);
+                        }
+                    }
+                    ui::EndDisabled();
+                }
                 ui::PopFont();
                 ui::Spacing();
                 if (m.content.empty() && llm.busy) {
@@ -698,6 +758,18 @@ struct View : State {
                     auto &doc = chatMarkdown[i];
                     doc.chatText(m.content, root);
                     renderMarkdown(doc, max(32.f, ui::GetContentRegionAvail().x - 6));
+                }
+                if (hasTranslation) {
+                    ui::Separator();
+                    ui::TextDisabled("%s", translationTask.valid() ? "Translating on CPU..." :
+                        translationPreview == m.content ? "Unchanged (technical or unsupported text)" :
+                        "Local preview (technical lines may be unchanged)");
+                    if (!translationPreview.empty() && translationPreview != m.content) {
+                        ui::PushTextWrapPos(w - 16);
+                        ui::TextUnformatted(translationPreview.c_str());
+                        ui::PopTextWrapPos();
+                        if (ui::SmallButton("Copy preview")) ui::SetClipboardText(translationPreview.c_str());
+                    }
                 }
                 ui::Dummy({1, 20});
                 ui::PopID();

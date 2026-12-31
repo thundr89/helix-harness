@@ -43,6 +43,7 @@ endfunction()
 add_executable(Helix WIN32 main.cpp)
 configure_ui(Helix)
 helix_attach_qwen4(Helix)
+find_package(Python3 COMPONENTS Interpreter QUIET)
 add_custom_command(TARGET Helix POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/THIRD_PARTY.txt" "$<TARGET_FILE_DIR:Helix>/"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libgit2/COPYING" "$<TARGET_FILE_DIR:Helix>/libgit2-COPYING.txt")
@@ -55,3 +56,12 @@ configure_ui(helix_tools_test)
 add_executable(HelixOverlay rtss_profile.cpp)
 target_link_libraries(HelixOverlay PRIVATE advapi32)
 add_dependencies(Helix HelixOverlay)
+
+if(Python3_Interpreter_FOUND)
+    foreach(app IN ITEMS Helix helix_tools_test)
+        target_compile_definitions(${app} PRIVATE HELIX_TRANSLATOR_PYTHON="${Python3_EXECUTABLE}")
+        add_custom_command(TARGET ${app} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/../dev/translation/translate.py"
+                    "$<TARGET_FILE_DIR:${app}>/helix_translate.py" VERBATIM)
+    endforeach()
+endif()

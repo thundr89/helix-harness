@@ -7,10 +7,15 @@
 #include <chrono>
 #include <algorithm>
 
-int main() {
+int main(int argc, char **argv) {
     namespace fs = std::filesystem;
     using namespace local;
     using namespace std;
+    if (argc == 2 && string(argv[1]) == "--translate") try {
+        auto result = translate("Please check the file and explain the error.\n```cpp\nint x=42;\n```", true);
+        cout << result << "\n";
+        return result.find("hib") != string::npos && result.ends_with("```cpp\nint x=42;\n```") ? 0 : 1;
+    } catch (const exception &e) { cerr << e.what() << "\n"; return 1; }
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)))
         return 2;
     auto scratch = fs::temp_directory_path() /

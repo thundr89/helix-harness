@@ -90,7 +90,8 @@ static string runProcess(const fs::path &exe, const fs::path &cwd, const vector<
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = writer.value;
     si.hStdInput = sink.value;
-    si.hStdError = sink.value;
+    const bool pushing = exe == gitExe() && std::find(args.begin(), args.end(), L"push") != args.end();
+    si.hStdError = pushing ? writer.value : sink.value;
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
                         nullptr, cwd.c_str(), &si, &pi))
@@ -104,7 +105,7 @@ static string runProcess(const fs::path &exe, const fs::path &cwd, const vector<
     string result;
     auto start = GetTickCount64();
     for (;;) {
-        if (GetTickCount64() - start > (exe == gitExe() && std::find(args.begin(),args.end(),L"push")!=args.end() ? 900000 : 20000))
+        if (GetTickCount64() - start > (pushing ? 900000 : 20000))
             throw runtime_error("Tool timed out.");
         DWORD available = 0, n = 0;
         if (!PeekNamedPipe(output.value, nullptr, 0, nullptr, &available, nullptr))
@@ -129,6 +130,7 @@ static string runProcess(const fs::path &exe, const fs::path &cwd, const vector<
         throw runtime_error(exe.filename() == L"python.exe" ? "MCP failed. Check dev/mcp/requirements.txt and paths." :
                             exe == sevenZip()
                                 ? "7-Zip cannot read this archive or member. Check encryption and format."
+                                : pushing && !result.empty() ? result
                                 : "Git failed. Check repository, identity and permissions.");
     return result;
 }

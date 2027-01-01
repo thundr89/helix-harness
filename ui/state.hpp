@@ -1,4 +1,5 @@
 #pragma once
+#include "workspace_tools.hpp"
 #include <helix/agent_core.hpp>
 #include <helix/skills.hpp>
 #include <helix/guardrails.hpp>
@@ -120,9 +121,18 @@ inline fs::path pick(HWND window, const wchar_t *filter = nullptr) {
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
     return GetOpenFileNameW(&dialog) ? fs::path(name) : fs::path{};
 }
+struct DiffTab {
+    fs::path repository;
+    local::Task task;
+    uint64_t request;
+    bool loading = true;
+    string patch, error;
+};
+
 struct Document {
     fs::path path;
     string original;
+    optional<DiffTab> diff;
     TextEditor editor;
     fs::path workspaceRoot;
     bool dirty = false, archived = false, markdownPreview = false;
@@ -156,7 +166,7 @@ struct Document {
         editor.SetLanguageDefinition(syntax_pack::get(languageId < 0 ? syntax_pack::detect(path) : languageId));
     }
     void reloadIfClean() {
-        if (markdownPreview || archived || dirty || paged || image || !fs::exists(path))
+        if (diff || markdownPreview || archived || dirty || paged || image || !fs::exists(path))
             return;
         auto bytes = readFile(path);
         if (bytes == original)
@@ -381,6 +391,9 @@ struct TurnDetails {
 struct Chat : helix::history::Conversation {
     map<size_t,TurnDetails> details;
     string draft, attachment, filename;
+    optional<string> draftBeforeEnglish;
+    string draftTranslationNotice;
+    uint64_t draftTranslationRequest = 0;
     vector<ImageInput> pendingImages;
 };
 struct Runtime {
@@ -1025,7 +1038,7 @@ struct State : Preferences {
         if (path.empty())
             return;
         for (int i = 0; i < int(docs.size()); ++i)
-            if (!docs[i]->markdownPreview && docs[i]->path == path) {
+            if (!docs[i]->diff && !docs[i]->markdownPreview && docs[i]->path == path) {
                 active = i;
                 ide = true;
                 return;
@@ -1175,6 +1188,9 @@ struct State : Preferences {
         auto imgs = move(c.pendingImages);
         c.pendingImages.clear();
         c.draft.clear();
+        c.draftBeforeEnglish.reset();
+        c.draftTranslationNotice.clear();
+        c.draftTranslationRequest = 0;
         c.filename.clear();
         c.attachment.clear();
         vector<Message> previous;

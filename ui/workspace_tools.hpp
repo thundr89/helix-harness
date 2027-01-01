@@ -39,7 +39,8 @@ struct Result {
     std::string detail, error;
     Task task = Task::Refresh;
 };
-Result git(const fs::path &root, bool external, Task task = Task::Refresh, std::string arg = {});
+Result git(const fs::path &root, bool external, Task task = Task::Refresh, std::string arg = {},
+           bool previewUnchanged = true);
 struct Tools {
     std::map<fs::path, Archive> archives;
     std::set<std::pair<fs::path, std::wstring>> expanded;
@@ -52,7 +53,7 @@ struct Tools {
     std::vector<fs::path> repositories;
     std::future<Result> job;
     Result result;
-    std::string commitMessage, selected;
+    std::string commitMessage, selected, pushResult;
     void start(const fs::path &, Task, std::string arg = {});
 };
 } // namespace local

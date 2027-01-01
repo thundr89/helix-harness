@@ -385,7 +385,9 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                 tout = {false, "Program already confirmed missing in this session. Use a different tool.", false, {}};
             } else if (std::none_of(turn_tools.begin(), turn_tools.end(),
                                     [&](const auto& t) { return t.name == call.name; })) {
-                tout = {false, "Guardrails: tool unavailable for this workspace", false, {}};
+                tout = {false, turn_tools.empty()
+                    ? "Tools are closed for this turn. Summarize the available evidence."
+                    : "Guardrails: tool unavailable in the current agent configuration", false, {}};
             } else {
                 auto pr = perm_.check_tool(call, vr.parsed_args);
                 if (budget.local_read_only &&
@@ -417,8 +419,30 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                     if (!pr.resolved_path.empty()) {
                         SnapshotManager::hash_file_on_disk(pr.resolved_path, state_hash, dummy_bytes);
                     }
-                    const auto tlv = loop_guard_.check_and_record_tool(call.name, call.arguments_json, state_hash);
-                    if (tlv.triggered) {
+                    const bool file_read = call.name == "read_lines" ||
+                        (call.name == "search_code" && !state_hash.empty());
+                    LoopVerdict tlv;
+                    bool read_limit = false;
+                    if (file_read) {
+                        std::optional<LoopGuard::LineRange> range;
+                        if (call.name == "read_lines") {
+                            const auto* mode = vr.parsed_args.get("mode");
+                            const auto* start = vr.parsed_args.get("start");
+                            const auto* end = vr.parsed_args.get("end");
+                            const int64_t first_line = start ? start->i : 1;
+                            if (end && end->i - first_line < 200 && (!mode || mode->s == "lines"))
+                                range = {first_line, end->i};
+                        }
+                        read_limit = loop_guard_.file_read_limit_reached(pr.resolved_path, state_hash, range);
+                    } else {
+                        loop_guard_.clear_file_reads();
+                        tlv = loop_guard_.check_and_record_tool(call.name, call.arguments_json, state_hash);
+                    }
+                    if (read_limit) {
+                        tout = {false, "Five consecutive reads of this file reached the repetition limit. "
+                                       "Use search_code on the containing folder for a literal match and its line number, "
+                                       "then use read_lines with explicit start and end for a new range of up to 200 lines.", false, {}};
+                    } else if (tlv.triggered) {
                         tool_loop_reason = tlv.reason;
                         if (cb.on_loop_detected) cb.on_loop_detected(tlv.reason);
                         tout = ToolOutput{false, "loop_guard_blocked: " + tlv.reason, false, {}};

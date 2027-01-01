@@ -8,6 +8,7 @@ void LoopGuard::reset_turn() {
     stream_window_.clear();
     tool_state_counts_.clear();
     file_hash_history_.clear();
+    clear_file_reads();
     last_cmd_error_.clear();
     consecutive_cmd_errors_ = 0;
 }
@@ -48,6 +49,35 @@ LoopVerdict LoopGuard::check_and_record_tool(const std::string& tool_name,
         return {true, "identical_tool_call_unchanged_state (" + tool_name + ")"};
     }
     return {};
+}
+
+bool LoopGuard::file_read_limit_reached(const std::filesystem::path& path, const std::string& state_hash,
+                                        std::optional<LineRange> range) {
+    constexpr int max_consecutive_reads = 5;
+    const auto normalized = path.lexically_normal();
+    if (normalized != last_read_path_ || state_hash != last_read_hash_) {
+        clear_file_reads();
+        last_read_path_ = normalized;
+        last_read_hash_ = state_hash;
+    }
+    if (consecutive_file_reads_ == max_consecutive_reads) {
+        if (recovery_range_used_ || !range ||
+            std::find(recent_read_ranges_.begin(), recent_read_ranges_.end(), *range) != recent_read_ranges_.end())
+            return true;
+        recovery_range_used_ = true;
+        return false;
+    }
+    if (range) recent_read_ranges_.push_back(*range);
+    ++consecutive_file_reads_;
+    return false;
+}
+
+void LoopGuard::clear_file_reads() {
+    last_read_path_.clear();
+    last_read_hash_.clear();
+    recent_read_ranges_.clear();
+    recovery_range_used_ = false;
+    consecutive_file_reads_ = 0;
 }
 
 LoopVerdict LoopGuard::record_file_hash(const std::filesystem::path& path, const std::string& new_hash) {

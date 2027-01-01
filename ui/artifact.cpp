@@ -208,7 +208,7 @@ void Artifact::parse(const fs::path &root, bool chat) {
 }
 
 // Lay out runs on a shared baseline. Text is always inert, including HTML and links.
-void View::artifactText(const string &s, float w) {
+void View::artifactText(const string &s, float w, ChatSelection *selection) {
     const auto origin = ui::GetCursorScreenPos();
     float x = 0, y = 0;
     bool strong = false, code = false;
@@ -226,7 +226,10 @@ void View::artifactText(const string &s, float w) {
         }
         auto *font = code ? mono : strong ? bold : body;
         if (*p == ' ' || *p == '\t') {
-            x += *p == ' ' ? 5.f : 16.f;
+            const float space = *p == ' ' ? 5.f : 16.f;
+            if (selection)
+                selection->run({origin.x + x, origin.y + y}, font, font->FontSize, p, p + 1, space, 20.f);
+            x += space;
             ++p;
             continue;
         }
@@ -248,6 +251,8 @@ void View::artifactText(const string &s, float w) {
                                   {origin.x + x + size + 1, origin.y + y + 20}, tint, 3);
             dl->AddText(font, font->FontSize, {origin.x + x, origin.y + y + (code ? 1.f : 0.f)},
                         code ? accent : ink, p, rest);
+            if (selection)
+                selection->run({origin.x + x, origin.y + y}, font, font->FontSize, p, rest, size, 20.f);
             x += size;
             p = rest;
         }
@@ -332,7 +337,7 @@ void View::artifactPanel(float x, float w) {
     ui::PopStyleVar();
 }
 
-void View::renderMarkdown(const Artifact &a, float content, float top) {
+void View::renderMarkdown(const Artifact &a, float content, float top, ChatSelection *selection) {
     auto previous = dl;
     dl = ui::GetWindowDrawList();
     auto wrapped = [&](const string &s, ImFont *font, C color, float limit) {
@@ -340,6 +345,8 @@ void View::renderMarkdown(const Artifact &a, float content, float top) {
         ui::PushStyleColor(ImGuiCol_Text, color);
         ui::PushTextWrapPos(ui::GetCursorPosX() + limit);
         ui::TextUnformatted(s.c_str());
+        if (selection)
+            selection->wrapped(ui::GetItemRectMin(), font, ui::GetFontSize(), limit, s);
         ui::PopTextWrapPos();
         ui::PopStyleColor();
         ui::PopFont();
@@ -352,6 +359,8 @@ void View::renderMarkdown(const Artifact &a, float content, float top) {
         ui::TextDisabled(uiText(UiKey::UiEmptyDocument));
     else
         for (const auto &block : a.blocks) {
+            if (selection && &block != &a.blocks.front() && block.kind != Artifact::Space)
+                selection->separator("\n");
             using A = Artifact;
             const auto &s = block.text;
             switch (block.kind) {
@@ -364,7 +373,7 @@ void View::renderMarkdown(const Artifact &a, float content, float top) {
                     ui::Separator();
                 break;
             case A::Paragraph:
-                artifactText(s, content);
+                artifactText(s, content, selection);
                 break;
             case A::Rule:
                 ui::Separator();
@@ -375,7 +384,7 @@ void View::renderMarkdown(const Artifact &a, float content, float top) {
                 if (block.kind == A::Bullet)
                     dl->AddCircleFilled({p.x + 6, p.y + 10}, 3, accent);
                 ui::Indent(18);
-                artifactText(s, content - 18);
+                artifactText(s, content - 18, selection);
                 ui::Unindent(18);
                 if (block.kind == A::Quote)
                     rect(p.x + 2, p.y, 3, ui::GetItemRectSize().y, accent, 1);
@@ -422,6 +431,7 @@ void View::renderMarkdown(const Artifact &a, float content, float top) {
                         ui::TableNextRow();
                         for (int i = 0; i < columns && i < int(block.rows[row].size()); ++i) {
                             ui::TableSetColumnIndex(i);
+                            if (selection && (row || i)) selection->separator(i ? "\t" : "\n");
                             wrapped(block.rows[row][i], row ? caption : bold, row ? ink : accent,
                                     max(1.f, ui::GetContentRegionAvail().x));
                         }

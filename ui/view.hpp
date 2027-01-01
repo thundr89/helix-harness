@@ -8,6 +8,8 @@
 #include <shlwapi.h>
 #include "state.hpp"
 #include "artifact.hpp"
+#include "chat_selection.hpp"
+#include "menu_style.hpp"
 #include "workspace_tools.hpp"
 #include "workspace_index.hpp"
 #include "monitor.hpp"
@@ -21,18 +23,19 @@ using C = ImU32;
 inline C rgb(unsigned hex) { return IM_COL32(hex >> 16, (hex >> 8) & 255, hex & 255, 255); }
 struct View : State, TranslationState {
     ImFont *body, *bold, *caption, *title, *icon, *mono;
+    ImFont *menuFonts[MenuStyle::fontCount];
+    ImFont *menuFont;
     ImDrawList *dl;
     C bg, panel, ink, muted, line, hover, accent, tint, card, green;
     float W, H, bodyH = 0, left;
     float monitorH = 268.f;
     int monitorTab = 0;
     bool focus = true, scroll = false;
-    // UI-02: read-only chat text selection (message blocks).
-    int selLo = -1, selHi = -1; // selected message range (inclusive), -1 = none
-    int chatRectChat = -1;      // chat the selection and message rects belong to
-    int chatDragAnchor = -1;    // message where a drag selection started
-    bool chatDragging = false;
-    vector<pair<float, float>> msgRects; // per-message screen-y ranges, rebuilt each frame
+    uint64_t draftRequest = 0;
+    bool sendAfterDraftTranslation = false;
+    ChatSelection chatTextSelection;
+    string selectionChatId;
+    int selectionChatIndex = -1;
     // IDE-03: image-tab pan drag — which doc the drag belongs to, the anchor
     // mouse position and the scroll offsets when the drag started.
     int imgPanDoc = -1;
@@ -40,16 +43,22 @@ struct View : State, TranslationState {
     string filter;
     Artifact artifact;
     vector<Artifact> chatMarkdown;
-    void renderMarkdown(const Artifact &doc, float content, float top = 0.f);
+    void renderMarkdown(const Artifact &doc, float content, float top = 0.f, ChatSelection *selection = nullptr);
     local::Tools tools;
     void openLocal(fs::path p);
     void archiveRows(const fs::path&, const wstring&, int, int&);
     void pollTools();
     void showGit();
     void gitPanel();
+    future<local::Result> diffJob;
+    uint64_t diffRequest = 0;
+    bool openDiffTab(const fs::path &repository, const fs::path &path, local::Task task);
+    bool executeDiffCommand(Chat &c);
+    void drawDiffTab(Document &doc, float right);
+    void drawDiffText(const string &data, bool colorPatch);
     ImFont *heading;
     void artifactPanel(float x, float w);
-    void artifactText(const string &s, float w);
+    void artifactText(const string &s, float w, ChatSelection *selection);
     void toggleArtifact() {
         if (artifact.visible) { artifact.clear(); return; }
         artifact.visible = true;
@@ -107,6 +116,8 @@ struct View : State, TranslationState {
         body = load("segoeui", 18, chars);
         bold = load("seguisb", 18, chars);
         caption = load("segoeui", 16, chars);
+        for (int i = 0; i < MenuStyle::fontCount; ++i)
+            menuFonts[i] = load("segoeui", float(MenuStyle::baseFontSize + i * MenuStyle::fontStep), chars);
         heading = load("seguisb", 25, chars);
         title = load("seguisb", 37, chars);
         icon = load("segmdl2", 15, symbols);
@@ -118,6 +129,11 @@ struct View : State, TranslationState {
         expanded = {root / "src", root / "include", root / "include/helix"};
     }
     void theme() {
+        MONITORINFO display{sizeof(display)};
+        const auto monitor = MonitorFromWindow(win, MONITOR_DEFAULTTONEAREST);
+        const int monitorHeight = GetMonitorInfoW(monitor, &display)
+            ? display.rcMonitor.bottom - display.rcMonitor.top : 1080;
+        menuFont = menuFonts[MenuStyle::fontIndex(monitorHeight)];
         bg = rgb(dark ? 0x17181b : 0xffffff);
         panel = rgb(dark ? 0x111215 : 0xf6f7f9);
         ink = rgb(dark ? 0xeff0f4 : 0x20232b);
@@ -349,6 +365,8 @@ struct View : State, TranslationState {
     }
     void settingsPanel();
     bool confirmUnload();
+    vector<fs::path> chatModelFiles;
+    void chatModelPicker(bool clicked, float x, float y, float width);
     void header() {
         rect(0, 0, W, 54, panel);
         rect(0, 53, W, 1, line);
@@ -772,6 +790,11 @@ struct View : State, TranslationState {
         if (docs.empty())
             return;
         auto &d = *docs[active];
+        if (d.diff) {
+            if (!d.diff->patch.empty()) attach(d.path, d.diff->patch);
+            focus = true;
+            return;
+        }
         if (d.markdownPreview) { attach(d.path,d.original); focus=true; return; }
         if (d.image) {
             // IDE-03: an image tab attaches the picture itself, not text.
@@ -783,16 +806,13 @@ struct View : State, TranslationState {
         attach(d.path, s.empty() ? d.contents() : s);
         focus = true;
     }
-    // UI-02: read-only chat text selection — joins message contents (skipping
-    // empty streaming placeholders) with blank lines, like the per-message Copy
-    // button but over a range.
-    string chatSelection(int lo, int hi) const {
+    string chatTranscript() const {
         const auto &msgs = chats[chat].messages;
         string out;
-        for (int i = max(0, lo); i <= min(hi, int(msgs.size()) - 1); i++)
-            if (!msgs[i].content.empty()) {
+        for (const auto &message : msgs)
+            if (!message.content.empty()) {
                 if (!out.empty()) out += "\n\n";
-                out += msgs[i].content;
+                out += message.content;
             }
         return out;
     }
@@ -830,11 +850,9 @@ struct View : State, TranslationState {
         if (!icononly)
             text(x + 33, y + 7, ellipsize(body, label, w - 41), none ? muted : ink, body, w - 37);
         ui::SetNextWindowPos({x, y - 4}, ImGuiCond_Appearing, {0.f, 1.f});
-        if (ui::BeginPopup("workspace-switch")) {
-            ui::PushFont(bold);
+        if (const MenuStyle menu(menuFont); ui::BeginPopup("workspace-switch")) {
             ui::TextUnformatted(label.c_str());
-            ui::PopFont();
-            ui::PushTextWrapPos(420);
+            ui::PushTextWrapPos(420 * (menuFont->FontSize / MenuStyle::baseFontSize));
             ui::TextDisabled("%s", none ? uiText(UiKey::UiNoProjectIsOpen) : utf(root).c_str());
             ui::PopTextWrapPos();
             ui::Separator();
@@ -857,8 +875,51 @@ struct View : State, TranslationState {
             ui::EndPopup();
         }
     }
+    void startDraftTranslation(Chat &c, bool sendAfter) {
+        if (!previewsAvailable(translatePreviews) || llm.busy || draftTask.valid() ||
+            c.draftBeforeEnglish || c.draft.size() > 8192 || c.draft.find_first_not_of(" \t\r\n") == string::npos)
+            return;
+        draftOriginal = c.draft;
+        draftEnglish.clear();
+        draftError.clear();
+        c.draftTranslationNotice.clear();
+        translateCancel.store(false);
+        draftEpoch = translationEpoch;
+        draftTask = std::async(std::launch::async, local::translate, draftOriginal, false, &translateCancel);
+        c.draftTranslationRequest = ++draftRequest;
+        sendAfterDraftTranslation = sendAfter;
+    }
+
+    bool applyDraftTranslation(Chat &c) {
+        if (!c.draftTranslationRequest || c.draftTranslationRequest != draftRequest || draftTask.valid())
+            return false;
+        c.draftTranslationRequest = 0;
+        const bool sendAfter = std::exchange(sendAfterDraftTranslation, false);
+        if (draftEpoch != translationEpoch || c.draft != draftOriginal) return false;
+        if (!draftError.empty()) {
+            c.draftTranslationNotice = i18n::diagnostic(draftError);
+            return false;
+        }
+        if (draftEnglish.find_first_not_of(" \t\r\n") == string::npos || draftEnglish == c.draft) {
+            c.draftTranslationNotice = uiText(UiKey::UiUnchangedTechnicalOrUnsupportedText);
+            return false;
+        }
+        c.draftBeforeEnglish = move(c.draft);
+        c.draft = move(draftEnglish);
+        if (auto *input = ui::GetInputTextState(ui::GetID("##prompt")))
+            input->ReloadUserBufAndMoveToEnd();
+        focus = true;
+        return sendAfter && !llm.busy && !settingsRequested &&
+            !ui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
+    }
+
     void composer(float x, float y, float w, float h) {
         auto &c = chats[chat];
+        const bool sendTranslated = applyDraftTranslation(c);
+        const bool showEnglish = previewsAvailable(translatePreviews);
+        const bool twoRows = w < 440 && (showEnglish || c.draftBeforeEnglish.has_value());
+        const float extraFooter = twoRows ? 38.f : 0.f;
+        const bool translating = draftTask.valid() && c.draftTranslationRequest == draftRequest;
         for (int i = 8; i > 0; i--)
             rect(x - i, y + 3 - i, w + 2 * i, h + 2 * i, IM_COL32(10, 16, 50, 2), 16.f + i);
         rect(x, y, w, h, card, 16);
@@ -898,8 +959,9 @@ struct View : State, TranslationState {
             ui::SetKeyboardFocusHere();
             focus = false;
         }
-        bool send = ui::InputTextMultiline("##prompt", &c.draft, {w - 20, h - inset - 48},
+        bool send = ui::InputTextMultiline("##prompt", &c.draft, {w - 20, h - inset - 48 - extraFooter},
                                            ImGuiInputTextFlags_EnterReturnsTrue);
+        const bool translateAndSend = send && ui::GetIO().KeyCtrl && ui::GetIO().KeyShift;
         ui::PopStyleColor();
         // ImGui shares one text editor state between all inputs. Another field
         // owning it is normal. Only a right-click on the composer should request
@@ -911,7 +973,7 @@ struct View : State, TranslationState {
         if (ide && !docs.empty() && ui::IsItemEdited() && c.draft.ends_with("@") &&
             (c.draft.size()==1 || isspace(static_cast<unsigned char>(c.draft[c.draft.size()-2]))))
             ui::OpenPopup("mentionFile");
-        if(ui::BeginPopup("mentionFile")){
+        if (const MenuStyle menu(menuFont); ui::BeginPopup("mentionFile")) {
             for(auto &tab:docs) {
                 if(tab->markdownPreview || tab->paged || tab->image)continue;
                 auto label=utf(tab->path.lexically_relative(root));
@@ -927,7 +989,7 @@ struct View : State, TranslationState {
             }
             ui::EndPopup();
         }
-        if (ui::BeginPopupContextItem()) {
+        if (const MenuStyle menu(menuFont); ui::BeginPopupContextItem()) {
             const bool hasSel = st != NULL && st->HasSelection();
             const int lo = st != NULL ? min(st->GetSelectionStart(), st->GetSelectionEnd()) : 0;
             const int hi = st != NULL ? max(st->GetSelectionStart(), st->GetSelectionEnd()) : 0;
@@ -1000,7 +1062,13 @@ struct View : State, TranslationState {
         }
         if (c.draft.empty())
             text(x + 18, y + inset + 6, w < 480 ? tr(TextKey::Ask) : tr(TextKey::AskCode), muted);
-        float row = y + h - 43;
+        const float sendRow = y + h - 43;
+        const float row = sendRow - extraFooter;
+        const float sendX = x + w - 48;
+        const float englishX = sendX - 60;
+        const float revertX = (showEnglish ? englishX : sendX) - 40;
+        const float controlsX = c.draftBeforeEnglish ? revertX : showEnglish ? englishX : sendX;
+        const float footerRight = twoRows ? x + w - 14 : controlsX - 6;
         if (button("attach", x + 9, row, 33, "\uE710", "", false, uiText(UiKey::UiAttachATextFileOr))) {
             auto p = pick(win, L"Text & Images\0*.cpp;*.hpp;*.c;*.h;*.md;*.txt;*.json;*.py;*.glsl;*.gsc;*.png;*.jpg;*.jpeg;*.webp;*.bmp\0Images\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0All files\0*.*\0");
             if (!p.empty()) {
@@ -1026,97 +1094,77 @@ struct View : State, TranslationState {
                    Skills::requested(c.draft), tr(TextKey::SkillsTip)))
             showSettings(Page::Skills);
         m += skillsWidth + 3;
-        float modelWidth = min(144.f, x + w - m - 53);
-        if (hit("choose", m, row, modelWidth, 32))
-            showSettings(Page::Backend);
+        float modelWidth = std::clamp(footerRight - m, 30.f, 144.f);
+        const bool chooseModel = hit("choose", m, row, modelWidth, 32);
         text(m + 7, row + 8,
              provider().displayName(model().model), ink,
              caption, modelWidth - 30);
         text(m + modelWidth - 20, row + 10, "\uE70D", muted, icon);
-        if (w > 490 && button("think", m + 148, row, 92, "\uEA80", uiText(UiKey::UiThink), thinking, uiText(UiKey::UiToggleThinking)))
+        chatModelPicker(chooseModel, m, row, modelWidth);
+        const bool showThink = w > 490 && m + 240 <= footerRight;
+        if (showThink && button("think", m + 148, row, 92, "\uEA80", uiText(UiKey::UiThink), thinking, uiText(UiKey::UiToggleThinking)))
             thinking = !thinking;
         // WS-01: active workspace chip. Sits between Think and the EN/Send controls
         // so neither is ever hidden; it shrinks (ellipsis, then icon-only) first.
         {
-            const float wsLeft = (w > 490 ? m + 148 + 92 : m + modelWidth) + 6;
-            const float wsRight = x + w - (w > 570 ? 146.f : 54.f);
-            const float avail = wsRight - wsLeft;
+            const float wsLeft = (showThink ? m + 240 : m + modelWidth) + 6;
+            const float avail = footerRight - wsLeft;
             if (avail >= 33)
                 workspaceChip(wsLeft, row, min(avail, 260.f));
         }
-        if (w > 570 && previewsAvailable(translatePreviews) && !c.draft.empty() && c.draft.size() <= 8192) {
-            if (button("translate-draft", x + w - 140, row, 80, "\uE8C1", "EN", false,
-                       uiText(UiKey::UiPreviewHungarianDraftInEnglish)) && !draftTask.valid()) {
-                draftOriginal = c.draft;
-                draftEnglish.clear();
-                draftError.clear();
-                translateCancel.store(false);
-                draftEpoch = translationEpoch;
-                draftTask = std::async(std::launch::async, local::translate, draftOriginal, false,
-                                       &translateCancel);
-                ui::OpenPopup(uiText(UiKey::UiEnglishPreview));
-            }
-        } else if (w > 570)
-            text(x + w - 144, row + 8, "Ctrl+Enter", muted, caption);
-        // UI-03: the preview dialog follows the main-dialog pattern (approvalModal):
-        // the same window padding, a viewport-sized result area that wraps long text
-        // and scrolls inside itself, and fixed-height buttons after a separator so
-        // the actions stay visible while the result loads, fails or grows.
-        ui::PushStyleVar(ImGuiStyleVar_WindowPadding, {18, 16});
-        if (ui::BeginPopupModal(uiText(UiKey::UiEnglishPreview), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            ui::TextDisabled(uiText(UiKey::UiCheckBeforeSendingTechnicalLines));
-            ui::Spacing();
-            const auto display = ui::GetIO().DisplaySize;
-            ui::BeginChild("draft-result", {std::min(600.f, display.x * .8f),
-                                            std::min(260.f, display.y * .45f)});
-            ui::PushTextWrapPos(0.f);
-            ui::TextUnformatted(draftTask.valid() ? uiText(UiKey::UiTranslatingOnCPU) :
-                                draftError.empty() ? draftEnglish.c_str() : i18n::diagnostic(draftError).c_str());
-            ui::PopTextWrapPos();
-            ui::EndChild();
-            ui::Spacing();
-            ui::Separator();
-            ui::Spacing();
-            const string keep = uiText(UiKey::UiKeepOriginal);
-            const string use = uiText(UiKey::UiUseEnglishDraft);
-            if (ui::Button(keep.c_str(), {std::max(150.f, width(body, keep) + 28.f), 32}))
-                ui::CloseCurrentPopup();
-            ui::SameLine();
-            ui::BeginDisabled(draftEnglish.empty() || draftOriginal != c.draft || draftEnglish == c.draft);
-            if (ui::Button(use.c_str(), {std::max(150.f, width(body, use) + 28.f), 32})) {
-                c.draft = draftEnglish;
-                focus = true;
-                ui::CloseCurrentPopup();
-            }
-            ui::EndDisabled();
-            ui::EndPopup();
+        constexpr C sendColor = IM_COL32(113, 84, 223, 255);
+        if (showEnglish) {
+            const bool canTranslate = !llm.busy && !draftTask.valid() && !c.draftBeforeEnglish &&
+                c.draft.size() <= 8192 && c.draft.find_first_not_of(" \t\r\n") != string::npos;
+            const char *tip = translating ? uiText(UiKey::UiTranslatingOnCPU) :
+                c.draftTranslationNotice.empty() ? uiText(UiKey::UiTranslateDraftShortcut) :
+                c.draftTranslationNotice.c_str();
+            const bool translate = hit("translate-draft", englishX, sendRow, 54, 34, tip, false);
+            rect(englishX, sendRow, 54, 34, canTranslate || translating ? sendColor : tint, 17);
+            const C color = canTranslate || translating ? IM_COL32_WHITE : muted;
+            text(englishX + 8, sendRow + 10, "\uE8C1", color, icon);
+            text(englishX + 27, sendRow + 8, translating ? "..." : "EN", color, caption);
+            if (translate && canTranslate)
+                startDraftTranslation(c, false);
         }
-        ui::PopStyleVar();
-        bool click =
-            hit("send", x + w - 48, row, 34, 34, llm.busy ? uiText(UiKey::UiStopEsc) : uiText(UiKey::UiSendCtrlEnter), false);
-        dl->AddCircleFilled({x + w - 31, row + 17}, 17, llm.busy ? rgb(0xc04659) : rgb(0x7154df), 40);
+        if (c.draftBeforeEnglish) {
+            const bool revert = hit("revert-translation", revertX, sendRow, 34, 34,
+                                    uiText(UiKey::UiRestoreOriginalDraft), false);
+            dl->AddCircleFilled({revertX + 17, sendRow + 17}, 17, tint, 40);
+            text(revertX + 9, sendRow + 10, "\uE7A7", accent, icon);
+            if (revert) {
+                c.draft = move(*c.draftBeforeEnglish);
+                c.draftBeforeEnglish.reset();
+                c.draftTranslationNotice.clear();
+                if (auto *input = ui::GetInputTextState(promptId))
+                    input->ReloadUserBufAndMoveToEnd();
+                focus = true;
+            }
+        }
+        const bool click = hit("send", sendX, sendRow, 34, 34,
+                               llm.busy ? uiText(UiKey::UiStopEsc) : uiText(UiKey::UiSendCtrlEnter), false);
+        dl->AddCircleFilled({sendX + 17, sendRow + 17}, 17, llm.busy ? rgb(0xc04659) : sendColor, 40);
         if (llm.busy)
-            rect(x + w - 37, row + 11, 12, 12, IM_COL32_WHITE, 2);
+            rect(sendX + 11, sendRow + 11, 12, 12, IM_COL32_WHITE, 2);
         else
-            text(x + w - 38, row + 10, "\uE74A", IM_COL32_WHITE, icon);
+            text(sendX + 10, sendRow + 10, "\uE74A", IM_COL32_WHITE, icon);
         if (click && llm.busy)
             llm.cancel();
-        else if (send || click) {
-            submit();
+        else if (translateAndSend && !c.draftBeforeEnglish)
+            startDraftTranslation(c, true);
+        else if (!translating && (send || click || sendTranslated)) {
+            if (!executeDiffCommand(c)) submit();
             scroll = true;
         }
     }
 
     void agent(float l, float area, bool compact) {
         auto &c = chats[chat];
-        // UI-02: selection belongs to one chat; drop it (and the cached hit rects)
-        // when the visible chat changes.
-        if (chatRectChat != chat) {
-            chatRectChat = chat;
-            selLo = selHi = -1;
-            msgRects.clear();
-            chatDragAnchor = -1;
-            chatDragging = false;
+        auto &selection = chatTextSelection;
+        if (selectionChatIndex != chat || selectionChatId != c.id) {
+            selectionChatIndex = chat;
+            selectionChatId = c.id;
+            selection = {};
         }
         float w = min(764.f, area - (compact ? 30 : 64)), x = l + (area - w) * .5f;
         const char *warning = tr(TextKey::AgentWarning);
@@ -1176,12 +1224,19 @@ struct View : State, TranslationState {
         } else {
             ui::SetCursorScreenPos({x, 75});
             ui::BeginChild("messages", {w, y - 91});
-            msgRects.clear(); // UI-02: per-message screen-y ranges for hit-testing
+            selection.beginFrame();
+            auto selectableText = [&](const string &value) {
+                ui::PushTextWrapPos(w - 16);
+                const auto pos = ui::GetCursorScreenPos();
+                ui::TextUnformatted(value.c_str());
+                selection.wrapped(ui::GetItemRectMin(), ui::GetFont(), ui::GetFontSize(),
+                                  ui::CalcWrapWidthForPos(pos, w - 16), value);
+                ui::PopTextWrapPos();
+            };
             auto follow = scroll || ui::GetScrollMaxY() - ui::GetScrollY() < 24;
             for (int i = 0; i < int(c.messages.size()); i++) {
                 auto &m = c.messages[i];
                 bool user = m.role == Role::User;
-                const ImVec2 p0 = ui::GetCursorScreenPos(); // UI-02: block top-left (screen)
                 ui::PushID(i);
                 ui::PushFont(bold);
                 ui::TextColored(ui::ColorConvertU32ToFloat4(user ? muted : accent), "%s",
@@ -1242,16 +1297,15 @@ struct View : State, TranslationState {
                         ui::TreePop();
                     }
                 }
+                if (!m.content.empty()) selection.separator("\n\n");
                 if (m.content.empty() && llm.busy) {
                     ui::TextDisabled("%s", llm.loaded ? uiText(UiKey::UiGenerating) : uiText(UiKey::UiLoadingModel));
                 } else if (user || m.content.size() > 1024 * 1024) {
-                    ui::PushTextWrapPos(w - 16);
-                    ui::TextUnformatted(m.content.c_str());
-                    ui::PopTextWrapPos();
+                    selectableText(m.content);
                 } else if (!m.content.empty()) {
                     auto &doc = chatMarkdown[i];
                     doc.chatText(m.content, root);
-                    renderMarkdown(doc, max(32.f, ui::GetContentRegionAvail().x - 6));
+                    renderMarkdown(doc, max(32.f, ui::GetContentRegionAvail().x - 6), 0.f, &selection);
                 }
                 if (hasTranslation) {
                     ui::Separator();
@@ -1259,83 +1313,38 @@ struct View : State, TranslationState {
                         translationPreview == m.content ? uiText(UiKey::UiUnchangedTechnicalOrUnsupportedText) :
                         uiText(UiKey::UiLocalPreviewTechnicalLinesMay));
                     if (!translationPreview.empty() && translationPreview != m.content) {
-                        ui::PushTextWrapPos(w - 16);
-                        ui::TextUnformatted(translationPreview.c_str());
-                        ui::PopTextWrapPos();
+                        selection.separator("\n");
+                        selectableText(translationPreview);
                         if (ui::SmallButton(uiText(UiKey::UiCopyPreview))) ui::SetClipboardText(translationPreview.c_str());
                     }
                 }
                 ui::Dummy({1, 20});
-                // UI-02: record the block's screen-y range and tint selected
-                // blocks with a translucent accent band drawn over the text.
-                msgRects.push_back({p0.y, ui::GetCursorScreenPos().y});
-                if (selLo <= i && i <= selHi) {
-                    const C hl = dark ? IM_COL32(183, 166, 255, 50) : IM_COL32(101, 70, 204, 40);
-                    ui::GetWindowDrawList()->AddRectFilled(p0, {p0.x + ui::GetContentRegionAvail().x,
-                                                                ui::GetCursorScreenPos().y}, hl);
-                }
                 ui::PopID();
             }
-            // UI-02: mouse selection over the chat text. Left press/click selects
-            // the message under the cursor, dragging extends the range, a click
-            // in empty space clears it. Right-click pre-selects the clicked
-            // message when nothing is selected and opens the context menu below.
             const bool popupOpen = ui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
-            const ImVec2 mp = ui::GetMousePos();
-            const bool inChat = mp.x >= x && mp.x <= x + w && mp.y >= 75 && mp.y <= y - 16;
-            int hit = -1;
-            if (inChat)
-                for (int i = 0; i < int(msgRects.size()); i++)
-                    if (mp.y >= msgRects[i].first && mp.y <= msgRects[i].second) {
-                        hit = i;
-                        break;
-                    }
-            if (!popupOpen) {
-                if (ui::IsMouseReleased(ImGuiMouseButton_Right) && hit >= 0 && selLo < 0)
-                    selLo = selHi = hit;
-                if (ui::IsMouseReleased(ImGuiMouseButton_Left)) {
-                    if (chatDragging) {
-                        if (hit >= 0) {
-                            selLo = min(chatDragAnchor, hit);
-                            selHi = max(chatDragAnchor, hit);
-                        }
-                        chatDragging = false;
-                        chatDragAnchor = -1;
-                    } else if (hit >= 0)
-                        selLo = selHi = hit;
-                    else if (inChat)
-                        selLo = selHi = -1;
-                } else if (ui::GetActiveID() == 0 && ui::IsMouseDown(ImGuiMouseButton_Left) &&
-                           inChat && hit >= 0 && !chatDragging) {
-                    chatDragging = true;
-                    chatDragAnchor = hit;
-                    selLo = selHi = hit;
-                }
-                if (chatDragging && hit >= 0 && hit != chatDragAnchor) {
-                    selLo = min(chatDragAnchor, hit);
-                    selHi = max(chatDragAnchor, hit);
-                }
+            const bool hovered = ui::IsWindowHovered();
+            if (!popupOpen && ui::GetActiveID() == 0 && ui::IsWindowFocused() && ui::GetIO().KeyCtrl) {
+                if (ui::IsKeyPressed(ImGuiKey_A, false)) selection.selectAll();
+                if (ui::IsKeyPressed(ImGuiKey_C, false)) selection.copy();
             }
-            // Context menu for the transcript (the per-message Copy buttons above
-            // stay untouched). Copy joins the selected blocks with blank lines;
-            // Copy All takes the whole transcript.
-            if (ui::BeginPopupContextWindow("chatctx")) {
+            selection.mouse(hovered, popupOpen,
+                            dark ? IM_COL32(183, 166, 255, 75) : IM_COL32(101, 70, 204, 65));
+            if (const MenuStyle menu(menuFont); ui::BeginPopupContextWindow("chatctx")) {
                 const int n = int(c.messages.size());
                 if (ui::MenuItem(tr(TextKey::SelectAll), "Ctrl+A", false, n > 0)) {
-                    selLo = 0;
-                    selHi = n - 1;
+                    selection.selectAll();
                     ui::CloseCurrentPopup();
                 }
                 ui::Separator();
-                const bool hasSel = selLo >= 0 && selHi >= selLo;
-                if (ui::MenuItem(tr(TextKey::Copy), nullptr, nullptr, hasSel)) {
-                    ui::SetClipboardText(chatSelection(selLo, selHi).c_str());
+                if (ui::MenuItem(tr(TextKey::Copy), "Ctrl+C", false, selection.hasSelection())) {
+                    selection.copy();
                     ui::CloseCurrentPopup();
                 }
                 if (ui::MenuItem(uiText(UiKey::UiCopyAll), nullptr, nullptr, n > 0)) {
-                    ui::SetClipboardText(chatSelection(0, n - 1).c_str());
+                    ui::SetClipboardText(chatTranscript().c_str());
                     ui::CloseCurrentPopup();
                 }
+                ui::EndPopup();
             }
             if (follow)
                 ui::SetScrollHereY(1);
@@ -1345,6 +1354,41 @@ struct View : State, TranslationState {
         ui::GetWindowDrawList()->AddText(caption, caption->FontSize, {x, y + h + 5}, muted, warning, nullptr, w);
         composer(x, y, w, h);
     }
+    void fileContextMenu(const fs::path &path) {
+        const auto absolute = utf(path);
+        ui::PushID(absolute.c_str());
+        if (const MenuStyle menu(menuFont); ui::BeginPopupContextItem("file-context")) {
+            if (ui::MenuItem(uiText(UiKey::UiOpenFile))) {
+                selectedFolder = path.parent_path();
+                openLocal(path);
+            }
+            if (ui::MenuItem(uiText(UiKey::UiOpenContainingFolder))) {
+                const auto folder = path.parent_path();
+                std::error_code ec;
+                if (!guardrails::within(root, folder) || !fs::is_directory(folder, ec) ||
+                    reinterpret_cast<INT_PTR>(ShellExecuteW(win, L"open", folder.c_str(), nullptr, nullptr,
+                                                            SW_SHOWNORMAL)) <= 32)
+                    MessageBoxW(win, fromUtf(uiText(UiKey::UiCouldNotOpenContainingFolder)).c_str(),
+                                L"Helix", MB_ICONWARNING);
+            }
+            if (ui::MenuItem(uiText(UiKey::UiOpenDiffTab), nullptr, false, !diffJob.valid())) {
+                auto repository = path.parent_path();
+                std::error_code ec;
+                while (repository != root && !repository.empty() &&
+                       !fs::exists(repository / ".git", ec))
+                    repository = repository.parent_path();
+                openDiffTab(repository, path, local::Task::Diff);
+            }
+            ui::Separator();
+            if (ui::MenuItem(uiText(UiKey::UiCopyRelativeFilePath)))
+                ui::SetClipboardText(utf(path.lexically_relative(root)).c_str());
+            if (ui::MenuItem(uiText(UiKey::UiCopyAbsoluteFilePath)))
+                ui::SetClipboardText(absolute.c_str());
+            ui::EndPopup();
+        }
+        ui::PopID();
+    }
+
     void files(const fs::path &p, int level, int &row) {
         if (level > 12)
             return;
@@ -1383,6 +1427,8 @@ struct View : State, TranslationState {
                     else
                         expanded.insert(f);
                 }
+                if (file)
+                    fileContextMenu(f);
                 if (selected)
                     rect(7, y, left - 21, 28, tint, 6);
                 text(x, y + 7,
@@ -1414,7 +1460,7 @@ struct View : State, TranslationState {
         if (button("switchTree", left - 154, 64, 32, "\uE8AB", "", false, tr(TextKey::IdeSwitch))) {
             ui::OpenPopup("worktrees");
         }
-        if (ui::BeginPopup("worktrees")) {
+        if (const MenuStyle menu(menuFont); ui::BeginPopup("worktrees")) {
             auto base = root.parent_path().filename()==".worktrees" ? root.parent_path().parent_path() : root;
             error_code ec;
             auto entries = base / ".worktrees";
@@ -1650,21 +1696,27 @@ struct View : State, TranslationState {
             if (hit("tab" + to_string(i), x, 58, 150, 33))
                 active = i;
             text(x + 12, 68, "\uE943", accent, icon);
-            text(x + 34, 66, (docs[i]->markdownPreview ? string("[MD] ") : string{}) + shortName(docs[i]->path), i == active ? ink : muted, caption, 117);
+            const auto &tab = *docs[i];
+            const string prefix = tab.diff ? string(uiText(UiKey::UiDiff)) + " " : tab.markdownPreview ? "[MD] " : "";
+            text(x + 34, 66, prefix + shortName(tab.path), i == active ? ink : muted, caption, 117);
             if (button("close" + to_string(i), x + 150, 59, 30, docs[i]->dirty ? "\uEA3B" : "\uE711", "",
                        false, uiText(UiKey::UiCloseTab)))
                 closing = i;
         }
         if (button("tabs", right - 38, 59, 32, "\uE70D", "", false, uiText(UiKey::UiAllTabs)))
             ui::OpenPopup("tabsMenu");
-        ui::PushStyleVar(ImGuiStyleVar_WindowPadding, {10, 9});
-        if (ui::BeginPopup("tabsMenu")) {
-            for (int i = 0; i < int(docs.size()); ++i)
-                if (ui::MenuItem(((docs[i]->markdownPreview ? string(tr(TextKey::UiPreview)) + " " : string{}) + utf(docs[i]->path)).c_str()))
+        if (const MenuStyle menu(menuFont); ui::BeginPopup("tabsMenu")) {
+            for (int i = 0; i < int(docs.size()); ++i) {
+                const auto &tab = *docs[i];
+                const string prefix = tab.diff ? string(uiText(UiKey::UiDiff)) + " " :
+                    tab.markdownPreview ? string(tr(TextKey::UiPreview)) + " " : "";
+                ui::PushID(i);
+                if (ui::MenuItem((prefix + utf(tab.path)).c_str(), nullptr, i == active))
                     active = i;
+                ui::PopID();
+            }
             ui::EndPopup();
         }
-        ui::PopStyleVar();
         if (closing >= 0 && docs[closing]->confirm(win)) {
             if(docs[closing]->markdownPreview) editorPreview.clear();
             docs.erase(docs.begin() + closing);
@@ -1672,6 +1724,10 @@ struct View : State, TranslationState {
             return;
         }
         auto &d = *docs[active];
+        if (d.diff) {
+            drawDiffTab(d, right);
+            return;
+        }
         if (d.image) {
             // IDE-03: image tabs get their own viewer — no text edits, no
             // save, no find; zoom/pan/reload live in imageView().
@@ -1681,7 +1737,7 @@ struct View : State, TranslationState {
             return;
         }
         if (d.markdownPreview) {
-            for (auto &tab : docs) if (!tab->markdownPreview && tab->path == d.path) {
+            for (auto &tab : docs) if (!tab->diff && !tab->markdownPreview && tab->path == d.path) {
                 d.original = tab->contents();
                 break;
             }
@@ -1773,7 +1829,7 @@ struct View : State, TranslationState {
         }
         if (button("syntaxMenu", right - 359, 100, 32, "\uE943", "", false, e.GetLanguageDefinition().mName.c_str()))
             ui::OpenPopup("syntaxChoices");
-        if (ui::BeginPopup("syntaxChoices")) {
+        if (const MenuStyle menu(menuFont); ui::BeginPopup("syntaxChoices")) {
             for (int id=-1; id<=(syntax_pack::module()?19:0); ++id) {
                 const char *name = id<0 ? "Auto" : syntax_pack::get(id).mName.c_str();
                 if (ui::MenuItem(name, nullptr, d.languageId==id)) {
@@ -1814,7 +1870,12 @@ struct View : State, TranslationState {
         if (ui::IsMouseReleased(1) && mpos.x >= ePos.x && mpos.x <= ePos.x + eSize.x &&
             mpos.y >= ePos.y && mpos.y <= ePos.y + eSize.y)
             ui::OpenPopup("editorCtx");
-        if (ui::BeginPopup("editorCtx")) {
+        if (const MenuStyle menu(menuFont); ui::BeginPopup("editorCtx")) {
+            if (ui::MenuItem(uiText(UiKey::UiOpenDiffTab), nullptr, false, !d.archived && !diffJob.valid()) &&
+                openDiffTab(root, d.path, local::Task::Diff)) {
+                ui::EndPopup();
+                return;
+            }
             if (ui::MenuItem(tr(TextKey::IdeSnippet), nullptr, false, e.HasSelection())) {
                 auto selected=e.GetSelectedText();
                 if (selected.size()>48000) MessageBoxW(win,fromUtf(tr(TextKey::SnippetLimit)).c_str(),L"Helix",MB_ICONWARNING);
@@ -2097,6 +2158,8 @@ struct View : State, TranslationState {
         W = io.DisplaySize.x;
         H = io.DisplaySize.y;
         pollTranslationRelease();
+        if (chats[chat].draftTranslationRequest != draftRequest || (ide && !sideChat))
+            sendAfterDraftTranslation = false;
         if (W < 100 || H < 100)
             return;
         pollTools();
@@ -2141,29 +2204,6 @@ struct View : State, TranslationState {
                 ide = false;
             if (ui::IsKeyPressed(ImGuiKey_2, false))
                 ide = true;
-        }
-        // UI-02: chat text selection shortcuts. Only when no widget is active
-        // and nothing captures the keyboard (composer / code editor / popups
-        // keep their own shortcuts), so Ctrl+A here never fights the draft.
-        if (ui::GetActiveID() == 0 && !io.WantCaptureKeyboard &&
-            !ui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
-            const int n = int(chats[chat].messages.size());
-            if (n > 0 && io.KeyCtrl && !io.KeyShift && ui::IsKeyPressed(ImGuiKey_A, false)) {
-                selLo = 0;
-                selHi = n - 1;
-            }
-            const bool up = (io.KeyCtrl || io.KeyShift) && ui::IsKeyPressed(ImGuiKey_UpArrow, false);
-            const bool down = (io.KeyCtrl || io.KeyShift) && ui::IsKeyPressed(ImGuiKey_DownArrow, false);
-            if (n > 0 && (up || down)) {
-                if (selLo < 0 || selHi < selLo) {
-                    // No selection yet: start at the first / last message.
-                    if (up) selLo = selHi = 0;
-                    else selLo = selHi = n - 1;
-                } else if (up)
-                    selLo = max(0, selLo - 1);
-                else
-                    selHi = min(n - 1, selHi + 1);
-            }
         }
         theme();
         ui::SetNextWindowPos({0, 0});
@@ -2251,7 +2291,7 @@ struct View : State, TranslationState {
             if (m.vram_used_mib)
                 stats += "     " + to_string(*m.vram_used_mib) + " MiB";
         }
-        if (ide && !docs.empty()) {
+        if (ide && !docs.empty() && !docs[active]->diff) {
             auto cursor = docs[active]->editor.GetCursorPosition();
             stats = uiText(UiKey::UiLn) + to_string(cursor.mLine + 1) + uiText(UiKey::UiCol) + to_string(cursor.mColumn + 1) +
                     "     UTF-8     " + stats;

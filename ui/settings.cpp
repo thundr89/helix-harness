@@ -340,6 +340,62 @@ string diagnostics(helix::i18n::Language language) {
 }
 } // namespace
 
+void View::chatModelPicker(bool clicked, float x, float y, float width) {
+    constexpr auto popup = "chat-model-picker";
+    const auto &backend = provider();
+    const auto dir = modelDirs.find(backend.id);
+    const auto current = fromUtf(model().model);
+    const auto isCurrent = [&](const fs::path &file) {
+        std::error_code ec;
+        return file == current || (!current.empty() && fs::equivalent(file, current, ec));
+    };
+    if (clicked) {
+        chatModelFiles.clear();
+        if (backend.fileFilter && dir != modelDirs.end() && !dir->second.empty())
+            chatModelFiles = scanModels({}, fromUtf(dir->second), backend.fileFilter).files;
+        if (std::none_of(chatModelFiles.begin(), chatModelFiles.end(),
+                         [&](const fs::path &file) { return !isCurrent(file); })) {
+            showSettings(Page::Backend);
+            return;
+        }
+        ui::OpenPopup(popup);
+    }
+    if (!ui::IsPopupOpen(popup)) return;
+
+    ui::SetNextWindowPos({x, y - 4}, ImGuiCond_Appearing, {0, 1});
+    ui::SetNextWindowSizeConstraints({width, 0}, {max(width, ui::GetIO().DisplaySize.x * .65f),
+                                                ui::GetIO().DisplaySize.y * .5f});
+    if (const MenuStyle menu(menuFont); ui::BeginPopup(popup)) {
+        ui::BeginDisabled(llm.busy);
+        std::map<string, int> names;
+        for (const auto &file : chatModelFiles) ++names[shortName(file)];
+        for (const auto &file : chatModelFiles) {
+            const auto path = utf(file);
+            auto label = shortName(file);
+            if (names[label] > 1)
+                label = path;
+            const bool selected = isCurrent(file);
+            ui::PushID(path.c_str());
+            if (ui::MenuItem(label.c_str(), nullptr, selected) && !selected) {
+                std::error_code ec;
+                if (fs::is_regular_file(file, ec)) {
+                    Preferences updated = *this;
+                    updated.model().model = path;
+                    if (saveSettings(updated)) {
+                        llm.unload();
+                        model().model = path;
+                    } else
+                        MessageBoxW(win, fromUtf(uiText(UiKey::UiCouldNotSaveSettingsCheck)).c_str(),
+                                    L"Helix", MB_ICONERROR);
+                }
+            }
+            ui::PopID();
+        }
+        ui::EndDisabled();
+        ui::EndPopup();
+    }
+}
+
 void View::skillPage() {
     if (!catalog) {
         catalog.emplace(root);

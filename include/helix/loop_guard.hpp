@@ -1,6 +1,9 @@
 #pragma once
 
 #include <filesystem>
+#include <cstdint>
+#include <optional>
+#include <utility>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -31,6 +34,11 @@ public:
                                       const std::string& canonical_args,
                                       const std::string& state_hash);
 
+    using LineRange = std::pair<int64_t, int64_t>;
+    bool file_read_limit_reached(const std::filesystem::path& path, const std::string& state_hash,
+                                 std::optional<LineRange> range = std::nullopt);
+    void clear_file_reads();
+
     /// Records a file's new SHA-256 hash after an edit; triggers on A -> B -> A oscillation.
     LoopVerdict record_file_hash(const std::filesystem::path& path, const std::string& new_hash);
 
@@ -42,6 +50,11 @@ private:
     std::string stream_window_;
     std::unordered_map<std::string, int> tool_state_counts_;
     std::unordered_map<std::string, std::vector<std::string>> file_hash_history_;
+    std::filesystem::path last_read_path_;
+    std::string last_read_hash_;
+    std::vector<LineRange> recent_read_ranges_;
+    bool recovery_range_used_ = false;
+    int consecutive_file_reads_ = 0;
     std::string last_cmd_error_;
     int consecutive_cmd_errors_ = 0;
 };

@@ -64,8 +64,98 @@ void View::archiveRows(const fs::path &archive, const wstring &parent, int level
             archiveRows(archive, path.native(), level + 1, row);
     }
 }
+bool View::openDiffTab(const fs::path &repository, const fs::path &path, local::Task task) {
+    if (diffJob.valid() || path.empty() || !guardrails::within(root, repository) ||
+        !guardrails::within(repository, path))
+        return false;
+    const auto relative = path.lexically_relative(repository);
+    if (relative.empty() || relative == ".") return false;
+
+    const auto existing = find_if(docs.begin(), docs.end(), [&](const auto &doc) {
+        return doc->diff && doc->path == path && doc->diff->repository == repository && doc->diff->task == task;
+    });
+    active = int(existing - docs.begin());
+    if (existing == docs.end()) {
+        auto doc = make_unique<Document>(path, string{});
+        doc->editor.SetReadOnly(true);
+        docs.push_back(move(doc));
+    }
+    docs[active]->diff = DiffTab{repository, task, ++diffRequest};
+    diffJob = async(launch::async, local::git, repository, externalGit, task, utf(relative), false);
+    ide = true;
+    return true;
+}
+
+bool View::executeDiffCommand(Chat &c) {
+    if (llm.busy || !(c.draft == "/diff" || c.draft.starts_with("/diff "))) return false;
+    if (diffJob.valid()) return true;
+    const auto first = c.draft.find_first_not_of(" \t\r\n", 5);
+    const auto last = c.draft.find_last_not_of(" \t\r\n");
+    fs::path path;
+    if (first == string::npos) {
+        if (!docs.empty() && !docs[active]->archived)
+            path = docs[active]->path;
+    } else
+        path = root / fromUtf(c.draft.substr(first, last - first + 1));
+    if (openDiffTab(root, path.lexically_normal(), local::Task::Diff)) {
+        c.draft.clear();
+        c.draftBeforeEnglish.reset();
+        c.draftTranslationNotice.clear();
+    } else
+        MessageBoxW(win, fromUtf(uiText(UiKey::UiDiffCommandUsage)).c_str(), L"Helix", MB_ICONINFORMATION);
+    return true;
+}
+
+void View::drawDiffText(const string &data, bool colorPatch) {
+    ui::PushFont(mono);
+    istringstream input(data);
+    string s;
+    while (getline(input, s)) {
+        if (!s.empty() && s.back() == '\r') s.pop_back();
+        const auto color = !colorPatch ? ink : s.starts_with("@@") ? accent
+            : s.starts_with('+') && !s.starts_with("+++ ") ? green
+            : s.starts_with('-') && !s.starts_with("--- ") ? rgb(0xde6069) : ink;
+        ui::PushStyleColor(ImGuiCol_Text, color);
+        ui::TextUnformatted(s.c_str());
+        ui::PopStyleColor();
+    }
+    ui::PopFont();
+}
+
+void View::drawDiffTab(Document &doc, float right) {
+    auto &diff = *doc.diff;
+    ui::SetCursorScreenPos({left + 14, 108});
+    const auto headingText = string(uiText(diff.task == local::Task::Cached ? UiKey::UiStaged : UiKey::UiChanges)) +
+        " / " + utf(doc.path.lexically_relative(diff.repository));
+    ui::TextUnformatted(headingText.c_str());
+    ui::SetCursorScreenPos({left + 14, 136});
+    ui::PushID(&doc);
+    ui::BeginChild("diff-tab", {max(1.f, right - left - 28), max(40.f, bodyH - 168)},
+                   ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
+    if (diff.loading)
+        ui::TextDisabled(uiText(UiKey::UiWorking));
+    else if (!diff.error.empty())
+        ui::TextWrapped("%s", i18n::diagnostic(diff.error).c_str());
+    else if (diff.patch.empty())
+        ui::TextDisabled(uiText(UiKey::UiNoDiffForFile));
+    else
+        drawDiffText(diff.patch, true);
+    ui::EndChild();
+    ui::PopID();
+}
+
 void View::pollTools() {
     auto ready = [](auto &f) { return f.valid() && f.wait_for(chrono::seconds(0)) == future_status::ready; };
+    if (ready(diffJob)) {
+        auto result = diffJob.get();
+        for (auto &doc : docs)
+            if (doc->diff && doc->diff->request == diffRequest) {
+                doc->diff->patch = move(result.detail);
+                doc->diff->error = move(result.error);
+                doc->diff->loading = false;
+                break;
+            }
+    }
     if (ready(tools.listing)) {
         auto result = tools.listing.get();
         if (expanded.contains(tools.pending))
@@ -110,6 +200,15 @@ void View::pollTools() {
     }
     if (ready(tools.job)) {
         auto r = tools.job.get();
+        if (r.task == local::Task::Push) {
+            tools.pushResult = r.error.empty() ? move(r.detail) : r.error;
+            if (tools.pushResult.empty()) tools.pushResult = "Git push completed.";
+            if (r.error.empty()) {
+                tools.result = move(r);
+                tools.selected.clear();
+            }
+            return;
+        }
         if (r.task == local::Task::Diff || r.task == local::Task::Cached) {
             tools.result.detail = move(r.detail);
             tools.result.error = move(r.error);
@@ -129,6 +228,7 @@ void View::showGit() {
     tools.external = externalGit;
     tools.gitOpen = true;
     tools.result = {};
+    tools.pushResult.clear();
     tools.selected.clear();
     tools.repositories.clear();
     auto addRepo = [&](const fs::path &dir) {
@@ -172,6 +272,7 @@ void View::gitPanel() {
                 if (ui::Selectable(utf(repo).c_str(),repo==tools.repoRoot) && repo!=tools.repoRoot) {
                     tools.repoRoot=repo;
                     tools.commitMessage.clear();
+                    tools.pushResult.clear();
                     tools.selected.clear();
                     r={};
                     tools.start(repo,Task::Refresh);
@@ -183,6 +284,7 @@ void View::gitPanel() {
         ui::SameLine();
         ui::BeginDisabled(busy || llm.busy || !r.repo.writable || !r.error.empty());
         if (ui::Button("Push", {92,0}) && MessageBoxW(win, (tools.repoRoot.wstring()+L"\nGit push origin HEAD?").c_str(), L"Helix", MB_YESNO|MB_DEFBUTTON2)==IDYES) {
+            tools.pushResult.clear();
             tools.start(tools.repoRoot,Task::Push);
             busy=true;
         }
@@ -203,6 +305,11 @@ void View::gitPanel() {
         else if (!busy && !r.repo.writable)
             ui::TextDisabled(uiText(UiKey::UiReadOnlyLinkedWorktreeOr));
         ui::Separator();
+        if (!tools.pushResult.empty()) {
+            ui::BeginChild("push-result", {0, 68}, ImGuiChildFlags_Borders);
+            ui::TextWrapped("%s", tools.pushResult.c_str());
+            ui::EndChild();
+        }
         const float h = max(140.f, ui::GetContentRegionAvail().y - 76);
         ui::BeginChild("changes", {315, h}, ImGuiChildFlags_Borders);
         if (!busy && r.error.empty() && r.repo.changes.empty())
@@ -247,25 +354,21 @@ void View::gitPanel() {
         ui::BeginChild("diff", {0, h}, ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
         bool showLog = tools.selected.empty();
         ui::SeparatorText(showLog ? uiText(UiKey::UiRecentCommits) : uiText(UiKey::UiDiff));
-        if (!showLog && ui::SmallButton(uiText(UiKey::UiShowHistory)))
-            tools.selected.clear();
-        ui::PushFont(mono);
+        if (!showLog) {
+            if (ui::SmallButton(uiText(UiKey::UiShowHistory))) tools.selected.clear();
+            ui::SameLine();
+            ui::BeginDisabled(busy || diffJob.valid() || tools.selected.empty());
+            if (ui::SmallButton(uiText(UiKey::UiOpenDiffTab))) {
+                const auto task = tools.selected.front() == '1' ? Task::Cached : Task::Diff;
+                if (openDiffTab(tools.repoRoot, tools.repoRoot / fromUtf(tools.selected.substr(1)), task))
+                    ui::CloseCurrentPopup();
+            }
+            ui::EndDisabled();
+        }
         auto &data = showLog ? r.repo.log : r.detail;
         if (!busy && data.empty())
             ui::TextDisabled(uiText(UiKey::UiNoPreviewAvailable));
-        istringstream input(data);
-        string s;
-        while (getline(input, s)) {
-            auto c = showLog               ? ink
-                     : s.starts_with('+')  ? green
-                     : s.starts_with('-')  ? rgb(0xde6069)
-                     : s.starts_with("@@") ? accent
-                                           : ink;
-            ui::PushStyleColor(ImGuiCol_Text, c);
-            ui::TextUnformatted(s.c_str());
-            ui::PopStyleColor();
-        }
-        ui::PopFont();
+        drawDiffText(data, !showLog);
         ui::EndChild();
         ui::SetNextItemWidth(-170);
         ui::InputTextWithHint("##commitMessage", uiText(UiKey::UiCommitMessage), &tools.commitMessage);

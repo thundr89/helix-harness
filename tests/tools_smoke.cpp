@@ -101,6 +101,9 @@ int main(int argc, char **argv) {
             auto r = call(Task::Refresh);
             check(r.repo.changes.size() == 1 && r.repo.changes[0].path == name, "untracked");
             check(call(Task::Diff, name).detail.find("Hello") != string::npos, "untracked preview");
+            auto untrackedTab = local::git(root, external, Task::Diff, name, false);
+            check(untrackedTab.error.empty() && untrackedTab.detail.find("+# Hello") != string::npos,
+                  "untracked diff tab shows added lines");
             call(Task::Stage, name);
             check(call(Task::Cached, name).detail.find("Hello") != string::npos, "cached diff");
             call(Task::Unstage, name);
@@ -116,6 +119,8 @@ int main(int argc, char **argv) {
             auto result = call(Task::Commit, "second test");
             check(result.repo.log.find("second test") != string::npos && result.repo.changes.empty(),
                   "history and clean");
+            auto cleanTab = local::git(root, external, Task::Diff, name, false);
+            check(cleanTab.error.empty() && cleanTab.detail.empty(), "clean diff tab does not show file contents");
             check(!local::git(root, external, Task::Stage, "../outside").error.empty(), "escape");
             auto remote=scratch / (external?"test-ext.git":"test-int.git");
             cli({L"init",L"--bare",remote.native()});

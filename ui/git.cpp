@@ -178,7 +178,7 @@ void externalGit(const fs::path &root, Task task, const string &arg, Result &out
         return;
     }
     case Task::Push:
-        cli({L"push", L"origin", L"HEAD"});
+        out.detail = cli({L"push", L"origin", L"HEAD"});
         return;
     case Task::Stage:
         cli({L"add", L"--", p});
@@ -235,7 +235,7 @@ static bool managedWorktree(const fs::path &root) {
         helix::guardrails::writable(owner,admin/"index") && helix::guardrails::writable(owner,admin/"HEAD") &&
         helix::guardrails::writable(owner,common/"objects") && helix::guardrails::writable(owner,common/"refs");
 }
-Result git(const fs::path &root, bool external, Task task, string arg) {
+Result git(const fs::path &root, bool external, Task task, string arg, bool previewUnchanged) {
     Result out;
     out.task = task;
     try {
@@ -265,7 +265,9 @@ Result git(const fs::path &root, bool external, Task task, string arg) {
             externalGit(root, task, arg, out);
         else
             internal(root, task, arg, out);
-        if (task == Task::Diff && out.detail.empty() && fs::is_regular_file(root / wide(arg))) {
+        if (!previewUnchanged && external && task == Task::Diff && out.detail.empty())
+            internal(root, task, arg, out);
+        if (previewUnchanged && task == Task::Diff && out.detail.empty() && fs::is_regular_file(root / wide(arg))) {
             ifstream file(root / wide(arg), ios::binary);
             string raw(2 * 1024 * 1024 + 1, 0);
             file.read(raw.data(), streamsize(raw.size()));
@@ -276,6 +278,7 @@ Result git(const fs::path &root, bool external, Task task, string arg) {
         if (writing) {
             auto refreshed = git(root, external);
             refreshed.task = task;
+            refreshed.detail = move(out.detail);
             return refreshed;
         }
     } catch (const exception &e) {
@@ -286,6 +289,6 @@ Result git(const fs::path &root, bool external, Task task, string arg) {
 void Tools::start(const fs::path &root, Task task, string arg) {
     if (job.valid())
         return;
-    job = async(launch::async, git, root, external, task, move(arg));
+    job = async(launch::async, git, root, external, task, move(arg), true);
 }
 } // namespace local

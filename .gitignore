@@ -41,3 +41,10 @@ Thumbs.db
 
 /Testbuild/
 /ReleaseBuild/
+
+# Local progress notes and temporary development files
+progress.md
+PROGRESS.md
+temp_log_update.txt
+temp_prefs.txt
+temp_update_progress.py

@@ -24,15 +24,14 @@ class ConnectorTests(unittest.TestCase):
         where = patch.object(worker,"__file__",str(self.root / "worker.py"))
         where.start()
         self.addCleanup(where.stop)
-        opener = patch.object(worker.urllib.request,"build_opener")
-        opener.start().return_value.open.side_effect = self.api
-        self.addCleanup(opener.stop)
+        transport = patch.object(worker, "curl_request", side_effect=self.api)
+        transport.start()
+        self.addCleanup(transport.stop)
 
-    def api(self,req,timeout):
-        self.calls.append((req.selector,req.data))
-        response = MagicMock()
-        response.__enter__.return_value.read.return_value = json.dumps(self.routes[req.selector]).encode()
-        return response
+    def api(self, url, payload, limit):
+        route = url.removeprefix(self.profile["url"])
+        self.calls.append((route, payload))
+        return json.dumps(self.routes[route]).encode()
 
     def request(self,action,**kw):
         return worker.run(self.root,dict(config=self.profile,profile="local",action=action,**kw))

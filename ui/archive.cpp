@@ -2,6 +2,7 @@
 #include "workspace.hpp"
 #include "local_process.hpp"
 #include <sstream>
+#include "seven_reader.hpp"
 #include <charconv>
 #include <algorithm>
 
@@ -34,21 +35,9 @@ Archive list(const fs::path &root, const fs::path &archive) {
     Archive out;
     try {
         requireArchive(root, archive);
-        auto exe = sevenZip();
-        istringstream input(run(exe, exe.parent_path(),
-                                {L"l", L"-slt", L"-ba", L"-sccUTF-8", L"-p-", L"--", archive.native()},
-                                8 * 1024 * 1024));
-        string line, name;
-        bool folder = false, skip = false;
-        uint64_t bytes = 0;
+        seven::Reader reader(archive);
         set<wstring> seen;
-        auto flush = [&] {
-            if (name.empty() || skip)
-                return;
-            if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), int(name.size()), nullptr,
-                                     0))
-                return;
-            auto p = wide(name).make_preferred();
+        reader.each([&](UInt32, const fs::path &p, bool folder, uint64_t bytes) {
             if (!safe(p))
                 return;
             fs::path parent;
@@ -61,30 +50,7 @@ Archive list(const fs::path &root, const fs::path &archive) {
                 }
                 parent = path;
             }
-        };
-        while (getline(input, line)) {
-            if (line.ends_with('\r'))
-                line.pop_back();
-            if (line.empty()) {
-                flush();
-                folder = skip = false;
-                name.clear();
-                bytes = 0;
-            } else if (line.starts_with("Path = "))
-                name = line.substr(7);
-            else if (line == "Folder = +" || line.starts_with("Attributes = D"))
-                folder = true;
-            else if (line.starts_with("Size = ")) {
-                auto first = line.data() + 7, last = line.data() + line.size();
-                auto r = from_chars(first, last, bytes);
-                if (r.ec != errc{} || r.ptr != last)
-                    skip = true;
-            } else if (line == "Encrypted = +" ||
-                       (line.starts_with("Symbolic Link = ") && line.size() > 16) ||
-                       (line.starts_with("Hard Link = ") && line.size() > 12))
-                skip = true;
-        }
-        flush();
+        });
         for (auto &[key, items] : out.children)
             sort(items.begin(), items.end(), [](auto &a, auto &b) {
                 return a.folder != b.folder ? a.folder > b.folder : a.name < b.name;
@@ -101,9 +67,20 @@ string member(const fs::path &root, const fs::path &archive, const wstring &name
     requireArchive(root, archive);
     if (!safe(name) || size > 32 * 1024 * 1024)
         throw runtime_error("Invalid member or size exceeds 32 MiB.");
-    auto exe = sevenZip();
-    auto data = run(exe, exe.parent_path(),
-                    {L"x", L"-so", L"-bd", L"-spd", L"-p-", L"--", archive.native(), name}, size_t(size));
+    seven::Reader reader(archive);
+    seven::Extract callback;
+    callback.index=reader.count;
+    callback.out.limit=size_t(size);
+    reader.each([&](UInt32 i,const fs::path &path,bool folder,uint64_t bytes){
+        if(path.native()!=name)return;
+        if(folder || bytes!=size || callback.index!=reader.count)
+            throw runtime_error("Ambiguous or changed archive member.");
+        callback.index=i;
+    });
+    if(callback.index==reader.count)throw runtime_error("Missing archive member.");
+    seven::check(reader.arc->Extract(&callback.index,1,0,&callback));
+    if(!callback.ok)throw runtime_error("Archive extraction failed.");
+    auto data=move(callback.out.data);
     if (data.size() != size)
         throw runtime_error("Archive changed or entry is ambiguous. Reopen it.");
     return data;

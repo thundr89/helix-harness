@@ -62,8 +62,7 @@ fs::path bundledExe(const wchar_t *rel) {
 }
 } // namespace
 fs::path sevenZip() {
-    auto bundled = bundledExe(L"7zip\\7z.exe");
-    return !bundled.empty() ? bundled : installed(L"7-Zip\\7z.exe");
+    return bundledExe(L"7zip\\7z.dll");
 }
 fs::path gitExe() { return installed(L"Git\\cmd\\git.exe"); }
 
@@ -105,7 +104,7 @@ static string runProcess(const fs::path &exe, const fs::path &cwd, const vector<
     string result;
     auto start = GetTickCount64();
     for (;;) {
-        if (GetTickCount64() - start > 20000)
+        if (GetTickCount64() - start > (exe == gitExe() && std::find(args.begin(),args.end(),L"push")!=args.end() ? 900000 : 20000))
             throw runtime_error("Tool timed out.");
         DWORD available = 0, n = 0;
         if (!PeekNamedPipe(output.value, nullptr, 0, nullptr, &available, nullptr))
@@ -135,8 +134,11 @@ static string runProcess(const fs::path &exe, const fs::path &cwd, const vector<
 }
 
 string run(const fs::path &exe, const fs::path &cwd, const vector<wstring> &args, size_t limit) {
-    if (exe.empty() || (exe != gitExe() && exe != sevenZip()))
-        throw runtime_error("Install Git for Windows or 7-Zip in Program Files.");
+#ifdef HELIX_ARCHIVE_FIXTURE_WRITER
+    if (!exe.empty() && exe == installed(L"7-Zip\\7z.exe")) return runProcess(exe,cwd,args,limit);
+#endif
+    if (exe.empty() || exe != gitExe())
+        throw runtime_error("Install Git for Windows in Program Files.");
     return runProcess(exe, cwd, args, limit);
 }
 

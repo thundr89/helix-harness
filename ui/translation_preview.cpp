@@ -1,5 +1,6 @@
 #include <windows.h>
 #include "translator.hpp"
+#include "../include/helix/local_data.hpp"
 #include <opus_mt/model.hpp>
 #include <chrono>
 #include <mutex>
@@ -78,6 +79,9 @@ fs::path translationDir() {
     if (_wgetenv_s(&envLen, envBuf, 32768, L"HELIX_TRANSLATION_DIR") == 0 && envBuf[0] &&
         fs::is_directory(envBuf, ec))
         return fs::path(envBuf);
+    const auto shared = helix::local_data_dir() / "models" / "translation";
+    if (fs::is_directory(shared / "hu-en", ec) && fs::is_directory(shared / "en-hu", ec))
+        return shared;
     wchar_t buf[32768]{};
     const DWORD n = GetModuleFileNameW(nullptr, buf, 32768);
     if (!n || n >= 32768) return {};

@@ -33,7 +33,7 @@ struct Repo {
     std::vector<Change> changes;
     bool writable = false;
 };
-enum class Task { Refresh, Diff, Cached, Stage, Unstage, Commit };
+enum class Task { Refresh, Diff, Cached, Stage, Unstage, Commit, Push };
 struct Result {
     Repo repo;
     std::string detail, error;
@@ -48,6 +48,8 @@ struct Tools {
     fs::path pending, memberPath, reveal;
     std::string notice;
     bool gitOpen = false, external = false;
+    fs::path repoRoot;
+    std::vector<fs::path> repositories;
     std::future<Result> job;
     Result result;
     std::string commitMessage, selected;

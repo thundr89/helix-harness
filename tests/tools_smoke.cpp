@@ -61,7 +61,7 @@ int main(int argc, char **argv) {
         ofstream(scratch / wide(name), ios::binary) << content;
         for (auto ext : {L".zip", L".7z", L".tar"}) {
             auto archive = scratch / (wstring(L"project") + ext);
-            run(sevenZip(), scratch, {L"a", archive.native(), L"folder"}, 65536);
+            run(fs::path(_wgetenv(L"ProgramFiles")) / L"7-Zip\\7z.exe", scratch, {L"a", archive.native(), L"folder"}, 65536);
             auto view = local::list(scratch, archive);
             check(view.error.empty() && !view.children[L""].empty() && view.children[L""].front().folder,
                   "folder " + view.error);
@@ -117,6 +117,18 @@ int main(int argc, char **argv) {
             check(result.repo.log.find("second test") != string::npos && result.repo.changes.empty(),
                   "history and clean");
             check(!local::git(root, external, Task::Stage, "../outside").error.empty(), "escape");
+            auto remote=scratch / (external?"test-ext.git":"test-int.git");
+            cli({L"init",L"--bare",remote.native()});
+            cli({L"remote",L"add",L"origin",remote.native()});
+            check(call(Task::Push).error.empty(), "push to local fixture");
+            check(cli({L"rev-parse",L"HEAD"})==cli({L"rev-parse",L"origin/main"}),"pushed current branch");
+            auto linked=root/".worktrees"/"feature";
+            cli({L"worktree",L"add",L"-b",L"feature",linked.native()});
+            ofstream(linked/"sample.txt")<<"test";
+            auto staged=local::git(linked,external,Task::Stage,"sample.txt");
+            check(staged.error.empty() && staged.repo.writable,"managed worktree stage "+staged.error);
+            check(local::git(linked,external,Task::Unstage,"sample.txt").error.empty(),"managed worktree unstage");
+            check(cli({L"diff",L"--cached"}).empty(),"isolated main index");
         }
     } catch (const exception &e) {
         ++failed;

@@ -1,5 +1,6 @@
 """Offline preview for short plain-text messages. Keep technical lines verbatim."""
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -12,6 +13,10 @@ import sentencepiece as sp
 ROOT = Path(__file__).resolve().parents[2]
 if ROOT.name != "build":
     ROOT /= "build"
+if os.getenv("LOCALAPPDATA"):
+    shared = Path(os.environ["LOCALAPPDATA"]) / "HELIX" / "models"
+    if all((shared / "translation" / pair).is_dir() for pair in ("hu-en", "en-hu")):
+        ROOT = shared
 
 
 class Translator:

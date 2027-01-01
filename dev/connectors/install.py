@@ -7,7 +7,7 @@ import subprocess
 import venv
 
 src = Path(__file__).resolve().parent
-dest = Path(os.environ["LOCALAPPDATA"]) / "HelixUI" / "connectors"
+dest = Path(os.environ["LOCALAPPDATA"]) / "HELIX" / "connectors"
 dest.mkdir(parents=True,exist_ok=True)
 venv.create(dest/"venv", with_pip=True)
 subprocess.run([dest/"venv/Scripts/python.exe","-I","-m","pip","install","-r",src/"requirements.txt"],check=True)

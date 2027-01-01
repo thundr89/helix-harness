@@ -7,7 +7,7 @@
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
-#include <shlobj.h>
+#include <helix/local_data.hpp>
 #endif
 
 namespace helix::connectors {
@@ -17,12 +17,7 @@ using Json = nlohmann::json;
 namespace {
 fs::path location() {
 #ifdef _WIN32
-    PWSTR data = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData,0,nullptr,&data))) {
-        fs::path dir(data);
-        CoTaskMemFree(data);
-        return dir/"HelixUI"/"connectors";
-    }
+    return helix::local_data_dir() / "connectors";
 #endif
     throw runtime_error("Connector runtime unavailable");
 }

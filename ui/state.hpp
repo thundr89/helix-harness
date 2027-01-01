@@ -3,9 +3,10 @@
 #include <helix/skills.hpp>
 #include <helix/guardrails.hpp>
 #include "preferences.hpp"
+#include <helix/local_data.hpp>
 #include "history.hpp"
 #include <TextEditor.h>
-#include "cod1_syntax.hpp"
+#include "syntax_pack.hpp"
 #include <condition_variable>
 #include <chrono>
 #include <ctime>
@@ -124,7 +125,7 @@ struct Document {
     string original;
     TextEditor editor;
     fs::path workspaceRoot;
-    bool dirty = false, archived = false;
+    bool dirty = false, archived = false, markdownPreview = false;
     // IDE-02: paged read-only mode for very large files. lineStarts indexes
     // into original (BOM included); maxLine is the longest display line in
     // characters. The TextEditor is left empty; the paged viewer draws the
@@ -144,22 +145,18 @@ struct Document {
             bytes.erase(0, 3);
         editor.SetShowWhitespaces(false);
         editor.SetTabSize(4);
-        if (cod1::apply(editor, p)) {
-            // CoD1 formats (.gsc .menu .shader .efx .map .str .csv .cfg ...), see cod1_syntax.cpp
-        } else if (p.extension() == ".glsl")
-            editor.SetLanguageDefinition(TextEditor::LanguageDefinition::GLSL());
-        else if (p.extension() == ".md" || p.extension() == ".txt") {
-            TextEditor::LanguageDefinition plain;
-            plain.mName = "Text";
-            editor.SetLanguageDefinition(plain);
-        }
+        applySyntax();
         if (pagedMode)
             editor.SetReadOnly(true);
         else
             editor.SetText(bytes);
     }
+    int languageId = -1;
+    void applySyntax() {
+        editor.SetLanguageDefinition(syntax_pack::get(languageId < 0 ? syntax_pack::detect(path) : languageId));
+    }
     void reloadIfClean() {
-        if (archived || dirty || paged || image || !fs::exists(path))
+        if (markdownPreview || archived || dirty || paged || image || !fs::exists(path))
             return;
         auto bytes = readFile(path);
         if (bytes == original)
@@ -180,6 +177,40 @@ struct Document {
             out += lines[i];
         }
         return out;
+    }
+    void saveAs(HWND win) {
+        wchar_t name[32768]{};
+        OPENFILENAMEW dialog{sizeof(dialog)};
+        dialog.hwndOwner = win;
+        dialog.lpstrFile = name;
+        dialog.nMaxFile = 32768;
+        dialog.lpstrInitialDir = workspaceRoot.c_str();
+        dialog.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_NOREADONLYRETURN;
+        if (!GetSaveFileNameW(&dialog)) return;
+        if (!guardrails::within(workspaceRoot,name) || !guardrails::writable(workspaceRoot, name) || fs::exists(name)) {
+            MessageBoxW(win, fromUtf(uiText(UiKey::IdeNewPath)).c_str(), L"Helix", MB_ICONWARNING);
+            return;
+        }
+        auto bytes = (original.starts_with("\xef\xbb\xbf") ? "\xef\xbb\xbf" : "") + contents();
+        if (!writeNewFile(name,bytes))
+            MessageBoxW(win, fromUtf(uiText(UiKey::UiCouldNotSaveThisFile)).c_str(), L"Helix", MB_ICONERROR);
+    }
+    bool writeNewFile(const wchar_t *name, const string &bytes) {
+        if (!guardrails::within(workspaceRoot,name) || !guardrails::writable(workspaceRoot,name)) return false;
+        HANDLE f = CreateFileW(name, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD written = 0;
+        bool ok = f != INVALID_HANDLE_VALUE && WriteFile(f, bytes.data(), DWORD(bytes.size()), &written, nullptr)
+                  && written == bytes.size() && FlushFileBuffers(f);
+        if (f != INVALID_HANDLE_VALUE) {
+            CloseHandle(f);
+            if (!ok) DeleteFileW(name);
+        }
+        if (!ok) return false;
+        path = name;
+        applySyntax();
+        original = bytes;
+        dirty = false;
+        return true;
     }
     bool save(HWND win) {
         if (!dirty)
@@ -324,7 +355,31 @@ inline LoadOutcome loadFile(fs::path path, atomic_bool &cancel) {
     out.doc = make_unique<Document>(path, move(bytes), paged, move(starts), maxLine);
     return out;
 }
+// UI-only turn details never become part of the next model prompt.
+struct TurnDetails {
+    string reasoning;
+    vector<pair<string,string>> tools;
+    bool requested = false;
+    ULONGLONG start=0, elapsed=0;
+    void append(const string &part) {
+        if (reasoning.size()+part.size()<=65536) reasoning+=part;
+    }
+    void event(const string &label,const string &value) {
+        if (tools.size()>=48) return;
+        auto limited=value.substr(0,16384);
+        if (limited.size()<value.size()) {
+            while(!limited.empty() && (static_cast<unsigned char>(value[limited.size()])&192)==128) limited.pop_back();
+            limited+="\n[...]";
+        }
+        auto folded=limited;
+        for(auto &c:folded)c=char(tolower(static_cast<unsigned char>(c)));
+        for(auto key:{"authorization","bearer ","api_key","apikey","api-key","access_token","password","secret","private key","sk-","ghp_","cookie:"})
+            if(folded.find(key)!=string::npos){ limited="[redacted]"; break; }
+        tools.emplace_back(label,move(limited));
+    }
+};
 struct Chat : helix::history::Conversation {
+    map<size_t,TurnDetails> details;
     string draft, attachment, filename;
     vector<ImageInput> pendingImages;
 };
@@ -336,6 +391,7 @@ struct Runtime {
     static constexpr const char *noVision = "This model is text-only. Choose a vision-capable model or remove the image.";
     mutex gate;
     string pending, error;
+    TurnDetails detail;
     thread worker;
     bool busy = false;
     RequestId id = 0;
@@ -554,6 +610,9 @@ struct Runtime {
         stop = false;
         filesChanged = false;
         pending.clear();
+        detail = {};
+        detail.requested=thinking;
+        detail.start=GetTickCount64();
         outcome.clear();
         error.clear();
         metrics = {};
@@ -579,15 +638,19 @@ struct Runtime {
                         recordInput(messages,tools,params);
                     };
                     cb.on_retry = [this](const string &partial) { recording.event("attempt",partial,"retry"); };
+                    cb.on_reasoning_delta = [this](const string &s) {
+                        lock_guard lock(gate);
+                        detail.append(s);
+                    };
                     cb.on_content_delta = [this](const string &s) {
                         lock_guard lock(gate);
                         pending += s;
                     };
                     cb.on_tool_call = [this](const ParsedToolCall &tc) {
                         recording.event("tool_call",tc.arguments_json,"requested",tc.name,tc.call_id);
-                        pushLog("tool_call: " + tc.name + " " + tc.arguments_json);
+                        pushLog("tool_call: " + tc.name);
                         lock_guard lock(gate);
-                        pending += "\n> " + tc.name + " " + tc.arguments_json + "\n";
+                        detail.event("> " + tc.name,tc.arguments_json);
                     };
                     cb.on_tool_result = [this](const ParsedToolCall &tc, const ToolOutput &out) {
                         if ((tc.name == "edit_block" || tc.name == "download_file") && out.ok)
@@ -597,13 +660,7 @@ struct Runtime {
                         pushLog("tool_result: " + tc.name + (out.ok ? " ok " : " err ") +
                                 to_string(out.content.size()) + "B");
                         lock_guard lock(gate);
-                        pending += "< " + tc.name + (out.ok ? " [ok, " : " [err, ") +
-                                   to_string(out.content.size()) + "B" +
-                                   (out.truncated ? ", trunc" : "") + "]\n";
-                        if (tc.name == "web_search" && out.ok)
-                            pending += out.content.substr(0, out.content.find('\n')) + "\n";
-                        if (!out.ok || tc.name == "run_cmd" || tc.name == "helix_action")
-                            pending += "~~~\n" + (out.ok ? out.content : i18n::toolError(request.uiLanguage, out.content)) + "\n~~~\n";
+                        detail.event((out.ok ? "< " : "! ") + tc.name + (out.truncated ? " […]" : ""),out.content);
                     };
                     cb.on_loop_detected = [this](const string &reason) {
                         pushLog("loop_guard: " + reason);
@@ -661,6 +718,9 @@ struct Runtime {
         stop = false;
         filesChanged = false;
         pending.clear();
+        detail = {};
+        detail.requested=thinking;
+        detail.start=GetTickCount64();
         outcome.clear();
         error.clear();
         metrics = {};
@@ -691,6 +751,10 @@ struct Runtime {
                     string finish;
                     bool visible = false;
                     auto stream = [&](const StreamEvent &e) {
+                            if (e.kind == StreamEventKind::ReasoningDelta) {
+                                lock_guard lock(gate);
+                                detail.append(e.text);
+                            }
                             if (e.kind == StreamEventKind::Finished) finish = e.finish_reason;
                             if (e.kind == StreamEventKind::ContentDelta &&
                                 e.text.find_first_not_of(" \t\n\r") != string::npos) visible = true;
@@ -724,7 +788,8 @@ struct Runtime {
         });
     }
 
-    bool poll(string &output) {
+    bool poll(Chat &row) {
+        auto &output=row.messages.back().content;
         if (!busy)
             return false;
         bool end = done.load();
@@ -732,6 +797,13 @@ struct Runtime {
             worker.join();
         {
             lock_guard lock(gate);
+            if (!detail.elapsed && (end || !pending.empty() || !detail.tools.empty()))
+                detail.elapsed=GetTickCount64()-detail.start;
+            auto &details=row.details;
+            if(details.size()>=16 && !details.contains(row.messages.size()-1))details.erase(details.begin());
+            auto &visible=details[row.messages.size()-1];
+            if (visible.reasoning.size()!=detail.reasoning.size() || visible.tools.size()!=detail.tools.size() ||
+                visible.requested!=detail.requested || visible.elapsed!=detail.elapsed) visible=detail;
             output += pending;
             pending.clear();
         }
@@ -820,9 +892,7 @@ struct State : Preferences {
         if (root == root.root_path())
             root = fs::current_path();
         home = root;
-        wchar_t data[MAX_PATH];
-        SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, data);
-        storage = fs::path(data) / "HelixUI";
+        storage = helix::local_data_dir();
         if (!preview) {
             error_code ec;
             fs::create_directories(storage, ec);
@@ -847,7 +917,7 @@ struct State : Preferences {
             read(prefs);
             loadHistory();
         }
-        if (root == home && fs::exists(root / "include/helix/llm_backend.hpp"))
+        if (!preview && root == home && fs::exists(root / "include/helix/llm_backend.hpp"))
             open(root / "include/helix/llm_backend.hpp");
         ide = false;
     }
@@ -955,7 +1025,7 @@ struct State : Preferences {
         if (path.empty())
             return;
         for (int i = 0; i < int(docs.size()); ++i)
-            if (docs[i]->path == path) {
+            if (!docs[i]->markdownPreview && docs[i]->path == path) {
                 active = i;
                 ide = true;
                 return;
@@ -1018,7 +1088,7 @@ struct State : Preferences {
         }
         auto &c = chats[chat];
         c.attachment = move(text);
-        c.filename = shortName(p);
+        c.filename = guardrails::within(root,p) ? utf(p.lexically_relative(root)) : shortName(p);
     }
     void attachImage(const fs::path &p) {
         error_code ec;
@@ -1136,7 +1206,7 @@ struct State : Preferences {
         if (llm.busy) {
             llm.cancel();
             while (llm.busy) {
-                llm.poll(chats[chat].messages.back().content);
+                llm.poll(chats[chat]);
                 Sleep(5);
             }
         }

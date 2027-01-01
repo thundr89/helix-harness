@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <regex>
 #include "../ui/cod1_syntax.hpp"
+#include "../ui/syntax_pack.hpp"
 
 static int failures = 0;
 static void check(bool ok, const char *what) {
@@ -11,7 +12,21 @@ static void check(bool ok, const char *what) {
     failures += !ok;
 }
 
-int main() {
+int main(int argc,char **argv) {
+    if (argc==2 && std::string(argv[1])=="--missing") {
+        return !syntax_pack::module() && syntax_pack::get(4).mName=="Text" ? 0 : 1;
+    }
+    check(syntax_pack::module()!=nullptr,"syntax DLL loads");
+    for(auto [ext,id]:{std::pair{"x.cpp",1},{"x.c",2},{"x.CS",3},{"x.py",4},{"x.gsc",9},{"x.unknown",0}}) {
+        check(syntax_pack::detect(ext)==id,ext);
+        TextEditor editor;
+        editor.SetLanguageDefinition(syntax_pack::get(id));
+        check((id==0)==(editor.GetLanguageDefinition().mName=="Text"),"definition copied");
+    }
+    check(syntax_pack::get(4).mKeywords.contains("def"),"Python def");
+    check(syntax_pack::get(3).mKeywords.contains("namespace"),"C# namespace");
+    check(syntax_pack::get(1).mKeywords.contains("class"),"C++ class");
+    check(syntax_pack::get(2).mKeywords.contains("struct"),"C struct");
     for (auto *l : cod1::allLanguages()) {
         bool ok = true;
         try {

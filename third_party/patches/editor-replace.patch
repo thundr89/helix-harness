@@ -1,0 +1,26 @@
+--- a/TextEditor.h
++++ b/TextEditor.h
+@@ -255,6 +255,7 @@
+ 	void Copy();
+ 	void Cut();
+ 	void Paste();
++	void ReplaceSelection(const char* clipText);
+ 	void Delete();
+ 
+ 	bool CanUndo() const;
+--- a/TextEditor.cpp
++++ b/TextEditor.cpp
+@@ -1955,7 +1955,12 @@
+ 	if (IsReadOnly())
+ 		return;
+ 
+-	auto clipText = ImGui::GetClipboardText();
++	ReplaceSelection(ImGui::GetClipboardText());
++}
++
++void TextEditor::ReplaceSelection(const char* clipText)
++{
++	if (IsReadOnly()) return;
+ 	if (clipText != nullptr && strlen(clipText) > 0)
+ 	{
+ 		UndoRecord u;

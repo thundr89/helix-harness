@@ -1,7 +1,11 @@
 # Install only on explicit request. SOURCE is an optional offline pair directory.
 cmake_minimum_required(VERSION 3.30)
 if(NOT DEFINED DEST)
-    get_filename_component(DEST "${CMAKE_CURRENT_LIST_DIR}/../../build/translation" ABSOLUTE)
+    if(WIN32 AND DEFINED ENV{LOCALAPPDATA} AND NOT "$ENV{LOCALAPPDATA}" STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{LOCALAPPDATA}/HELIX/models/translation" DEST)
+    else()
+        get_filename_component(DEST "${CMAKE_CURRENT_LIST_DIR}/../../build/translation" ABSOLUTE)
+    endif()
 endif()
 function(install_file pair rev name digest)
     get_filename_component(leaf "${name}" NAME)

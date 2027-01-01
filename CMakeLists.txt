@@ -41,7 +41,7 @@ target_include_directories(helix_core PUBLIC
 target_link_libraries(helix_core PRIVATE libgit2package)
 target_compile_features(helix_core PUBLIC cxx_std_20)
 if(WIN32)
-    target_link_libraries(helix_core PUBLIC shell32 ole32 uuid user32 userenv advapi32 winhttp ws2_32)
+    target_link_libraries(helix_core PUBLIC shell32 ole32 uuid user32 userenv advapi32 CURL::libcurl ws2_32)
     add_executable(helix_history_test EXCLUDE_FROM_ALL tests/history_test.cpp)
     target_include_directories(helix_history_test PRIVATE include)
     target_compile_definitions(helix_history_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)

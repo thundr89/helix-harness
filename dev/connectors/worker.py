@@ -13,7 +13,6 @@ import subprocess
 import sys
 import tempfile
 import urllib.parse
-import urllib.request
 import uuid
 
 LIMIT = 64 * 1024 * 1024
@@ -187,22 +186,40 @@ def blender(root, p, a):
         return json.loads((tmp/"scene.json").read_text(encoding="utf8"))
 
 
+def curl_request(url, payload, limit):
+    import pycurl
+    data = bytearray()
+
+    def write(chunk):
+        if len(data) + len(chunk) > limit:
+            return 0
+        data.extend(chunk)
+        return len(chunk)
+
+    with closing(pycurl.Curl()) as client:
+        client.setopt(pycurl.URL, url)
+        client.setopt(pycurl.PROXY, "")
+        client.setopt(pycurl.FOLLOWLOCATION, 0)
+        client.setopt(pycurl.SSL_VERIFYPEER, 1)
+        client.setopt(pycurl.SSL_VERIFYHOST, 2)
+        client.setopt(pycurl.TIMEOUT, 15)
+        client.setopt(pycurl.HTTPHEADER, ["Content-Type: application/json"])
+        client.setopt(pycurl.WRITEFUNCTION, write)
+        if payload is not None:
+            client.setopt(pycurl.POSTFIELDS, payload)
+        client.perform()
+        require(200 <= client.getinfo(pycurl.RESPONSE_CODE) < 300)
+    return bytes(data)
+
+
 def comfy(root, p, a):
     base = p["url"].rstrip("/")
     require(re.fullmatch(r"http://127\.0\.0\.1:[0-9]+|https://[a-zA-Z0-9.-]+(:[0-9]+)?", base))
 
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *args):
-            return None
-
-    opener = urllib.request.build_opener(NoRedirect(), urllib.request.ProxyHandler({}))
-
     def api(route, body=None, raw=False):
-        request = urllib.request.Request(base + route, headers={"Content-Type": "application/json"},
-                                         data=None if body is None else json.dumps(body).encode())
-        with opener.open(request,timeout=15) as response:
-            data = bounded(response, LIMIT if raw else 16*1024*1024)
-            return data if raw else json.loads(data)
+        payload = None if body is None else json.dumps(body).encode()
+        data = curl_request(base + route, payload, LIMIT if raw else 16*1024*1024)
+        return data if raw else json.loads(data)
 
     action = a["action"]
     if action == "discover":

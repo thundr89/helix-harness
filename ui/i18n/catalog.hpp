@@ -88,11 +88,15 @@ constexpr bool compatible(std::string_view a, std::string_view b) {
 #undef HELIX_TEXT
 } // namespace detail
 
+#ifdef HELIX_LANGUAGE_MODULES
+const char *lookup(Language language, Key key);
+#else
 constexpr const char *lookup(Language language, Key key) {
     const auto i = static_cast<size_t>(key);
     if (i >= detail::en.size()) return "";
     return language == Language::Hungarian && detail::hu[i] ? detail::hu[i] : detail::en[i];
 }
+#endif
 template<class... Args>
 std::string format(Language language, Key key, const Args &...args) {
     return std::vformat(lookup(language, key), std::make_format_args(args...));
@@ -108,7 +112,7 @@ inline const char *label(Key key) { return lookup(displayLanguage, key); }
 inline const char *message(const char *source, Language language = displayLanguage) {
     if (language == Language::Hungarian) {
         for (size_t i = 0; i < detail::en.size(); ++i)
-            if (std::string_view(source) == detail::en[i]) return detail::hu[i];
+            if (std::string_view(source) == lookup(Language::English, Key(i))) return lookup(language, Key(i));
     }
     return source;
 }

@@ -6,6 +6,23 @@ function(require_submodule path file)
 endfunction()
 
 require_submodule(basalt CMakeLists.txt)
+# Qwen 3.5 9B needs both the 4096 dispatch and its CUDA specialization.
+find_package(Git REQUIRED)
+set(qwen_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/basalt-qwen35-9b.patch")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${qwen_patch}"
+    basalt/src/kernels/cuda/gdn_window.cu basalt/src/kernels/cuda/gdn_window_launch.cuh)
+function(check_basalt_patch)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${qwen_patch}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/basalt"
+        RESULT_VARIABLE missing ERROR_QUIET)
+    if(missing)
+        message(STATUS "Applying HELIX Qwen 3.5 9B patch to third_party/basalt")
+        execute_process(COMMAND "${GIT_EXECUTABLE}" apply "${qwen_patch}"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/basalt"
+            COMMAND_ERROR_IS_FATAL ANY)
+    endif()
+endfunction()
+check_basalt_patch()
 add_subdirectory(basalt)
 
 # libgit2 backs helix_core's read-only Git inspection backend (TOOL-03), so
@@ -52,23 +69,35 @@ add_library(helix_imgui STATIC
 )
 target_include_directories(helix_imgui SYSTEM PUBLIC imgui imgui/misc/cpp)
 
-find_package(Git REQUIRED)
+
 set(editor_dir "${CMAKE_CURRENT_BINARY_DIR}/editor")
 set(editor_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/editor-shift.patch")
 file(MAKE_DIRECTORY "${editor_dir}/staging")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${editor_patch}" ImGuiColorTextEdit/TextEditor.cpp)
+set(replace_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/editor-replace.patch")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${replace_patch}" ImGuiColorTextEdit/TextEditor.h)
+file(READ ImGuiColorTextEdit/TextEditor.h editor_header)
+file(WRITE "${editor_dir}/staging/TextEditor.h" "${editor_header}")
 file(READ ImGuiColorTextEdit/TextEditor.cpp editor_source)
 file(WRITE "${editor_dir}/staging/TextEditor.cpp" "${editor_source}")
 execute_process(COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}"
     "${GIT_EXECUTABLE}" apply --no-index --whitespace=nowarn "${editor_patch}"
     WORKING_DIRECTORY "${editor_dir}/staging" COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}"
+    "${GIT_EXECUTABLE}" apply --no-index --whitespace=nowarn "${replace_patch}"
+    WORKING_DIRECTORY "${editor_dir}/staging" COMMAND_ERROR_IS_FATAL ANY)
+configure_file("${editor_dir}/staging/TextEditor.h" "${editor_dir}/TextEditor.h" COPYONLY)
 configure_file("${editor_dir}/staging/TextEditor.cpp" "${editor_dir}/TextEditor.cpp" COPYONLY)
 file(READ "${editor_dir}/TextEditor.cpp" patched_source)
 if(NOT patched_source MATCHES "IDE-01: Shift")
     message(FATAL_ERROR "Editor selection patch did not apply")
 endif()
+# Empty block delimiters otherwise match every byte in plain text and Python.
+string(REPLACE "!withinSingleLineComment && currentIndex + startStr.size()" "!startStr.empty() && !withinSingleLineComment && currentIndex + startStr.size()" patched_source "${patched_source}")
+string(REPLACE "if (currentIndex + 1 >= (int)endStr.size()" "if (!endStr.empty() && currentIndex + 1 >= (int)endStr.size()" patched_source "${patched_source}")
+file(WRITE "${editor_dir}/TextEditor.cpp" "${patched_source}")
 add_library(helix_editor STATIC "${editor_dir}/TextEditor.cpp")
-target_include_directories(helix_editor SYSTEM PUBLIC ImGuiColorTextEdit)
+target_include_directories(helix_editor SYSTEM PUBLIC "${editor_dir}" ImGuiColorTextEdit)
 target_link_libraries(helix_editor PUBLIC helix_imgui)
 
 add_library(helix_imgui_platform STATIC

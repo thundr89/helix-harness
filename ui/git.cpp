@@ -177,6 +177,9 @@ void externalGit(const fs::path &root, Task task, const string &arg, Result &out
                          : cli({d, L"--no-ext-diff", L"--no-textconv", L"--", p});
         return;
     }
+    case Task::Push:
+        cli({L"push", L"origin", L"HEAD"});
+        return;
     case Task::Stage:
         cli({L"add", L"--", p});
         return;
@@ -206,6 +209,32 @@ void externalGit(const fs::path &root, Task task, const string &arg, Result &out
         out.repo.log = cli({L"log", L"-30", L"--format=%h  %s", L"--no-show-signature"});
 }
 } // namespace
+// Only accept the managed .worktrees layout. Verify both sides of Git's
+// private worktree link before allowing the panel to write repository data.
+static bool managedWorktree(const fs::path &root) {
+    auto parent=root.parent_path();
+    if(parent.filename()!=L".worktrees" || !fs::is_regular_file(root/".git"))return false;
+    auto owner=parent.parent_path();
+    auto common=owner/".git";
+    if(!fs::is_directory(common) || !helix::guardrails::within(owner,common))return false;
+    auto line=[](const fs::path &file){
+        ifstream input(file);
+        string s;
+        getline(input,s);
+        return s;
+    };
+    auto pointer=line(root/".git");
+    if(!pointer.starts_with("gitdir: "))return false;
+    auto admin=wide(pointer.substr(8));
+    if(!admin.is_absolute() || !fs::is_directory(admin) ||
+       !fs::equivalent(admin.parent_path(),common/"worktrees") ||
+       !helix::guardrails::within(common/"worktrees",admin) ||
+       line(admin/"commondir")!="../..")return false;
+    auto back=wide(line(admin/"gitdir"));
+    return back.is_absolute() && fs::exists(back) && fs::equivalent(back,root/".git") &&
+        helix::guardrails::writable(owner,admin/"index") && helix::guardrails::writable(owner,admin/"HEAD") &&
+        helix::guardrails::writable(owner,common/"objects") && helix::guardrails::writable(owner,common/"refs");
+}
 Result git(const fs::path &root, bool external, Task task, string arg) {
     Result out;
     out.task = task;
@@ -213,14 +242,15 @@ Result git(const fs::path &root, bool external, Task task, string arg) {
         const auto meta = root / ".git";
         if (!fs::exists(meta) || !helix::guardrails::within(root, meta))
             throw runtime_error("Open a local Git repository root as workspace.");
-        bool writing = task == Task::Stage || task == Task::Unstage || task == Task::Commit;
+        bool writing = task == Task::Stage || task == Task::Unstage || task == Task::Commit || task == Task::Push;
         out.repo.writable = fs::is_directory(meta) && helix::guardrails::writable(root, meta / "index") &&
                             helix::guardrails::writable(root, meta / "objects") &&
                             helix::guardrails::writable(root, meta / "refs") &&
                             helix::guardrails::writable(root, meta / "HEAD");
+        if (!out.repo.writable && fs::is_regular_file(meta)) out.repo.writable=managedWorktree(root);
         if (writing && !out.repo.writable)
             throw runtime_error("Guardrails: repository metadata is read-only.");
-        if (task != Task::Refresh && task != Task::Commit) {
+        if (task != Task::Refresh && task != Task::Commit && task != Task::Push) {
             auto p = wide(arg);
             if (p.empty() || p.has_root_path() || !helix::guardrails::within(root, root / p) ||
                 fs::is_directory(root / p))
@@ -231,7 +261,7 @@ Result git(const fs::path &root, bool external, Task task, string arg) {
         if (task == Task::Diff && fs::is_regular_file(root / wide(arg)) &&
             fs::file_size(root / wide(arg)) > 2 * 1024 * 1024)
             throw runtime_error("Diff exceeds the 2 MiB limit.");
-        if (external)
+        if (external || task == Task::Push)
             externalGit(root, task, arg, out);
         else
             internal(root, task, arg, out);

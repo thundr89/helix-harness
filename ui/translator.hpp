@@ -13,7 +13,7 @@ struct TranslatorStats {
 // text whose digit groups would change are returned verbatim. Throws std::runtime_error when the
 // models are missing or broken. When `cancel` becomes true the original text is returned.
 std::string translateNative(const std::string &text, bool toHungarian, const std::atomic_bool *cancel = nullptr);
-// Directory that contains hu-en/ and en-hu/ (HELIX_TRANSLATION_DIR, or <dir>/translation
+// Directory that contains hu-en/ and en-hu/ (HELIX_TRANSLATION_DIR, HELIX/models/translation, then <dir>/translation
 // walking up from the executable). Empty when none exists.
 std::filesystem::path translationDir();
 // Drops cached sessions, tokenizers and vocabularies (used by the translation preference).

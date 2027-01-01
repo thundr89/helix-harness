@@ -68,4 +68,4 @@ function(stage_runtime bundle expected_count override installed)
 endfunction()
 
 stage_runtime(ffmpeg 6 "${FFMPEG_DIR}" "Blender Foundation/Blender */blender.shared")
-stage_runtime(7zip 3 "${SEVENZIP_DIR}" "7-Zip")
+stage_runtime(7zip 2 "${SEVENZIP_DIR}" "7-Zip")

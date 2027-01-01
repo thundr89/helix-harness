@@ -6,7 +6,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include "helix/guardrails.hpp"
-#include <winhttp.h>
+#include <curl/curl.h>
 
 #include <algorithm>
 #include <chrono>
@@ -266,35 +266,6 @@ std::wstring utf8_to_wide(const std::string& s) {
 
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
-struct Internet {
-    HINTERNET h;
-    ~Internet() { if (h) WinHttpCloseHandle(h); }
-};
-
-// The request owns this state until HANDLE_CLOSING, including during cancellation.
-// The caller never passes a stack read buffer to an asynchronous WinHTTP operation.
-struct Transfer {
-    HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    DWORD error = 0, bytes = 0;
-    char buffer[16384];
-    ~Transfer() { if (ready) CloseHandle(ready); }
-
-    static void CALLBACK complete(HINTERNET, DWORD_PTR context, DWORD event, void* info, DWORD size) {
-        auto* self = reinterpret_cast<Transfer*>(context);
-        if (!self) return;
-        if (event == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) {
-            delete self;
-            return;
-        }
-        if (event == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR)
-            self->error = static_cast<WINHTTP_ASYNC_RESULT*>(info)->dwError;
-        else if (event == WINHTTP_CALLBACK_STATUS_READ_COMPLETE)
-            self->bytes = size;
-        else if (event != WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE &&
-                 event != WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE) return;
-        SetEvent(self->ready);
-    }
-};
 struct Response {
     DWORD status = 0;
     std::string body, error;
@@ -304,64 +275,65 @@ Response fetch(const wchar_t* host, const std::string& path, Clock::time_point d
     auto failure = [](std::string reason) { return Response{0, {}, std::move(reason)}; };
     if (cancel && cancel->load()) return failure("cancelled");
     if (Clock::now() >= deadline) return failure("timeout");
-    Internet session{WinHttpOpen(L"HelixHarness/1.0 (https://github.com/thundr89/helix-harness)",
-                                 address.empty() ? WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY : WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, WINHTTP_FLAG_ASYNC)};
-    if (!session.h) return failure("cannot open WinHTTP");
-    WinHttpSetTimeouts(session.h, 6000, 10000, 10000, 15000);
-    Internet conn{WinHttpConnect(session.h, host, INTERNET_DEFAULT_HTTPS_PORT, 0)};
-    if (!conn.h) return failure("cannot create connection");
-    Internet req{WinHttpOpenRequest(conn.h, L"GET", utf8_to_wide(path).c_str(), nullptr, nullptr,
-                                    WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)};
-    DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
-    if (!req.h || !WinHttpSetOption(req.h, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)))
-        return failure("request setup failed");
-    if (!address.empty()) {
-        DWORD features = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
-        if (!WinHttpSetOption(req.h, WINHTTP_OPTION_DISABLE_FEATURE, &features, sizeof(features)) ||
-            !WinHttpSetOption(req.h, WINHTTP_OPTION_RESOLUTION_HOSTNAME, address.data(),
-                              DWORD(address.size() * sizeof(wchar_t))))
-            return failure("cannot pin approved public address");
-    }
-    auto owner = std::make_unique<Transfer>();
-    auto context = reinterpret_cast<DWORD_PTR>(owner.get());
-    constexpr DWORD events = WINHTTP_CALLBACK_FLAG_HANDLES | WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE |
-        WINHTTP_CALLBACK_FLAG_HEADERS_AVAILABLE | WINHTTP_CALLBACK_FLAG_READ_COMPLETE |
-        WINHTTP_CALLBACK_FLAG_REQUEST_ERROR;
-    if (!owner->ready || !WinHttpSetOption(req.h, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof(context)) ||
-        WinHttpSetStatusCallback(req.h, Transfer::complete, events, 0) == WINHTTP_INVALID_STATUS_CALLBACK)
-        return failure("cannot initialize asynchronous search");
-    Transfer* state = owner.release();
-    Response result;
-    auto wait = [&](BOOL started, const char* stage) {
-        DWORD code = started ? 0 : GetLastError();
-        if (started) {
-            for (;;) {
-                if (cancel && cancel->load()) { result.error = "cancelled"; return false; }
-                if (Clock::now() >= deadline) { result.error = std::string(stage) + " timeout"; return false; }
-                auto event = WaitForSingleObject(state->ready, 40);
-                if (event == WAIT_TIMEOUT) continue;
-                code = event == WAIT_OBJECT_0 ? state->error : GetLastError();
-                break;
-            }
-        }
-        if (code) result.error = std::string(stage) + (code == ERROR_WINHTTP_TIMEOUT ? " timeout" :
-            " WinHTTP error " + std::to_string(code));
-        return code == 0;
+    static const auto init = curl_global_init(CURL_GLOBAL_DEFAULT);
+    if (init != CURLE_OK) return failure("curl initialization failed");
+    using List = std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>;
+    List resolve(nullptr,curl_slist_free_all), extra(nullptr,curl_slist_free_all);
+    struct Transfer {
+        std::string body;
+        size_t limit;
+        const std::atomic<bool>* cancel;
+        bool overflow = false;
+    } state{{}, size_t(address.empty()?2:64)*1024*1024, cancel};
+    std::unique_ptr<CURL,decltype(&curl_easy_cleanup)> handle(curl_easy_init(),curl_easy_cleanup);
+    auto c=handle.get();
+    if (!c) return failure("curl unavailable");
+    std::wstring name(host);
+    const std::string domain(name.begin(),name.end());
+    if (domain.empty() || domain.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") != domain.npos ||
+        path.empty() || path.front() != '/') return failure("invalid HTTPS destination");
+    const auto url="https://"+domain+path;
+    auto write=+[](char *data,size_t size,size_t count,void *opaque) -> size_t {
+        auto &t=*static_cast<Transfer*>(opaque);
+        if (!size || count>(t.limit-t.body.size())/size) {t.overflow=true;return 0;}
+        try { t.body.append(data,size*count); } catch (...) {return 0;}
+        return size*count;
     };
-    if (!wait(WinHttpSendRequest(req.h, headers.empty() ? nullptr : headers.c_str(), DWORD(headers.size()),
-                                 nullptr, 0, 0, context), "send") ||
-        !wait(WinHttpReceiveResponse(req.h, nullptr), "receive")) return result;
-    DWORD size = sizeof(result.status);
-    if (!WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr,
-                             &result.status, &size, nullptr)) return failure("missing HTTP status");
-    if (result.status != 200) return failure("HTTP " + std::to_string(result.status));
-    while (wait(WinHttpReadData(req.h, state->buffer, sizeof(state->buffer), nullptr), "read")) {
-        if (!state->bytes) break;
-        if (result.body.size() + state->bytes > (address.empty() ? 2 : 64) * 1024 * 1024)
-            return failure("response too large");
-        result.body.append(state->buffer, state->bytes);
+    auto progress=+[](void *opaque,curl_off_t,curl_off_t,curl_off_t,curl_off_t) -> int {
+        auto flag=static_cast<Transfer*>(opaque)->cancel;
+        return flag && flag->load();
+    };
+    auto set=[c](CURLoption option,auto value){return curl_easy_setopt(c,option,value)==CURLE_OK;};
+    const auto remaining=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-Clock::now()).count();
+    if (remaining<=0) return failure("timeout");
+    if (!set(CURLOPT_URL,url.c_str()) || !set(CURLOPT_PROTOCOLS_STR,"https") ||
+        !set(CURLOPT_FOLLOWLOCATION,0L) || !set(CURLOPT_SSL_VERIFYPEER,1L) || !set(CURLOPT_SSL_VERIFYHOST,2L) ||
+        !set(CURLOPT_TIMEOUT_MS,long(remaining)) || !set(CURLOPT_CONNECTTIMEOUT_MS,10000L) ||
+        !set(CURLOPT_USERAGENT,"HelixHarness/1.0 (https://github.com/thundr89/helix-harness)") ||
+        !set(CURLOPT_WRITEFUNCTION,write) || !set(CURLOPT_WRITEDATA,&state) ||
+        !set(CURLOPT_XFERINFOFUNCTION,progress) || !set(CURLOPT_XFERINFODATA,&state) || !set(CURLOPT_NOPROGRESS,0L))
+        return failure("curl configuration failed");
+    if (!address.empty()) {
+        auto pin=domain+":443:"+std::string(address.begin(),address.end());
+        resolve.reset(curl_slist_append(nullptr,pin.c_str()));
+        if (!resolve || !set(CURLOPT_PROXY,"") || !set(CURLOPT_RESOLVE,resolve.get()) ||
+            !set(CURLOPT_IPRESOLVE,long(CURL_IPRESOLVE_V4))) return failure("cannot pin public address");
     }
-    return result;
+    if (!headers.empty()) {
+        std::string value(headers.begin(),headers.end());
+        if (value.find_first_of("\r\n")!=value.npos) return failure("invalid header");
+        extra.reset(curl_slist_append(nullptr,value.c_str()));
+        if (!extra || !set(CURLOPT_HTTPHEADER,extra.get())) return failure("cannot set headers");
+    }
+    auto rc=curl_easy_perform(c);
+    if (cancel && cancel->load()) return failure("cancelled");
+    if (state.overflow) return failure("response too large");
+    if (rc==CURLE_OPERATION_TIMEDOUT) return failure("timeout");
+    if (rc!=CURLE_OK) return failure(curl_easy_strerror(rc));
+    long status=0;
+    curl_easy_getinfo(c,CURLINFO_RESPONSE_CODE,&status);
+    if (status!=200) return failure("HTTP "+std::to_string(status));
+    return {200,std::move(state.body),{}};
 }
 
 std::vector<SearchHit> json_hits(const std::string& body, bool wiki) {

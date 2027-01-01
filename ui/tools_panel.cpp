@@ -130,7 +130,20 @@ void View::showGit() {
     tools.gitOpen = true;
     tools.result = {};
     tools.selected.clear();
-    tools.start(root, local::Task::Refresh);
+    tools.repositories.clear();
+    auto addRepo = [&](const fs::path &dir) {
+        error_code ec;
+        if (fs::exists(dir / ".git", ec) && guardrails::within(root, dir))
+            tools.repositories.push_back(dir);
+    };
+    addRepo(root);
+    error_code ec;
+    for (fs::directory_iterator it(root,fs::directory_options::skip_permission_denied,ec),end; !ec && it!=end; it.increment(ec)) {
+        if (it->is_directory(ec) && !it->is_symlink(ec)) addRepo(it->path());
+    }
+    tools.repoRoot = tools.repositories.empty()?root:tools.repositories.front();
+    tools.commitMessage.clear();
+    tools.start(tools.repoRoot, local::Task::Refresh);
 }
 void View::gitPanel() {
     using local::Task;
@@ -152,12 +165,34 @@ void View::gitPanel() {
     if (ui::BeginPopupModal(popup, &opened, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove)) {
         auto &r = tools.result;
         bool busy = tools.job.valid();
+        ui::BeginDisabled(busy || llm.busy);
+        ui::SetNextItemWidth(-110);
+        if (ui::BeginCombo("##repository", utf(tools.repoRoot).c_str())) {
+            for (auto &repo:tools.repositories)
+                if (ui::Selectable(utf(repo).c_str(),repo==tools.repoRoot) && repo!=tools.repoRoot) {
+                    tools.repoRoot=repo;
+                    tools.commitMessage.clear();
+                    tools.selected.clear();
+                    r={};
+                    tools.start(repo,Task::Refresh);
+                    busy=true;
+                }
+            ui::EndCombo();
+        }
+        ui::EndDisabled();
+        ui::SameLine();
+        ui::BeginDisabled(busy || llm.busy || !r.repo.writable || !r.error.empty());
+        if (ui::Button("Push", {92,0}) && MessageBoxW(win, (tools.repoRoot.wstring()+L"\nGit push origin HEAD?").c_str(), L"Helix", MB_YESNO|MB_DEFBUTTON2)==IDYES) {
+            tools.start(tools.repoRoot,Task::Push);
+            busy=true;
+        }
+        ui::EndDisabled();
         ui::AlignTextToFramePadding();
         ui::TextColored(ui::ColorConvertU32ToFloat4(accent), "%s",
                         tools.external ? uiText(UiKey::UiExternalGit) : uiText(UiKey::UiInternalGit));
         ui::SameLine();
         if (ui::Button(uiText(UiKey::UiRefresh)) && !busy)
-            tools.start(root, Task::Refresh);
+            tools.start(tools.repoRoot, Task::Refresh);
         ui::SameLine();
         if (busy)
             ui::TextDisabled(uiText(UiKey::UiWorking));
@@ -189,7 +224,7 @@ void View::gitPanel() {
                 ui::PushID(key.c_str());
                 ui::BeginDisabled(busy || !r.repo.writable || llm.busy || status == 'U');
                 if (ui::SmallButton(group ? "-" : "+"))
-                    tools.start(root, group ? Task::Unstage : Task::Stage, change.path);
+                    tools.start(tools.repoRoot, group ? Task::Unstage : Task::Stage, change.path);
                 if (ui::IsItemHovered())
                     ui::SetTooltip("%s", group ? uiText(UiKey::UiUnstage) : uiText(UiKey::UiStage));
                 ui::EndDisabled();
@@ -200,7 +235,7 @@ void View::gitPanel() {
                     !busy) {
                     tools.selected = key;
                     r.detail.clear();
-                    tools.start(root, group ? Task::Cached : Task::Diff, change.path);
+                    tools.start(tools.repoRoot, group ? Task::Cached : Task::Diff, change.path);
                 }
                 if (ui::IsItemHovered())
                     ui::SetTooltip("%s", change.path.c_str());
@@ -239,7 +274,7 @@ void View::gitPanel() {
         if (ui::Button(uiText(UiKey::UiCommitStaged), {-1, 29})) {
             if (MessageBoxW(win, fromUtf(uiText(UiKey::UiCreateALocalCommitFrom)).c_str(), fromUtf(uiText(UiKey::UiSourceControl)).c_str(),
                             MB_YESNO | MB_DEFBUTTON2) == IDYES)
-                tools.start(root, Task::Commit, tools.commitMessage);
+                tools.start(tools.repoRoot, Task::Commit, tools.commitMessage);
         }
         ui::EndDisabled();
         ui::TextDisabled(uiText(UiKey::UiSwitchEngineInSettingsIDE));

@@ -30,6 +30,32 @@ static LRESULT WINAPI windowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPar
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
+    // Exercise this executable's actual linked backend without touching user settings.
+    if (std::wstring_view(args).starts_with(L"--check-model ")) {
+        int count=0;
+        auto argv=CommandLineToArgvW(GetCommandLineW(),&count);
+        if (!argv || count!=3) { if(argv) LocalFree(argv); return 2; }
+        auto path=utf(fs::path(argv[2]));
+        LocalFree(argv);
+        auto report=[](const std::string &text) {
+            DWORD written=0;
+            WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),text.data(),DWORD(text.size()),&written,nullptr);
+        };
+        try {
+            for (const auto &provider : helix::ui_backend::providers()) {
+                if (provider.id!="basalt") continue;
+                auto selection=provider.defaults();
+                selection.model=path;
+                auto engine=provider.create(selection);
+                auto result=engine->load_model(provider.configuration(selection));
+                if (!result.ok) {report(result.error+"\n"); return 1;}
+                report("Basalt loaded, context="+std::to_string(engine->get_context_capacity())+"\n");
+                engine->unload_model();
+                return 0;
+            }
+        } catch(const std::exception &e) {report(std::string(e.what())+"\n");}
+        return 1;
+    }
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     WNDCLASSEXW wc{sizeof(wc)};
     wc.style = CS_CLASSDC;
@@ -113,6 +139,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
     app.finishTranslations();
     app.chatMarkdown.clear();
     app.artifact.clear();
+    app.editorPreview.clear();
     Artifact::releaseCache();
     app.llm.unload();
     imgui_window::shutdown();

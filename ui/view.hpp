@@ -62,6 +62,9 @@ struct View : State, TranslationState {
     }
     float chatWidth = 0;
     bool findOpen = false, findFocus = false;
+    bool replacing = false;
+    string replacement;
+    Artifact editorPreview;
     void findNext(TextEditor &e) {
         if (filter.empty())
             return;
@@ -330,7 +333,7 @@ struct View : State, TranslationState {
         ui::TextDisabled(uiText(UiKey::UiAppliedImmediatelyWindowsMayAsk));
         ui::TextDisabled(uiText(UiKey::UiRestartTheAffectedAppIf));
     }
-    enum class Page { Agent, Editor, Backend, Skills, Guardrails, General, About, Mcp };
+    enum class Page { Agent, Editor, Backend, Skills, Guardrails, General, Mcp, About };
     optional<helix::Skills> catalog;
     vector<string> skillNames, originalSkills;
     string skillQuery, skillTask;
@@ -388,6 +391,7 @@ struct View : State, TranslationState {
         if (!switchWorkspace(path, create))
             return false;
         artifact.clear();
+        editorPreview.clear();
         tools = {};
         selectedFolder = root;
         expanded = {root / "src", root / "include", root / "include/helix"};
@@ -768,6 +772,7 @@ struct View : State, TranslationState {
         if (docs.empty())
             return;
         auto &d = *docs[active];
+        if (d.markdownPreview) { attach(d.path,d.original); focus=true; return; }
         if (d.image) {
             // IDE-03: an image tab attaches the picture itself, not text.
             attachImage(d.path);
@@ -903,6 +908,25 @@ struct View : State, TranslationState {
         ImGuiInputTextState* st = ui::GetInputTextState(promptId);
         if (!st && ui::IsItemClicked(ImGuiMouseButton_Right))
             ui::SetKeyboardFocusHere(-1);
+        if (ide && !docs.empty() && ui::IsItemEdited() && c.draft.ends_with("@") &&
+            (c.draft.size()==1 || isspace(static_cast<unsigned char>(c.draft[c.draft.size()-2]))))
+            ui::OpenPopup("mentionFile");
+        if(ui::BeginPopup("mentionFile")){
+            for(auto &tab:docs) {
+                if(tab->markdownPreview || tab->paged || tab->image)continue;
+                auto label=utf(tab->path.lexically_relative(root));
+                if(label.empty())label=utf(tab->path);
+                if(ui::MenuItem(label.c_str())){
+                    auto buffer=tab->contents();
+                    if(buffer.size()<=48000 && buffer.find('\0')==string::npos){
+                        attach(tab->path,buffer);
+                        c.draft+=label+" ";
+                        focus=true;
+                    }else MessageBoxW(win,fromUtf(tr(TextKey::SnippetLimit)).c_str(),L"Helix",MB_ICONWARNING);
+                }
+            }
+            ui::EndPopup();
+        }
         if (ui::BeginPopupContextItem()) {
             const bool hasSel = st != NULL && st->HasSelection();
             const int lo = st != NULL ? min(st->GetSelectionStart(), st->GetSelectionEnd()) : 0;
@@ -1095,6 +1119,8 @@ struct View : State, TranslationState {
             chatDragging = false;
         }
         float w = min(764.f, area - (compact ? 30 : 64)), x = l + (area - w) * .5f;
+        const char *warning = tr(TextKey::AgentWarning);
+        const float warningH = caption->CalcTextSizeA(caption->FontSize, FLT_MAX, w, warning).y + 6.f;
         chatMarkdown.resize(c.messages.size());
         bool empty = c.messages.empty();
         float h = compact ? 155.f : 152.f;
@@ -1108,6 +1134,7 @@ struct View : State, TranslationState {
             const float lo = 54.f + 205.f;
             y = clamp(y, lo, max(lo, bodyH - 30.f - 206.f));
         }
+        y -= warningH;
         if (empty) {
             float mid = l + area * .5f, base = compact ? bodyH * .37f : y - 105;
             if (compact) {
@@ -1128,7 +1155,7 @@ struct View : State, TranslationState {
                 string sub = helix::i18n::format(uiLanguage, TextKey::WorkingIn, utf(root));
                 if (width(caption, sub) > w) sub = helix::i18n::format(uiLanguage, TextKey::WorkingIn, shortName(root));
                 text(mid - min(w, width(caption, sub)) * .5f, base + 35, sub, muted, caption, w);
-                float cx = mid - 222, cy = y + h + 22;
+                float cx = mid - 222, cy = y + h + warningH + 22;
                 if (button("explain", cx, cy, 160, "\uE943", uiText(UiKey::UiExplainCode))) {
                     c.draft = "Explain this code and its main dependencies.\n";
                     if (!docs.empty())
@@ -1189,6 +1216,32 @@ struct View : State, TranslationState {
                 }
                 ui::PopFont();
                 ui::Spacing();
+                if (auto it=c.details.find(i); !user && it!=c.details.end()) {
+                    auto &info=it->second;
+                    auto show=[](const string &s) {
+                        ui::PushTextWrapPos(0);
+                        ui::TextUnformatted(s.data(),s.data()+s.size());
+                        ui::PopTextWrapPos();
+                    };
+                    if(info.requested || !info.reasoning.empty()){
+                        auto ms=info.elapsed ? info.elapsed : GetTickCount64()-info.start;
+                        string label=string(tr(TextKey::UiThinking))+" · "+to_string(ms/1000)+" s###thinking";
+                        if(ui::TreeNode(label.c_str())){
+                            if(info.reasoning.empty())ui::TextDisabled("%s",tr(TextKey::NoReasoningText));
+                            else show(info.reasoning);
+                            ui::TreePop();
+                        }
+                    }
+                    if(!info.tools.empty() && ui::TreeNode("events","%s (%zu)",tr(TextKey::AgentTools),info.tools.size())){
+                        int seq=0;
+                        for(auto &[name,value]:info.tools){
+                            ui::PushID(seq++);
+                            if(ui::TreeNode("event","%s",name.c_str())){show(value=="[redacted]" ? string(tr(TextKey::HiddenSecret)) : value);ui::TreePop();}
+                            ui::PopID();
+                        }
+                        ui::TreePop();
+                    }
+                }
                 if (m.content.empty() && llm.busy) {
                     ui::TextDisabled("%s", llm.loaded ? uiText(UiKey::UiGenerating) : uiText(UiKey::UiLoadingModel));
                 } else if (user || m.content.size() > 1024 * 1024) {
@@ -1289,6 +1342,7 @@ struct View : State, TranslationState {
             scroll = false;
             ui::EndChild();
         }
+        ui::GetWindowDrawList()->AddText(caption, caption->FontSize, {x, y + h + 5}, muted, warning, nullptr, w);
         composer(x, y, w, h);
     }
     void files(const fs::path &p, int level, int &row) {
@@ -1342,7 +1396,7 @@ struct View : State, TranslationState {
         }
     }
     void explorer() {
-        text(19, 73, uiText(UiKey::UiExplorer), ink, bold);
+        text(12, 73, uiText(UiKey::UiExplorer), ink, caption, max(0.f,left-168));
         auto addButton = [&](float x, bool folder) {
             bool pressed = hit(folder ? "newFolder" : "newFile", x, 64, 32, 32, folder ? uiText(UiKey::UiNewFolder) : uiText(UiKey::UiNewFile));
             if (folder) {
@@ -1357,6 +1411,29 @@ struct View : State, TranslationState {
             dl->AddLine({x+22, 81}, {x+22, 89}, ink, 1.5f);
             return pressed;
         };
+        if (button("switchTree", left - 154, 64, 32, "\uE8AB", "", false, tr(TextKey::IdeSwitch))) {
+            ui::OpenPopup("worktrees");
+        }
+        if (ui::BeginPopup("worktrees")) {
+            auto base = root.parent_path().filename()==".worktrees" ? root.parent_path().parent_path() : root;
+            error_code ec;
+            auto entries = base / ".worktrees";
+            if (fs::is_directory(entries,ec)) {
+                if (ui::MenuItem(utf(base).c_str(),nullptr,root==base)) changeWorkspace(base,false);
+                for(fs::directory_iterator it(entries,fs::directory_options::skip_permission_denied,ec),end; !ec && it!=end; it.increment(ec)){
+                    auto dir=it->path();
+                    if (fs::is_regular_file(dir/".git",ec) && ui::MenuItem(shortName(dir).c_str(),nullptr,root==dir))
+                        changeWorkspace(dir,false);
+                    ec.clear();
+                }
+                ui::Separator();
+            }
+            if (ui::MenuItem(tr(TextKey::OpenWorkspace))) {
+                auto selected = workspace::choose(win, base, fromUtf(tr(TextKey::IdeSwitch)).c_str());
+                if (!selected.empty()) changeWorkspace(selected, false);
+            }
+            ui::EndPopup();
+        }
         bool newFile = addButton(left - 118, false);
         bool newFolder = addButton(left - 82, true);
         if (newFile || newFolder) {
@@ -1573,7 +1650,7 @@ struct View : State, TranslationState {
             if (hit("tab" + to_string(i), x, 58, 150, 33))
                 active = i;
             text(x + 12, 68, "\uE943", accent, icon);
-            text(x + 34, 66, shortName(docs[i]->path), i == active ? ink : muted, caption, 117);
+            text(x + 34, 66, (docs[i]->markdownPreview ? string("[MD] ") : string{}) + shortName(docs[i]->path), i == active ? ink : muted, caption, 117);
             if (button("close" + to_string(i), x + 150, 59, 30, docs[i]->dirty ? "\uEA3B" : "\uE711", "",
                        false, uiText(UiKey::UiCloseTab)))
                 closing = i;
@@ -1583,12 +1660,13 @@ struct View : State, TranslationState {
         ui::PushStyleVar(ImGuiStyleVar_WindowPadding, {10, 9});
         if (ui::BeginPopup("tabsMenu")) {
             for (int i = 0; i < int(docs.size()); ++i)
-                if (ui::MenuItem(utf(docs[i]->path).c_str()))
+                if (ui::MenuItem(((docs[i]->markdownPreview ? string(tr(TextKey::UiPreview)) + " " : string{}) + utf(docs[i]->path)).c_str()))
                     active = i;
             ui::EndPopup();
         }
         ui::PopStyleVar();
         if (closing >= 0 && docs[closing]->confirm(win)) {
+            if(docs[closing]->markdownPreview) editorPreview.clear();
             docs.erase(docs.begin() + closing);
             active = max(0, min(active - (closing < active), int(docs.size()) - 1));
             return;
@@ -1600,6 +1678,18 @@ struct View : State, TranslationState {
             imageView(d, active, right);
             if (!loading.empty())
                 loadingBanner(right);
+            return;
+        }
+        if (d.markdownPreview) {
+            for (auto &tab : docs) if (!tab->markdownPreview && tab->path == d.path) {
+                d.original = tab->contents();
+                break;
+            }
+            editorPreview.chatText(d.original, d.path.parent_path());
+            ui::SetCursorScreenPos({left + 14, 108});
+            ui::BeginChild(("preview###md" + utf(d.path)).c_str(), {w - 28, max(40.f, bodyH - 144)});
+            renderMarkdown(editorPreview, max(32.f, ui::GetContentRegionAvail().x - 6));
+            ui::EndChild();
             return;
         }
         auto &e = d.editor;
@@ -1615,20 +1705,48 @@ struct View : State, TranslationState {
         // every edit, so files above IDE_HL_MAX stay plain and get a label.
         const bool noHl = syntax && d.original.size() > IDE_HL_MAX;
         text(left + 14, 108, utf(d.path.lexically_relative(root)), muted, caption,
-             w - 143 - (noHl ? 132 : 0));
+             max(0.f, w - 380 - (noHl ? 132 : 0)));
         if (noHl)
-            text(right - 248, 108, uiText(UiKey::UiNoHighlighting), muted, caption, 118);
+            text(right - 484, 108, uiText(UiKey::UiNoHighlighting), muted, caption, 118);
         if (e.IsReadOnly())
             text(right - 86, 108, uiText(UiKey::UiReadOnly), muted, caption);
         else if (button("save", right - 107, 100, 101, "\uE74E", uiText(UiKey::UiSave), false, uiText(UiKey::UiSaveCtrlS)))
             d.save(win);
+        if (!e.IsReadOnly()) {
+            if (button("undoEdit", right - 179, 100, 32, "\uE7A7", "", false, tr(TextKey::Undo)) && e.CanUndo()) {
+                e.Undo(); d.dirty = true;
+            }
+            if (button("redoEdit", right - 215, 100, 32, "\uE7A6", "", false, tr(TextKey::Redo)) && e.CanRedo()) {
+                e.Redo(); d.dirty = true;
+            }
+            if (button("saveAsEdit", right - 251, 100, 32, "\uE792", "", false, tr(TextKey::IdeSaveAs)))
+                d.saveAs(win);
+            if (button("replaceEdit", right - 287, 100, 32, "\uE8AB", "", false, tr(TextKey::IdeReplace))) {
+                replacing = !findOpen || !replacing;
+                findOpen = findFocus = true;
+            }
+        }
+        if ((d.path.extension() == ".md" || d.path.extension() == ".markdown") &&
+            button("previewEdit", right - 323, 100, 32, "\uE7B3", "", false, tr(TextKey::UiPreview))) {
+            for (int i=0; i<int(docs.size()); ++i)
+                if (docs[i]->markdownPreview && docs[i]->path == d.path) {active=i; return;}
+            auto tab = make_unique<Document>(d.path, string{});
+            tab->markdownPreview = true;
+            tab->original = d.contents();
+            tab->editor.SetReadOnly(true);
+            docs.push_back(move(tab));
+            active = int(docs.size()) - 1;
+            return;
+        }
         if (button("searchCode", right - 143, 100, 32, "\uE721", "", false, uiText(UiKey::UiFindCtrlF))) {
+            replacing = false;
             findOpen = !findOpen;
             findFocus = findOpen;
         }
         if (findOpen) {
             ui::SetCursorScreenPos({left + 14, 139});
-            ui::SetNextItemWidth(w - 100);
+            if (e.IsReadOnly()) replacing = false;
+            ui::SetNextItemWidth(replacing ? (w - 148) / 2 : w - 100);
             if (findFocus) {
                 ui::SetKeyboardFocusHere();
                 findFocus = false;
@@ -1637,8 +1755,33 @@ struct View : State, TranslationState {
                                       ImGuiInputTextFlags_EnterReturnsTrue) ||
                 button("next", right - 78, 137, 32, "\uE74B", "", false, uiText(UiKey::UiNextMatch)))
                 findNext(e);
+            if (replacing) {
+                ui::SetCursorScreenPos({left + 20 + (w - 148) / 2, 139});
+                ui::SetNextItemWidth((w - 148) / 2);
+                ui::InputTextWithHint("##replace", tr(TextKey::IdeReplace), &replacement);
+                if (button("replaceNext", right - 114, 137, 32, "\uE8AB", "", false, tr(TextKey::IdeReplace)) && !filter.empty()) {
+                    if (e.GetSelectedText() == filter) {
+                        if (replacement.empty()) e.Delete();
+                        else e.ReplaceSelection(replacement.c_str());
+                        d.dirty = true;
+                    }
+                    findNext(e);
+                }
+            }
             if (button("closeFind", right - 42, 137, 32, "\uE711"))
                 findOpen = false;
+        }
+        if (button("syntaxMenu", right - 359, 100, 32, "\uE943", "", false, e.GetLanguageDefinition().mName.c_str()))
+            ui::OpenPopup("syntaxChoices");
+        if (ui::BeginPopup("syntaxChoices")) {
+            for (int id=-1; id<=(syntax_pack::module()?19:0); ++id) {
+                const char *name = id<0 ? "Auto" : syntax_pack::get(id).mName.c_str();
+                if (ui::MenuItem(name, nullptr, d.languageId==id)) {
+                    d.languageId=id;
+                    d.applySyntax();
+                }
+            }
+            ui::EndPopup();
         }
         auto palette = dark ? TextEditor::GetDarkPalette() : TextEditor::GetLightPalette();
         palette[6] = dark ? rgb(0xd0a6fe) : rgb(0x75439a);
@@ -1653,7 +1796,7 @@ struct View : State, TranslationState {
         palette[20] = 0;
         e.SetTabSize(tabSize);
         e.SetShowWhitespaces(whitespace);
-        e.SetColorizerEnable(syntax && !noHl);
+        e.SetColorizerEnable(syntax && !noHl && e.GetLanguageDefinition().mName != "Text");
         e.SetPalette(palette);
         const ImVec2 ePos{left + 8.f, findOpen ? 180.f : 141.f};
         const ImVec2 eSize{w - 15.f, max(40.f, bodyH - (findOpen ? 215.f : 176.f))};
@@ -1672,6 +1815,15 @@ struct View : State, TranslationState {
             mpos.y >= ePos.y && mpos.y <= ePos.y + eSize.y)
             ui::OpenPopup("editorCtx");
         if (ui::BeginPopup("editorCtx")) {
+            if (ui::MenuItem(tr(TextKey::IdeSnippet), nullptr, false, e.HasSelection())) {
+                auto selected=e.GetSelectedText();
+                if (selected.size()>48000) MessageBoxW(win,fromUtf(tr(TextKey::SnippetLimit)).c_str(),L"Helix",MB_ICONWARNING);
+                else {
+                    sideChat=true;
+                    chats[chat].draft+="\n~~~"+shortName(d.path)+"\n"+selected+"\n~~~\n";
+                    focus=true;
+                }
+            }
             const bool ro = e.IsReadOnly();
             const char* clip = ui::GetClipboardText();
             const bool canPaste = !ro && clip != NULL && clip[0] != 0;
@@ -1951,7 +2103,7 @@ struct View : State, TranslationState {
         pollLoads();
         if (showMonitor)
             llm.pollTelemetry();
-        if (llm.busy && llm.poll(chats[chat].messages.back().content)) {
+        if (llm.busy && llm.poll(chats[chat])) {
             if (llm.filesChanged.exchange(false))
                 reloadCleanDocs();
             if (showMonitor)
@@ -2022,7 +2174,7 @@ struct View : State, TranslationState {
         dl = ui::GetWindowDrawList();
         const float activeMonH = showMonitor ? clamp(monitorH, 190.f, max(200.f, H * 0.52f)) : 0.f;
         bodyH = H - activeMonH;
-        left = sidebar ? clamp(W * .197f, uiLanguage == i18n::Language::Hungarian ? 247.f : 213.f, 286.f) : 0;
+        left = sidebar ? clamp(W * .197f, uiLanguage == i18n::Language::Hungarian ? 255.f : 241.f, 286.f) : 0;
         header();
         if (sidebar && left > 0) {
             rect(0, 54, left, bodyH - 84, panel);

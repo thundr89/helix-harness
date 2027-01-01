@@ -409,8 +409,8 @@ void View::settingsPanel() {
     }
     if (!ui::IsPopupOpen(popup))
         return;
-    const char *pages[] = {tr(TextKey::Agent), tr(TextKey::Editor), tr(TextKey::Backends), tr(TextKey::Skills), tr(TextKey::Guardrails), tr(TextKey::General), tr(TextKey::About), tr(TextKey::Mcp)};
-    constexpr const char *glyphs[] = {"\uE8BD", "\uE943", "\uE968", "\uE82D", "\uEA18", "\uE713", "\uE946", "\uE708"};
+    const char *pages[] = {tr(TextKey::Agent), tr(TextKey::Editor), tr(TextKey::Backends), tr(TextKey::Skills), tr(TextKey::Guardrails), tr(TextKey::General), tr(TextKey::Mcp), tr(TextKey::About)};
+    constexpr const char *glyphs[] = {"\uE8BD", "\uE943", "\uE968", "\uE82D", "\uEA18", "\uE713", "\uE708", "\uE946"};
     static_assert(IM_ARRAYSIZE(pages) == IM_ARRAYSIZE(glyphs));
     auto &p = draftSettings;
     const float w = clamp(W * .58f, 728.f, 1040.f);
@@ -437,7 +437,6 @@ void View::settingsPanel() {
                        settingsPage == Page(i)))
                 settingsPage = Page(i);
         }
-        text(x + 24, y + h - 45, provider().name, muted, caption, 146);
         text(x + 227, y + 24, pages[int(settingsPage)], ink, bold);
         bool closePanel = button("dismiss", x + w - 48, y + 14, 32, "\uE711", "", false, tr(TextKey::CloseEsc));
         rect(x + 201, y + 62, w - 201, 1, line);

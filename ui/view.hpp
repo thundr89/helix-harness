@@ -349,13 +349,17 @@ struct View : State, TranslationState {
         ui::TextDisabled(uiText(UiKey::UiAppliedImmediatelyWindowsMayAsk));
         ui::TextDisabled(uiText(UiKey::UiRestartTheAffectedAppIf));
     }
-    enum class Page { Agent, Editor, Backend, Skills, Guardrails, General, Mcp, About };
+    enum class Page { Agent, Editor, Languages, Backend, Skills, Guardrails, General, Mcp, About };
     optional<helix::Skills> catalog;
     vector<string> skillNames, originalSkills;
     string skillQuery, skillTask;
     void skillPage();
     Page settingsPage = Page::Agent;
     Preferences draftSettings;
+    std::atomic_bool downloadCancel{false};
+    std::future<void> packDownload;
+    std::string packError;
+    bool packDownloaded = false;
     bool settingsRequested = false;
     bool refreshOverlay = false;
     ImFont *editorFonts[11]{};
@@ -885,7 +889,7 @@ struct View : State, TranslationState {
         c.draftTranslationNotice.clear();
         translateCancel.store(false);
         draftEpoch = translationEpoch;
-        draftTask = std::async(std::launch::async, local::translate, draftOriginal, false, &translateCancel);
+        draftTask = std::async(std::launch::async, local::translate, draftOriginal, false, &translateCancel, activeTranslation);
         c.draftTranslationRequest = ++draftRequest;
         sendAfterDraftTranslation = sendAfter;
     }
@@ -1175,18 +1179,18 @@ struct View : State, TranslationState {
         float y = empty && !compact ? (bodyH - 40) * .5f - 3 : bodyH - h - 51;
         // UI-01: opening the monitor shrinks bodyH; keep the centered empty-chat
         // panel inside the content area (header bottom 54 .. monitor/status top
-        // bodyH - 30) so the logo is never pushed into the top edge. The clamp
-        // only engages when the panel would otherwise overflow, so normal-size
-        // windows keep the centered layout. Same bodyH bounds the monitor uses.
-        if (empty && !compact) {
-            const float lo = 54.f + 205.f;
-            y = clamp(y, lo, max(lo, bodyH - 30.f - 206.f));
-        }
+        // bodyH - 30) so the logo is never pushed into the top edge. Apply the
+        // warningH offset *before* clamping so multiline warnings cannot push
+        // the logo (top at y - 105 - 64 - 32 = y - 201) into the 54 px header.
         y -= warningH;
+        if (empty && !compact) {
+            const float lo = 54.f + 217.f;
+            y = clamp(y, lo, max(lo, bodyH - 30.f - 206.f - warningH));
+        }
         if (empty) {
             float mid = l + area * .5f, base = compact ? bodyH * .37f : y - 105;
             if (compact) {
-                const float lo = 54.f + 92.f;
+                const float lo = 54.f + 104.f;
                 base = clamp(base, lo, max(lo, bodyH - 30.f - 94.f));
             }
             mark(mid, base - 64, compact ? 24.f : 32.f);
@@ -1255,7 +1259,8 @@ struct View : State, TranslationState {
                     (!llm.busy || i+1 < int(c.messages.size()))) {
                     ui::SameLine();
                     ui::BeginDisabled(translationTask.valid());
-                    if (ui::SmallButton(hasTranslation ? tr(TextKey::HidePreview) : user ? tr(TextKey::ToEnglish) : tr(TextKey::ToHungarian))) {
+                    const string target = i18n::format(uiLanguage, TextKey::ToLocal, local::translationCode(activeTranslation));
+                    if (ui::SmallButton(hasTranslation ? tr(TextKey::HidePreview) : user ? tr(TextKey::ToEnglish) : target.c_str())) {
                         translationIndex = hasTranslation ? -1 : i;
                         translationPreview.clear();
                         if (!hasTranslation) {
@@ -1264,7 +1269,7 @@ struct View : State, TranslationState {
                             translateCancel.store(false);
                             chatEpoch = translationEpoch;
                             translationTask = std::async(std::launch::async, local::translate, m.content,
-                                                         !user, &translateCancel);
+                                                         !user, &translateCancel, activeTranslation);
                         }
                     }
                     ui::EndDisabled();

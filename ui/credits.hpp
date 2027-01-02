@@ -4,7 +4,7 @@
 // manifests (third_party/runtime/*/MANIFEST.txt), third_party/libgit2/COPYING
 // and the components shipped next to Helix.exe. Update the table when those
 // sources change; the build compares the hash below and warns when it goes stale.
-// credits-source-sha256: 65EB945D3E51BB730ECF0823BF96179EDF6A7E204B78012DA1FCF6B54646A4E0
+// credits-source-sha256: 197A76BA281B5F6634C3B43AE6F9F998345BA0B978FDFDFFC8426A194C6615A3
 
 namespace helix::credits {
 
@@ -22,7 +22,11 @@ inline constexpr Component components[] = {
     {"libcurl", "Daniel Stenberg and contributors", "curl license", "https://curl.se/", "HTTP transport for providers, web search and downloads."},
     {"JSON for Modern C++", "Niels Lohmann", "MIT License", "https://json.nlohmann.me/", "Provider and connector messages."},
     {"Basalt", "Jesús Gulfo", "MIT License", "https://github.com/jesdga95/basalt",
-     "Local inference engine that runs the coding models."},
+     "Local inference engine runtime (helix_backend_basalt.dll)."},
+    {"Strata", "Niko1221 and the Strata contributors", "MIT License", "https://github.com/Niko1221/Strata",
+     "Local inference engine runtime (helix_backend_strata.dll)."},
+    {"mMiniLMv2 CPU Ranker", "cross-encoder", "Apache License 2.0", "https://huggingface.co/cross-encoder/mmarco-mMiniLMv2-L12-H384-v1",
+     "Multilingual code-search reranker model; notices in licenses/cpu-ranker."},
     {"Dear ImGui", "Omar Cornut", "MIT License", "https://github.com/ocornut/imgui",
      "Includes the adapted Win32/Vulkan example."},
     {"ImGuiColorTextEdit", "BalazsJako", "MIT License", "https://github.com/BalazsJako/ImGuiColorTextEdit",

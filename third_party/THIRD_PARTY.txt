@@ -103,3 +103,13 @@ Statically links protobuf 7.37.1, abseil 20260817.0 (Apache-2.0) and utf8-range 
 Not in Git: rebuild with vcpkg (`vcpkg install sentencepiece:x64-windows-static`).
 Used by the in-process offline HU<->EN translator (runtime/opus_mt/model.cpp).
 Source code: https://github.com/google/sentencepiece
+
+Strata
+MIT License
+Copyright (c) 2026 Niko1221 and the Strata contributors
+Optional in-process inference runtime (helix_backend_strata.dll), built with local patch third_party/patches/strata-backend-dll.patch.
+Source code: https://github.com/Niko1221/Strata
+
+mMiniLMv2 CPU Ranker (cross-encoder/mmarco-mMiniLMv2-L12-H384-v1)
+Apache License 2.0 (full license text and notices in licenses/cpu-ranker).
+Source: https://huggingface.co/cross-encoder/mmarco-mMiniLMv2-L12-H384-v1

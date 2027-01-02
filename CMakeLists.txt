@@ -119,6 +119,7 @@ add_library(helix_backend_basalt_dll SHARED
 )
 set_target_properties(helix_backend_basalt_dll PROPERTIES
     OUTPUT_NAME helix_backend_basalt
+    ARCHIVE_OUTPUT_NAME helix_backend_basalt_dll_import
 )
 target_include_directories(helix_backend_basalt_dll PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include

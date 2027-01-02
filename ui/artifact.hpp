@@ -1,6 +1,7 @@
 #pragma once
 #include <texture.hpp>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 

@@ -681,6 +681,7 @@ struct Runtime {
 #endif
                     budget.build_triage = request.buildTriage;
                     budget.change_review = request.changeReview;
+                    budget.git_triage = request.gitTriage;
                     budget.max_wall_seconds = request.timeout;
 
                     AgentCallbacks cb;

@@ -28,6 +28,7 @@ struct ExecutionBudget {
     bool cpu_ranker = false;
     bool build_triage = true;
     bool change_review = true;
+    bool git_triage = true;
 };
 
 struct AgentCallbacks {

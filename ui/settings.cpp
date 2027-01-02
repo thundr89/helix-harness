@@ -127,6 +127,7 @@ void agentPage(Preferences &p) {
 #endif
     ui::Checkbox(hu ? "Fordítási hibák csoportosítása (Build triage)" : "Group compiler and build errors (Build triage)", &p.buildTriage);
     ui::Checkbox(hu ? "Szerkesztések automatikus ellenőrzése (Change review)" : "Review edits for risks (Change review)", &p.changeReview);
+    ui::Checkbox(hu ? "Nagy Git diffek és státusz összefoglalása (Git triage)" : "Summarize large Git diffs and status (Git triage)", &p.gitTriage);
     ui::Spacing();
     slider(uiText(UiKey::UiStepsPerTurn), p.steps, 1, 32);
     slider(uiText(UiKey::UiTimePerTurn), p.timeout, 30, 600, uiText(UiKey::UiDS));

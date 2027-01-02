@@ -483,7 +483,11 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                         const int limit = vr.matched_spec ? vr.matched_spec->output_token_limit : 1500;
                         const auto deadline = t0 + std::chrono::duration_cast<Clock::duration>(
                             std::chrono::duration<double>(budget.max_wall_seconds));
-                        tout = git_tools_.execute(call, vr.parsed_args, limit, &cancel_requested_, deadline);
+                        tout = git_tools_.execute(call, vr.parsed_args, limit, &cancel_requested_, deadline,
+                                                  GitBackend::Auto, budget.git_triage);
+                        if (tout.ok && !tout.review_status.empty() && cb.on_subagent) {
+                            cb.on_subagent("Git triage", tout.review_status);
+                        }
                         ++result.tool_calls_executed;
                     } else if (call.name == "git_change") {
                         const int limit = vr.matched_spec ? vr.matched_spec->output_token_limit : 400;

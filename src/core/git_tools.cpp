@@ -13,6 +13,7 @@
 // compared on a fixture (see tests/git_inspect_test.cpp).
 
 #include "helix/git_tools.hpp"
+#include "helix/git_triage.hpp"
 
 #include "helix/guardrails.hpp"
 
@@ -1424,7 +1425,8 @@ ToolOutput GitTools::inspect(const std::string& operation, const std::string& pa
 
 ToolOutput GitTools::execute(const ParsedToolCall& call, const JsonValue& parsed_args,
                              int output_token_limit, const std::atomic<bool>* cancel,
-                             Clock::time_point deadline, GitBackend backend) const {
+                             Clock::time_point deadline, GitBackend backend,
+                             bool enable_triage) const {
     static const std::vector<std::string> kOps = {"status", "diff",  "staged_diff",
                                                   "log",    "show",  "blame",
                                                   "branches"};
@@ -1474,7 +1476,17 @@ ToolOutput GitTools::execute(const ParsedToolCall& call, const JsonValue& parsed
 
     ToolOutput raw = inspect(op->s, path, rev, limit, start_line, backend, cancel, deadline);
     if (!raw.ok) return raw;
-    return apply_budget(raw.content, call.call_id, output_token_limit, workspace_root_, log_dir_);
+    std::string status;
+    std::string content = raw.content;
+    if (enable_triage) {
+        if (const auto triage = summarize_git_output(op->s, raw.content); !triage.summary.empty()) {
+            content = triage.summary + "\n" + raw.content;
+            status = triage.status;
+        }
+    }
+    ToolOutput out = apply_budget(content, call.call_id, output_token_limit, workspace_root_, log_dir_);
+    out.review_status = std::move(status);
+    return out;
 }
 
 // ---------------------------------------------------------------------------

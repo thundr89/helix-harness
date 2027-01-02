@@ -29,7 +29,8 @@ public:
                        const std::atomic<bool>* cancel = nullptr,
                        std::chrono::steady_clock::time_point deadline =
                            std::chrono::steady_clock::time_point::max(),
-                       GitBackend backend = GitBackend::Auto) const;
+                       GitBackend backend = GitBackend::Auto,
+                       bool enable_triage = true) const;
 
     /// Direct operation entry point shared by execute() and the tests.
     /// `path` is workspace-relative (UTF-8, '/'), `rev` defaults to HEAD

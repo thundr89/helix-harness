@@ -48,6 +48,7 @@ struct Preferences {
     bool cpuRanker = false;
     bool buildTriage = true;
     bool changeReview = true;
+    bool gitTriage = true;
     local::TranslationPack activeTranslation = local::TranslationPack::Hungarian;
     bool translatePreviews = true; // LANG-01: persistent switch for all HU<->EN previews
     int fontSize = 18, tabSize = 4;
@@ -137,6 +138,7 @@ struct Preferences {
         out << "cpu-ranker " << cpuRanker << '\n';
         out << "build-triage " << buildTriage << '\n';
         out << "change-review " << changeReview << '\n';
+        out << "git-triage " << gitTriage << '\n';
         out << "mcp " << mcp.client << ' ' << std::quoted(mcp.model) << ' ' << std::quoted(mcp.workspace)
             << ' ' << std::quoted(mcp.cli) << ' ' << std::quoted(mcp.python) << '\n';
         for (const auto &[id, m] : models) {
@@ -166,6 +168,7 @@ struct Preferences {
         p.cpuRanker = false;
         p.buildTriage = true;
         p.changeReview = true;
+        p.gitTriage = true;
         if (!(ui >> version >> p.sidebar >> p.sideChat >> p.showMetrics >> p.agentMode >> p.whitespace >>
               p.syntax >> p.fontSize >> p.tabSize >> p.steps >> p.timeout >> p.agentTokens >> p.chatTokens >>
               p.temperature >> p.profile >> id) ||
@@ -208,6 +211,10 @@ struct Preferences {
             }
             if (row.starts_with("change-review ")) {
                 p.changeReview = row == "change-review 1";
+                continue;
+            }
+            if (row.starts_with("git-triage ")) {
+                p.gitTriage = row == "git-triage 1";
                 continue;
             }
             if (row.starts_with("mcp ")) {

@@ -31,6 +31,7 @@ add_library(helix_core STATIC
     src/core/loop_guard.cpp
     src/core/build_triage.cpp
     src/core/change_review.cpp
+    src/core/git_triage.cpp
     src/core/shell_tools.cpp
     src/core/trace_logger.cpp
     src/core/connectors.cpp
@@ -101,6 +102,12 @@ add_executable(helix_change_review_test EXCLUDE_FROM_ALL tests/change_review_tes
 target_link_libraries(helix_change_review_test PRIVATE helix_core)
 if(MSVC)
     target_compile_options(helix_change_review_test PRIVATE /utf-8 /W4)
+endif()
+
+add_executable(helix_git_triage_test EXCLUDE_FROM_ALL tests/git_triage_test.cpp)
+target_link_libraries(helix_git_triage_test PRIVATE helix_core)
+if(MSVC)
+    target_compile_options(helix_git_triage_test PRIVATE /utf-8 /W4)
 endif()
 
 # Qwen4 standalone serving returns before the CLI's raw allocation cleanup.

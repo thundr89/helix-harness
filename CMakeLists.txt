@@ -111,19 +111,40 @@ foreach(loader IN ITEMS weights sessions token_path vision)
         "/FI${CMAKE_CURRENT_SOURCE_DIR}/src/backend/qwen4_allocations.hpp")
 endforeach()
 
-# ---- helix_backend_basalt (in-process Basalt ModelAdapter/ModelSession) --
-add_library(helix_backend_basalt STATIC
+# ---- helix_backend_basalt_dll (in-process Basalt CUDA runtime DLL) ------
+add_library(helix_backend_basalt_dll SHARED
+    src/backend/basalt_dll_entry.cpp
     src/backend/basalt_local_backend.cpp
     src/backend/qwen4_native.cpp
+)
+set_target_properties(helix_backend_basalt_dll PROPERTIES
+    OUTPUT_NAME helix_backend_basalt
+)
+target_include_directories(helix_backend_basalt_dll PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_compile_definitions(helix_backend_basalt_dll PRIVATE HELIX_BASALT_DLL_EXPORT)
+target_link_libraries(model_qwen4exp PRIVATE CUDA::cuda_driver)
+
+# ---- helix_backend_basalt (thin host-side proxy, no CUDA dependency) ----
+add_library(helix_backend_basalt STATIC
+    src/backend/basalt_dll_proxy.cpp
 )
 target_include_directories(helix_backend_basalt PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
-target_link_libraries(model_qwen4exp PRIVATE CUDA::cuda_driver)
 target_link_libraries(helix_backend_basalt
     PUBLIC
         helix_core
+)
+
+include(third_party/http.cmake)
+target_link_libraries(helix_core PRIVATE nlohmann_json::nlohmann_json)
+target_link_libraries(helix_backend_basalt PRIVATE nlohmann_json::nlohmann_json)
+target_link_libraries(helix_backend_basalt_dll
     PRIVATE
+        helix_core
+        nlohmann_json::nlohmann_json
         models
         tokenizer
         grammar
@@ -132,9 +153,6 @@ target_link_libraries(helix_backend_basalt
         CUDA::cuda_driver
         CUDA::cudart_static
 )
-
-include(third_party/http.cmake)
-target_link_libraries(helix_core PRIVATE nlohmann_json::nlohmann_json)
 add_library(helix_backend_privacy STATIC src/backend/cloud_privacy.cpp)
 target_include_directories(helix_backend_privacy PUBLIC include)
 target_link_libraries(helix_backend_privacy PRIVATE nlohmann_json::nlohmann_json)
@@ -144,22 +162,44 @@ target_link_libraries(helix_backend_cloud PRIVATE helix_backend_privacy CURL::li
 
 if(MSVC)
     target_compile_options(helix_backend_basalt PRIVATE /W4 /utf-8 /Zc:__cplusplus)
+    target_compile_options(helix_backend_basalt_dll PRIVATE /W4 /utf-8 /Zc:__cplusplus)
 endif()
+
+function(helix_attach_basalt_backend target)
+    set(stage helix_basalt_stage)
+    if(NOT CMAKE_CURRENT_BINARY_DIR STREQUAL CMAKE_BINARY_DIR)
+        set(stage helix_basalt_stage_ui)
+    endif()
+    if(NOT TARGET ${stage})
+        add_custom_target(${stage}
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:${target}>"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:helix_backend_basalt_dll>" "$<TARGET_FILE_DIR:${target}>/"
+            VERBATIM)
+        add_dependencies(${stage} helix_backend_basalt_dll)
+    endif()
+    add_dependencies(${target} ${stage})
+endfunction()
 
 # ---- Strata in-process backend (helix_backend_strata.dll) -----------------
 # Opt-in: third_party/strata.cmake only produces the helix_strata_native
 # target when a Strata checkout (third_party/strata-source or the
 # HELIX_STRATA_SOURCE fallback) is present and the backend patch applies.
-# When it is, the adapter joins the basalt static library and the PUBLIC
-# define reaches every target that links basalt - Helix.exe, the CLIs and
-# the tests - through the plain declaration in helix/strata_local_backend.hpp.
+# When it is, the adapter joins the thin host proxy library and the PUBLIC
+# define reaches every target that links helix_backend_basalt - Helix.exe,
+# the CLIs and the tests - through helix/strata_local_backend.hpp.
 include(third_party/strata.cmake)
 if(TARGET helix_strata_native)
     target_sources(helix_backend_basalt PRIVATE src/backend/strata_local_backend.cpp)
-    # The adapter parses GGUF metadata and run-config JSON.  The json include
-    # path stays private: no public header of this library exposes json types.
-    target_link_libraries(helix_backend_basalt PRIVATE nlohmann_json::nlohmann_json)
+    # The adapter parses GGUF metadata and run-config JSON using pure-C++ Basalt
+    # helpers (tokenizer + core); no CUDA libraries are pulled into the host.
+    target_link_libraries(helix_backend_basalt PRIVATE nlohmann_json::nlohmann_json tokenizer core)
     target_compile_definitions(helix_backend_basalt PUBLIC HELIX_NATIVE_STRATA)
+endif()
+
+add_executable(helix_basalt_proxy_test EXCLUDE_FROM_ALL tests/basalt_dll_proxy_test.cpp)
+target_link_libraries(helix_basalt_proxy_test PRIVATE helix_backend_basalt)
+if(MSVC)
+    target_compile_options(helix_basalt_proxy_test PRIVATE /utf-8 /W4)
 endif()
 
 # ---- helix_0b_cli (Phase 0B acceptance & interactive test CLI) --------
@@ -220,6 +260,10 @@ helix_attach_qwen4(helix_qwen4_test)
 helix_attach_qwen4(helix_agent_cli)
 helix_attach_qwen4(helix_0b_cli)
 helix_attach_qwen4(helix_0c_cli)
+helix_attach_basalt_backend(helix_qwen4_test)
+helix_attach_basalt_backend(helix_agent_cli)
+helix_attach_basalt_backend(helix_0b_cli)
+helix_attach_basalt_backend(helix_0c_cli)
 # The in-process Strata backend ships as helix_backend_strata.dll beside the
 # executable (plus cudart, which the DLL links): same targets as the Basalt
 # runtime, so every binary that can reach make_strata_backend() carries it.

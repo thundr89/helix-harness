@@ -418,7 +418,7 @@ struct Runtime {
     fs::path workspace;
     string activeProfile = "HELIX-Engine";
 
-    // Live Basalt monitor telemetry & history
+    // Live backend monitor telemetry & history
     struct RequestRecord {
         string timeStr;
         string mode;
@@ -480,7 +480,17 @@ struct Runtime {
         rec.tps = m.tokens_per_sec.value_or(0.0);
         rec.ttftMs = m.ttft_first_visible_ms.value_or(m.ttft_first_generated_ms.value_or(0.0));
         rec.totalMs = m.total_ms.value_or(0.0);
+        if (m.prefill_tokens_per_sec) {
+            pushLog("Strata " + mode + " | prompt " + to_string(rec.promptTok) +
+                    " | cached " + to_string(rec.cachedTok) + " | output " + to_string(rec.genTok) +
+                    " | prefill " + to_string(int(*m.prefill_tokens_per_sec)) +
+                    " tok/s | decode " + to_string(rec.tps) + " tok/s");
+        }
         lock_guard lk(monitorMu);
+        if (m.prefill_tokens_per_sec.value_or(0) > 0) {
+            prefillHist.push_back(float(*m.prefill_tokens_per_sec));
+            if (prefillHist.size() > 60) prefillHist.pop_front();
+        }
         recentRequests.push_front(rec);
         while (recentRequests.size() > 32)
             recentRequests.pop_back();
@@ -599,6 +609,8 @@ struct Runtime {
         {
             lock_guard lk(monitorMu);
             telemetry = EngineTelemetry{};
+            decodeHist.clear();
+            prefillHist.clear();
         }
         pushLog("Model unloaded.");
     }
@@ -623,7 +635,6 @@ struct Runtime {
             vision = engine->get_capabilities().supports_vision;
             loaded = true;
             pushLog(vision ? "Input: text and images." : "Input: text only.");
-            pollTelemetry(true);
             pushLog("Model ready (ctx=" + to_string(engine->get_context_capacity()) + ")");
         } else if (!agent || workspace != ws) {
             workspace = ws;
@@ -642,8 +653,6 @@ struct Runtime {
         filesChanged = false;
         pending.clear();
         detail = {};
-        detail.requested=thinking;
-        detail.start=GetTickCount64();
         outcome.clear();
         error.clear();
         metrics = {};
@@ -651,6 +660,11 @@ struct Runtime {
         worker = thread([this, previous = move(previous), userPrompt, ws, profileName, thinking, userImages = move(userImages)]() mutable {
             try {
                 ensureLoaded(ws, profileName);
+                {
+                    lock_guard lock(gate);
+                    detail.start = GetTickCount64();
+                    detail.requested = thinking && !stop;
+                }
                 if (!stop) {
                     if (!userImages.empty() && !vision) throw runtime_error(noVision);
                     if (!previous.empty()) agent->restore_chat(previous);
@@ -760,8 +774,6 @@ struct Runtime {
         filesChanged = false;
         pending.clear();
         detail = {};
-        detail.requested=thinking;
-        detail.start=GetTickCount64();
         outcome.clear();
         error.clear();
         metrics = {};
@@ -769,6 +781,11 @@ struct Runtime {
         worker = thread([this, input = move(input), ws, profileName, thinking]() mutable {
             try {
                 ensureLoaded(ws, profileName);
+                {
+                    lock_guard lock(gate);
+                    detail.start = GetTickCount64();
+                    detail.requested = thinking && !stop;
+                }
                 if (!stop) {
                     if (!vision && !input.empty()) {
                         if (!input.back().images.empty()) throw runtime_error(noVision);
@@ -808,19 +825,24 @@ struct Runtime {
                             return !stop;
                     };
                     recordInput(input,{},p);
-                    auto r = engine->generate_stream(id, input, {}, p, stream, &metrics);
+                    RequestMetrics result{};
+                    auto r = engine->generate_stream(id, input, {}, p, stream, &result);
                     if (r.ok && !stop && !visible && p.enable_thinking && error.empty() &&
-                        (finish == "thinking_cap" || (finish == "length" && metrics.reasoning_tokens))) {
+                        (finish == "thinking_cap" || (finish == "length" && result.reasoning_tokens))) {
                         pushLog("Thinking limit reached. Retrying without thinking.");
                         p.enable_thinking = false;
                         recording.event("attempt","","retry");
                         recordInput(input,{},p);
-                        r = engine->generate_stream(id, input, {}, p, stream, &metrics);
+                        if (result.generated_tokens) recordRequest("chat retry", result);
+                        result = {};
+                        r = engine->generate_stream(id, input, {}, p, stream, &result);
                     }
                     if (!r.ok)
                         error = r.error;
                     else
-                        recordRequest("chat", metrics);
+                        recordRequest("chat", result);
+                    lock_guard lock(gate);
+                    metrics = result;
                 }
             } catch (const exception &e) {
                 error = e.what();
@@ -838,13 +860,13 @@ struct Runtime {
             worker.join();
         {
             lock_guard lock(gate);
-            if (!detail.elapsed && (end || !pending.empty() || !detail.tools.empty()))
-                detail.elapsed=GetTickCount64()-detail.start;
+            if (detail.start && !detail.elapsed && (end || !pending.empty() || !detail.tools.empty()))
+                detail.elapsed=max<ULONGLONG>(1, GetTickCount64()-detail.start);
             auto &details=row.details;
             if(details.size()>=16 && !details.contains(row.messages.size()-1))details.erase(details.begin());
             auto &visible=details[row.messages.size()-1];
             if (visible.reasoning.size()!=detail.reasoning.size() || visible.tools.size()!=detail.tools.size() ||
-                visible.requested!=detail.requested || visible.elapsed!=detail.elapsed) visible=detail;
+                visible.start!=detail.start || visible.requested!=detail.requested || visible.elapsed!=detail.elapsed) visible=detail;
             output += pending;
             pending.clear();
         }

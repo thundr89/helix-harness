@@ -110,6 +110,8 @@ struct RequestMetrics {
     std::optional<double> total_ms;
     std::optional<double> tokens_per_sec;
 
+    std::optional<double> prefill_tokens_per_sec;
+
     // Cancel timing (only populated when cancelled)
     std::optional<double> cancel_to_last_token_ms;
     std::optional<double> cancel_to_done_ms;
@@ -148,6 +150,8 @@ struct EngineTelemetry {
     double live_decode_tps = 0.0;
     double live_prefill_tps = 0.0;
     int64_t map_total_bytes = 0;
+    // Optional aggregate cache capacity for engines without a per-weight placement map.
+    int64_t expert_slots = 0, expert_count = 0, expert_cache_mib = 0;
     bool map_is_experts = false;
     std::vector<uint8_t> map_homes;  // 0=GPU/VRAM, 1=Peer, 2=RAM, 3=File
 };

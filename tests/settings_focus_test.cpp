@@ -112,6 +112,19 @@ int main(int argc, char **argv) {
         auto &row=app.chats[app.chat];
         row.messages.push_back({Role::Assistant,{}});
         app.llm.busy=true;
+        app.llm.poll(row);
+        check(!row.details.at(row.messages.size()-1).requested && !row.details.at(row.messages.size()-1).start,
+              "no thinking clock during model loading");
+        helix::RequestMetrics completed{};
+        completed.prompt_tokens = 20;
+        completed.generated_tokens = 5;
+        completed.prefill_tokens_per_sec = 125.0;
+        completed.tokens_per_sec = 25.0;
+        app.llm.recordRequest("chat", completed);
+        check(!app.llm.prefillHist.empty() && app.llm.prefillHist.back() == 125.f &&
+              app.llm.decodeHist.back() == 25.f && app.llm.recentRequests.front().promptTok == 20,
+              "completed Strata request populates monitor");
+        app.llm.detail.start=GetTickCount64();
         app.llm.detail.requested=true;
         app.llm.detail.append("Published test reasoning");
         app.llm.detail.event("> test","{}");

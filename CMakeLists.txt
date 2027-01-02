@@ -191,6 +191,7 @@ endfunction()
 include(third_party/strata.cmake)
 if(TARGET helix_strata_native)
     target_sources(helix_backend_basalt PRIVATE src/backend/strata_local_backend.cpp)
+    target_include_directories(helix_backend_basalt PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
     # The adapter parses GGUF metadata and run-config JSON using pure-C++ Basalt
     # helpers (tokenizer + core); no CUDA libraries are pulled into the host.
     target_link_libraries(helix_backend_basalt PRIVATE nlohmann_json::nlohmann_json tokenizer core)

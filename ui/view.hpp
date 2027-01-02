@@ -1976,7 +1976,8 @@ struct View : State, TranslationState {
             if (t.drafts_offered > 0) {
                 char subBuf[64];
                 const int accPct = int(100.0 * double(t.drafts_accepted) / double(t.drafts_offered));
-                std::snprintf(subBuf, sizeof(subBuf), "acc %d%%  dl %.1f", accPct, t.avg_draft_len);
+                if (t.avg_draft_len > 0) std::snprintf(subBuf, sizeof(subBuf), "acc %d%%  dl %.1f", accPct, t.avg_draft_len);
+                else std::snprintf(subBuf, sizeof(subBuf), "acc %d%%", accPct);
                 text(cx + colW - width(caption, subBuf) - 10, hy + 6, subBuf, muted, caption);
             }
             drawSparkline(dl, cx + 10, hy + 46, colW - 20, heroH - 54, decH, accent, decFill, line);
@@ -2009,21 +2010,31 @@ struct View : State, TranslationState {
             text(cx + 10, hy + 6, t.map_is_experts ? uiText(UiKey::UiEXPERTS) : uiText(UiKey::UiWEIGHTS), muted, caption);
             const string totalStr = t.loaded ? fmtBytesGib(t.map_total_bytes) : uiText(UiKey::UiNotLoaded);
             text(cx + 10, hy + 23, totalStr, ink, bold, colW - 140);
-            // Legend (top-right)
-            float lx = cx + colW - 10;
-            auto drawLeg = [&](const char *lbl, C col) {
-                const float tw = width(caption, lbl);
-                lx -= tw;
-                text(lx, hy + 6, lbl, muted, caption);
-                lx -= 12;
-                dl->AddCircleFilled({lx + 4, hy + 14}, 3.5f, col);
-                lx -= 8;
-            };
-            drawLeg(uiText(UiKey::UiFile), fileCol);
-            drawLeg("RAM", ramCol);
-            drawLeg("VRAM", vramCol);
-            drawWeightMap(dl, cx + 10, hy + 46, colW - 20, heroH - 54,
-                          t.map_homes, vramCol, peerCol, ramCol, fileCol, hover);
+            if (t.expert_count > 0) {
+                // Capacity, not a per-expert residency map.
+                const float fill = clamp(float(t.expert_slots) / float(t.expert_count), 0.f, 1.f);
+                const string cache = string(uiText(UiKey::UiEXPERTS)) + "  " + to_string(t.expert_slots) +
+                    " / " + to_string(t.expert_count) + "   ·   VRAM cache " + to_string(t.expert_cache_mib) + " MiB";
+                text(cx + 10, hy + 47, cache, muted, caption, colW - 20);
+                rect(cx + 10, hy + heroH - 17, colW - 20, 7, hover, 3);
+                if (fill > 0) rect(cx + 10, hy + heroH - 17, (colW - 20) * fill, 7, vramCol, 3);
+            } else {
+                // Legend (top-right)
+                float lx = cx + colW - 10;
+                auto drawLeg = [&](const char *lbl, C col) {
+                    const float tw = width(caption, lbl);
+                    lx -= tw;
+                    text(lx, hy + 6, lbl, muted, caption);
+                    lx -= 12;
+                    dl->AddCircleFilled({lx + 4, hy + 14}, 3.5f, col);
+                    lx -= 8;
+                };
+                drawLeg(uiText(UiKey::UiFile), fileCol);
+                drawLeg("RAM", ramCol);
+                drawLeg("VRAM", vramCol);
+                drawWeightMap(dl, cx + 10, hy + 46, colW - 20, heroH - 54,
+                              t.map_homes, vramCol, peerCol, ramCol, fileCol, hover);
+            }
         }
 
         // --- Detail Tabs Bar ---
@@ -2083,7 +2094,10 @@ struct View : State, TranslationState {
                              lm.total_ms.value_or(0.0));
             if (t.drafts_offered > 0) {
                 const double acc = 100.0 * double(t.drafts_accepted) / double(t.drafts_offered);
-                ui::TextDisabled(uiText(UiKey::UiSpeculativeDrafter1fAcceptedLld),
+                if (t.avg_draft_len <= 0)
+                    ui::TextDisabled("Spec: %.1f%% (%lld / %lld)  |  max %d", acc,
+                                     (long long)t.drafts_accepted, (long long)t.drafts_offered, t.spec_window);
+                else ui::TextDisabled(uiText(UiKey::UiSpeculativeDrafter1fAcceptedLld),
                                  acc, (long long)t.drafts_accepted, (long long)t.drafts_offered, t.avg_draft_len, t.spec_window);
             } else {
                 ui::TextDisabled(uiText(UiKey::UiSpeculativeDrafterWindowCapD), t.spec_window);
@@ -2091,7 +2105,7 @@ struct View : State, TranslationState {
         } else if (monitorTab == 1) {
             // Hardware: GPU, VRAM bar, KV pool
             if (t.loaded) ui::Text(uiText(UiKey::UiModelInputS), llm.vision ? uiText(UiKey::UiTextAndImages) : uiText(UiKey::UiTextOnly));
-            ui::Text("GPU: %s", t.gpu_name.empty() ? uiText(UiKey::UiNotLoadedIdle) : t.gpu_name.c_str());
+            ui::Text("GPU: %s", t.gpu_name.empty() ? (t.loaded ? "N/A" : uiText(UiKey::UiNotLoadedIdle)) : t.gpu_name.c_str());
             if (t.loaded) {
                 auto reading = [](optional<unsigned> n, const char* unit) {
                     return n ? to_string(*n) + unit : string("N/A");
@@ -2103,7 +2117,10 @@ struct View : State, TranslationState {
             }
             if (t.vram_total_mib > 0) {
                 const float frac = clamp(float(t.vram_used_mib) / float(t.vram_total_mib), 0.f, 1.f);
-                ui::Text(uiText(UiKey::UiVRAMLldLldMiBUsed),
+                if (t.kv_vram_mib < 0)
+                    ui::Text("VRAM: %lld / %lld MiB  |  KV: %s", (long long)t.vram_used_mib,
+                             (long long)t.vram_total_mib, t.kv_format.c_str());
+                else ui::Text(uiText(UiKey::UiVRAMLldLldMiBUsed),
                          (long long)t.vram_used_mib, (long long)t.vram_total_mib,
                          (long long)t.vram_free_mib, (long long)t.kv_vram_mib);
                 const ImVec2 bp = ui::GetCursorScreenPos();

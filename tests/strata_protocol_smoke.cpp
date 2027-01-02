@@ -88,6 +88,13 @@ bool run_generation(helix::ILlmBackend& backend, helix::RequestId id, const std:
          + (metrics.ttft_first_visible_ms ? " ttft_vis_ms=" + std::to_string(*metrics.ttft_first_visible_ms) : "")
          + (metrics.total_ms ? " total_ms=" + std::to_string(*metrics.total_ms) : "")
          + (metrics.tokens_per_sec ? " tps=" + std::to_string(*metrics.tokens_per_sec) : ""));
+    const auto t = backend.get_telemetry();
+    if (!t || !t->loaded || t->is_decoding || t->is_prefilling || t->map_total_bytes <= 0) return false;
+    note("monitor GPU=" + t->gpu_name + " VRAM=" + std::to_string(t->vram_total_mib)
+         + " weights=" + std::to_string(t->map_total_bytes) + " experts=" + std::to_string(t->expert_slots)
+         + "/" + std::to_string(t->expert_count) + " prefill=" + std::to_string(t->live_prefill_tps)
+         + " decode=" + std::to_string(t->live_decode_tps));
+    if (id == 1 && (t->live_prefill_tps <= 0 || t->live_decode_tps <= 0 || t->expert_count <= 0)) return false;
     note("smoke: gen " + std::to_string(id) + " done");
     return expect_cancel ? saw_cancel : finished && !saw_cancel && !content.empty();
 }

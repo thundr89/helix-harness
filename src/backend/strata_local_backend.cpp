@@ -25,6 +25,7 @@
 #include <basalt/program/tokenizer.hpp>
 #include <nlohmann/json.hpp>
 #include <windows.h>
+#include <nvml.h>
 
 #include <algorithm>
 #include <atomic>
@@ -322,6 +323,52 @@ ModelFiles model_files(fs::path selection) {
     return files;
 }
 
+// The serve protocol does not identify a PCI device. Avoid attributing a
+// different card's measurements to Strata on multi-GPU systems.
+class StrataGpu {
+    HMODULE lib = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    nvmlDevice_t device{};
+    bool initialized = false;
+    template<class Fn, class... Args>
+    bool call(const char* name, Args... args) const {
+        auto fn = lib ? reinterpret_cast<Fn>(GetProcAddress(lib, name)) : nullptr;
+        return fn && fn(args...) == NVML_SUCCESS;
+    }
+public:
+    StrataGpu() {
+        unsigned count = 0;
+        initialized = call<decltype(&nvmlInit_v2)>("nvmlInit_v2");
+        if (initialized && call<decltype(&nvmlDeviceGetCount_v2)>("nvmlDeviceGetCount_v2", &count) && count == 1)
+            call<decltype(&nvmlDeviceGetHandleByIndex_v2)>("nvmlDeviceGetHandleByIndex_v2", 0u, &device);
+    }
+    ~StrataGpu() {
+        if (initialized) call<decltype(&nvmlShutdown)>("nvmlShutdown");
+        if (lib) FreeLibrary(lib);
+    }
+    void sample(EngineTelemetry& t) const {
+        if (!device) return;
+        char name[128]{};
+        if (call<decltype(&nvmlDeviceGetName)>("nvmlDeviceGetName", device, name, unsigned(sizeof name)))
+            t.gpu_name = name;
+        nvmlMemory_t mem{};
+        if (call<decltype(&nvmlDeviceGetMemoryInfo)>("nvmlDeviceGetMemoryInfo", device, &mem)) {
+            t.vram_total_mib = mem.total >> 20;
+            t.vram_free_mib = mem.free >> 20;
+            t.vram_used_mib = mem.used >> 20;
+        }
+        nvmlUtilization_t util{};
+        unsigned value = 0;
+        if (call<decltype(&nvmlDeviceGetUtilizationRates)>("nvmlDeviceGetUtilizationRates", device, &util))
+            t.utilization_pct = util.gpu;
+        if (call<decltype(&nvmlDeviceGetPowerUsage)>("nvmlDeviceGetPowerUsage", device, &value))
+            t.power_mw = value;
+        if (call<decltype(&nvmlDeviceGetTemperature)>("nvmlDeviceGetTemperature", device, NVML_TEMPERATURE_GPU, &value))
+            t.temperature_c = value;
+        if (call<decltype(&nvmlDeviceGetClockInfo)>("nvmlDeviceGetClockInfo", device, NVML_CLOCK_SM, &value))
+            t.sm_mhz = value;
+    }
+};
+
 class StrataBackend final : public ILlmBackend {
     mutable std::mutex gate_;
     mutable std::mutex metrics_gate_;
@@ -333,6 +380,8 @@ class StrataBackend final : public ILlmBackend {
     std::atomic<int> phase_{0};
     std::optional<RequestMetrics> last_;
     EngineTelemetry telemetry_;
+    int64_t weight_bytes_ = 0;
+    StrataGpu gpu_;
 
     // Launch the engine in this process and wait for its READY line.  The
     // process-wide guards come first: a fatal stop is terminal, and two engine
@@ -363,6 +412,8 @@ class StrataBackend final : public ILlmBackend {
                     std::lock_guard metrics_lock(metrics_gate_);
                     telemetry_ = std::move(info);
                     telemetry_.loaded = true;
+                    telemetry_.map_total_bytes = weight_bytes_;
+                    telemetry_.kv_vram_mib = -1;
                     telemetry_.arch = "Strata Qwen4";
                     telemetry_.context_capacity = context;
                     return;
@@ -370,7 +421,13 @@ class StrataBackend final : public ILlmBackend {
                 if (line->starts_with("INFO logit_bias=")) {
                     std::istringstream parser(line->substr(5));
                     for (std::string field; parser >> field;) {
-                        if (field.starts_with("kv=")) info.kv_format = field.substr(3);
+                        auto read = [&](auto& value) {
+                            std::from_chars(field.data() + field.find('=') + 1, field.data() + field.size(), value);
+                        };
+                        if (field.starts_with("expert_slots=")) read(info.expert_slots);
+                        else if (field.starts_with("experts=")) read(info.expert_count);
+                        else if (field.starts_with("expert_cache_mib=")) read(info.expert_cache_mib);
+                        else if (field.starts_with("kv=")) info.kv_format = field.substr(3);
                         else if (field.starts_with("vram_free_mib="))
                             std::from_chars(field.data() + 14, field.data() + field.size(), info.vram_free_mib);
                         else if (field.starts_with("spec="))
@@ -399,6 +456,15 @@ public:
         }
         try {
             const auto files = model_files(fs::absolute(utf8_path(cfg.model_path)));
+            weight_bytes_ = fs::file_size(files.model) + fs::file_size(files.ple);
+            const auto path = files.model.u8string();
+            const basalt::GgufFile gguf(std::string(path.begin(), path.end()));
+            if (const auto* experts = gguf.get("qwen4exp.strata_experts");
+                experts && experts->type == basalt::MetaType::STRING && !experts->s.empty()) {
+                std::error_code ec;
+                const auto bytes = fs::file_size(files.model.parent_path() / utf8_path(experts->s), ec);
+                if (!ec) weight_bytes_ += bytes;
+            }
             const auto tokens = files.pack / "tokenizer";
             const auto metadata = nlohmann::json::parse(read_metadata(tokens / "tokenizer.json"));
             const auto ignore_merges = metadata.value("ignore_merges", true);
@@ -486,6 +552,12 @@ public:
         m.request_id = id;
         m.prompt_tokens = int64_t(ids.size());
         bool stop_sent = false, callback_stopped = false;
+        {
+            std::lock_guard metrics_lock(metrics_gate_);
+            telemetry_.live_prefill_tps = telemetry_.live_decode_tps = 0;
+            telemetry_.drafts_offered = telemetry_.drafts_accepted = 0;
+            telemetry_.context_used = m.prompt_tokens;
+        }
         phase_ = 1;
         struct ResetPhase { std::atomic<int>& phase; ~ResetPhase() { phase = 0; } } reset{phase_};
         try {
@@ -534,6 +606,13 @@ public:
                         throw std::runtime_error("Invalid token from the Strata engine.");
                     ++m.generated_tokens;
                     if (!m.ttft_first_generated_ms) m.ttft_first_generated_ms = elapsed();
+                    {
+                        const double ms = elapsed() - *m.ttft_first_generated_ms;
+                        std::lock_guard metrics_lock(metrics_gate_);
+                        telemetry_.context_used = m.prompt_tokens + m.generated_tokens;
+                        if (ms > 0 && m.generated_tokens > 1)
+                            telemetry_.live_decode_tps = (m.generated_tokens - 1) * 1000.0 / ms;
+                    }
                     const auto& piece = tokenizer_.token_bytes(token);
                     if (piece != "<|im_end|>" && piece != "<|endoftext|>") {
                         dialect.feed(piece, events);
@@ -559,8 +638,14 @@ public:
                     if (decode_ms > 0) m.tokens_per_sec = m.generated_tokens * 1000.0 / decode_ms;
                     {
                         std::lock_guard metrics_lock(metrics_gate_);
-                        last_ = m;
                         telemetry_.context_used = m.prompt_tokens + m.generated_tokens;
+                        int64_t hits, lookups, ram, disk, read;
+                        double mb;
+                        const auto fresh = parser >> hits >> lookups >> ram >> disk >> mb >> read
+                            ? read : m.prompt_tokens - m.reused_prompt_tokens;
+                        telemetry_.live_prefill_tps = prompt_ms > 0 && fresh > 0 ? fresh * 1000.0 / prompt_ms : 0;
+                        m.prefill_tokens_per_sec = telemetry_.live_prefill_tps;
+                        last_ = m;
                         telemetry_.drafts_offered = offered;
                         telemetry_.drafts_accepted = accepted;
                         telemetry_.live_decode_tps = m.tokens_per_sec.value_or(0.0);
@@ -584,15 +669,17 @@ public:
     }
     void cancel(RequestId id) override { cancelled_ = id; }
     std::optional<RequestMetrics> last_metrics() const override {
-        std::lock_guard lock(metrics_gate_);
+        std::lock_guard metrics_lock(metrics_gate_);
         return last_;
     }
     std::optional<EngineTelemetry> get_telemetry() const override {
-        std::lock_guard lock(metrics_gate_);
+        std::unique_lock lock(metrics_gate_);
         auto current = telemetry_;
         if (g_engine_lost.load()) current.loaded = false;
         current.is_prefilling = phase_ == 1;
         current.is_decoding = phase_ == 2;
+        lock.unlock();
+        if (current.loaded) gpu_.sample(current);
         return current;
     }
 };

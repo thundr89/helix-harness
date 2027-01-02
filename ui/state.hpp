@@ -594,6 +594,9 @@ struct Runtime {
             pushLog("Loading model: " + shortName(fromUtf(request.model().model)) + " (" + backend.name + ")");
             engine = backend.create(request.model());
             ModelConfig cfg = backend.configuration(request.model());
+#ifdef HELIX_CPU_RANKER
+            cfg.reserve_cpu_ranker_ram = request.cpuRanker;
+#endif
             auto r = engine->load_model(cfg);
             if (!r.ok) {
                 pushLog("Load failed: " + r.error);
@@ -644,6 +647,9 @@ struct Runtime {
 
                     ExecutionBudget budget;
                     budget.max_steps = request.steps;
+#ifdef HELIX_CPU_RANKER
+                    budget.cpu_ranker = request.cpuRanker;
+#endif
                     budget.max_wall_seconds = request.timeout;
 
                     AgentCallbacks cb;
@@ -658,6 +664,11 @@ struct Runtime {
                     cb.on_content_delta = [this](const string &s) {
                         lock_guard lock(gate);
                         pending += s;
+                    };
+                    cb.on_ranking = [this](const string& status) {
+                        pushLog("CPU ranker: " + status);
+                        lock_guard lock(gate);
+                        detail.event("CPU ranker", status);
                     };
                     cb.on_tool_call = [this](const ParsedToolCall &tc) {
                         recording.event("tool_call",tc.arguments_json,"requested",tc.name,tc.call_id);

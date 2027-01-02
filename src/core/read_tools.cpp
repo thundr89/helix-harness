@@ -261,7 +261,7 @@ ToolOutput ReadTools::run_read_lines(const std::filesystem::path& file_path,
 ToolOutput ReadTools::run_search_code(const std::filesystem::path& search_root,
                                       const JsonValue& args,
                                       const std::string& call_id,
-                                      int token_limit) const {
+                                      int token_limit, const SearchRanker& rank) const {
     const JsonValue* qv = args.get("query");
     if (!qv || !qv->is_string() || qv->s.empty()) {
         return {false, "error: empty query", false, {}};
@@ -278,6 +278,7 @@ ToolOutput ReadTools::run_search_code(const std::filesystem::path& search_root,
 
     std::ostringstream oss;
     int found = 0;
+    std::vector<std::string> hits;
 
     auto scan_file = [&](const std::filesystem::path& fp) {
         if (found >= max_results || is_probably_binary(fp)) return;
@@ -293,7 +294,7 @@ ToolOutput ReadTools::run_search_code(const std::filesystem::path& search_root,
             if (line.find(query) != std::string::npos) {
                 if (!line.empty() && line.back() == '\r') line.pop_back();
                 if (line.size() > 220) line.resize(220);
-                oss << rel << ":" << lineno << ": " << line << "\n";
+                hits.push_back(rel + ":" + std::to_string(lineno) + ": " + line);
                 if (++found >= max_results) break;
             }
         }
@@ -323,6 +324,8 @@ ToolOutput ReadTools::run_search_code(const std::filesystem::path& search_root,
     if (found == 0) {
         return {true, "No matches for '" + query + "'.", false, {}};
     }
+    if (rank && hits.size() > 1) rank(hits);
+    for (const auto& hit : hits) oss << hit << "\n";
     oss << "(" << found << " matches shown, max_results=" << max_results << ")";
     return apply_budget(oss.str(), call_id, token_limit);
 }
@@ -370,9 +373,9 @@ ToolOutput ReadTools::run_list_dir(const std::filesystem::path& dir_root,
 ToolOutput ReadTools::execute(const ParsedToolCall& call,
                               const JsonValue& parsed_args,
                               const std::filesystem::path& resolved_path,
-                              int output_token_limit) const {
+                              int output_token_limit, const SearchRanker& rank) const {
     if (call.name == "read_lines") return run_read_lines(resolved_path, parsed_args, call.call_id, output_token_limit);
-    if (call.name == "search_code") return run_search_code(resolved_path, parsed_args, call.call_id, output_token_limit);
+    if (call.name == "search_code") return run_search_code(resolved_path, parsed_args, call.call_id, output_token_limit, rank);
     if (call.name == "list_dir") return run_list_dir(resolved_path, parsed_args, call.call_id, output_token_limit);
     return {false, "error: tool '" + call.name + "' is not a read-only tool", false, {}};
 }

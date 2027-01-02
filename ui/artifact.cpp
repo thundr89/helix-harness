@@ -134,7 +134,7 @@ void Artifact::chatText(const string &text, const fs::path &root) {
 void Artifact::parse(const fs::path &root, bool chat) {
     istringstream stream(markdown);
     string raw, fence;
-    bool table = false;
+    bool table = false, markdownFence = false, embeddedFence = false;
     while (getline(stream, raw)) {
         if (blocks.size() >= 4096) {
             blocks.push_back({Quote, uiText(UiKey::UiPreviewTruncatedCopyTheOriginal)});
@@ -144,12 +144,23 @@ void Artifact::parse(const fs::path &root, bool chat) {
             raw.pop_back();
         string s = trimLine(raw);
         if (!fence.empty()) {
-            if (s.starts_with(fence))
-                fence.clear();
-            else {
-                blocks.back().text += raw;
-                blocks.back().text += '\n';
+            // A language tag is never a closing delimiter. In a Markdown file
+            // quoted by the agent, preserve both delimiters of an inner sample
+            // even if the agent reused the outer fence length.
+            if (s.starts_with(fence)) {
+                const auto end = s.find_first_not_of(fence.front());
+                if (end == string::npos) {
+                    if (!embeddedFence) {
+                        fence.clear();
+                        continue;
+                    }
+                    embeddedFence = false;
+                } else if (markdownFence && end == fence.size()) {
+                    embeddedFence = true;
+                }
             }
+            blocks.back().text += raw;
+            blocks.back().text += '\n';
             continue;
         }
         if (table && s.find('|') != s.npos && blocks.back().rows.size() < 256) {
@@ -163,7 +174,10 @@ void Artifact::parse(const fs::path &root, bool chat) {
             continue;
         }
         if (s.starts_with("~~~") || s.starts_with("```")) {
-            fence = s.substr(0, 3);
+            fence = s.substr(0, s.find_first_not_of(s.front()));
+            const auto language = trimLine(s.substr(fence.size()));
+            markdownFence = language == "markdown" || language == "md";
+            embeddedFence = false;
             blocks.push_back({Code, {}});
             continue;
         }

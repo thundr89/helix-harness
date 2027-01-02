@@ -44,6 +44,7 @@ struct Preferences {
     bool dark = false, sidebar = true, sideChat = true, showMetrics = true, showMonitor = false;
     bool agentMode = true, thinking = false, whitespace = false, syntax = true;
     bool externalGit = false, powershell = false;
+    bool cpuRanker = false;
     bool translatePreviews = true; // LANG-01: persistent switch for all HU<->EN previews
     int fontSize = 18, tabSize = 4;
     int steps = 8, timeout = 180, agentTokens = 2048, chatTokens = 4096;
@@ -129,6 +130,7 @@ struct Preferences {
             << timeout << ' ' << agentTokens << ' ' << chatTokens << ' ' << temperature << ' ' << profile
             << ' ' << provider().id << ' ' << showMonitor << ' ' << externalGit << ' ' << powershell
             << ' ' << translatePreviews << ' ' << helix::i18n::code(uiLanguage) << '\n';
+        out << "cpu-ranker " << cpuRanker << '\n';
         out << "mcp " << mcp.client << ' ' << std::quoted(mcp.model) << ' ' << std::quoted(mcp.workspace)
             << ' ' << std::quoted(mcp.cli) << ' ' << std::quoted(mcp.python) << '\n';
         for (const auto &[id, m] : models) {
@@ -155,6 +157,7 @@ struct Preferences {
             return;
         std::istringstream ui(row);
         Preferences p = *this;
+        p.cpuRanker = false;
         if (!(ui >> version >> p.sidebar >> p.sideChat >> p.showMetrics >> p.agentMode >> p.whitespace >>
               p.syntax >> p.fontSize >> p.tabSize >> p.steps >> p.timeout >> p.agentTokens >> p.chatTokens >>
               p.temperature >> p.profile >> id) ||
@@ -184,6 +187,10 @@ struct Preferences {
                 p.providerIndex = i;
         while (std::getline(in, row)) {
             std::istringstream line(row);
+            if (row.starts_with("cpu-ranker ")) {
+                p.cpuRanker = row == "cpu-ranker 1";
+                continue;
+            }
             if (row.starts_with("mcp ")) {
                 Mcp m;
                 std::string tag;

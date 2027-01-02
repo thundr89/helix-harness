@@ -3,6 +3,9 @@
 #include "helix/skills.hpp"
 #include "helix/guardrails.hpp"
 #include "helix/basalt_local_backend.hpp"
+#ifdef HELIX_NATIVE_STRATA
+#include "helix/strata_local_backend.hpp"
+#endif
 
 #include <cstdio>
 #include <filesystem>
@@ -299,12 +302,20 @@ void print_step_metrics(int step, const helix::RequestMetrics& m) {
                 static_cast<long long>(m.vram_free_min_mib.value_or(-1)));
 }
 
+std::unique_ptr<helix::ILlmBackend> local_backend(const std::string& model) {
+#ifdef HELIX_NATIVE_STRATA
+    if (model.ends_with(".strata")) return helix::make_strata_backend();
+#endif
+    return std::make_unique<helix::BasaltLocalBackend>();
+}
+
 int run_1a_self_test(const std::string& model_path, const std::filesystem::path& ws, int spec) {
     if (!run_1a_unit_tests(ws)) return 1;
     if (!run_1b_unit_tests(ws)) return 1;
     if (!run_1c_unit_tests(ws)) return 1;
 
-    helix::BasaltLocalBackend backend;
+    auto instance = local_backend(model_path);
+    auto& backend = *instance;
     helix::ModelConfig cfg;
     cfg.model_path = model_path;
     cfg.max_context = 32768;
@@ -425,7 +436,7 @@ int run_1a_self_test(const std::string& model_path, const std::filesystem::path&
 }
 
 // One isolated conversation per MCP task. Input is text, never CLI commands.
-int delegate_read(const std::string& model, const std::filesystem::path& ws) {
+int delegate_read(const std::string& model, const std::filesystem::path& ws, bool ranker) {
     std::string task;
     char c;
     while (std::cin.get(c) && task.size() <= 16384) task.push_back(c);
@@ -434,9 +445,10 @@ int delegate_read(const std::string& model, const std::filesystem::path& ws) {
     const bool lm = model.starts_with("lmstudio:");
     std::unique_ptr<helix::ILlmBackend> instance;
     if (lm) instance = helix::compatible_backend("http://127.0.0.1:1234/v1/chat/completions",false,true);
-    else instance = std::make_unique<helix::BasaltLocalBackend>();
+    else instance = local_backend(model);
     auto &backend = *instance;
     helix::ModelConfig cfg;
+    cfg.reserve_cpu_ranker_ram = ranker;
     cfg.model_path = lm ? model.substr(9) : model;
     cfg.max_context = 32768;
     cfg.kv_format = "fp8";
@@ -454,10 +466,12 @@ int delegate_read(const std::string& model, const std::filesystem::path& ws) {
     if (lm) sp.temperature = 0.f;
     sp.enable_thinking = false;
     helix::ExecutionBudget budget;
+    budget.cpu_ranker = ranker;
     budget.local_read_only = true;
     budget.max_steps = 6;
     budget.max_wall_seconds = 100;
     helix::AgentCallbacks cb;
+    cb.on_ranking = [](const std::string& status) { std::cerr << "CPU ranker: " << status << "\n"; };
     bool inspected = false;
     cb.on_tool_result = [&](const auto &, const auto &output) { inspected |= output.ok; };
     auto result = agent.run_user_turn(task, sp, budget, cb);
@@ -474,9 +488,11 @@ int delegate_read(const std::string& model, const std::filesystem::path& ws) {
 }
 
 int run_interactive(const std::string& model_path, const std::filesystem::path& ws,
-                    const std::string& profile_name, int spec, bool enable_thinking) {
-    helix::BasaltLocalBackend backend;
+                    const std::string& profile_name, int spec, bool enable_thinking, bool ranker) {
+    auto instance = local_backend(model_path);
+    auto& backend = *instance;
     helix::ModelConfig cfg;
+    cfg.reserve_cpu_ranker_ram = ranker;
     cfg.model_path = model_path;
     cfg.max_context = 32768;
     cfg.kv_format = "fp8";
@@ -508,7 +524,9 @@ int run_interactive(const std::string& model_path, const std::filesystem::path& 
     sp.max_thinking_tokens = 1000;
 
     helix::ExecutionBudget budget;
+    budget.cpu_ranker = ranker;
     helix::AgentCallbacks cb;
+    cb.on_ranking = [](const std::string& status) { std::cerr << "CPU ranker: " << status << "\n"; };
     cb.on_content_delta = [](const std::string& s) { std::fwrite(s.data(), 1, s.size(), stdout); std::fflush(stdout); };
     cb.on_tool_call = [](const helix::ParsedToolCall& tc) {
         std::printf("\n>> %s %s\n", tc.name.c_str(), tc.arguments_json.c_str());
@@ -586,11 +604,12 @@ int main(int argc, char** argv) {
     bool self_test = false;
     bool unit_only = false;
     bool show_skills = false, delegate = false;
-    bool enable_thinking = true;
+    bool enable_thinking = true, ranker = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--delegate") delegate = true;
+        if (a == "--cpu-ranker") ranker = true;
+        else if (a == "--delegate") delegate = true;
         else if (a == "--model" && i + 1 < argc) model_path = argv[++i];
         else if (a == "--workspace" && i + 1 < argc) ws = argv[++i];
         else if (a == "--profile" && i + 1 < argc) profile = argv[++i];
@@ -616,13 +635,13 @@ int main(int argc, char** argv) {
     if (model_path.empty()) {
         std::fprintf(stderr,
                      "Usage: helix_agent_cli --list-skills [--workspace <dir>]\n"
-                     "       helix_agent_cli --model <path.basalt> [--workspace <dir>] [--profile HELIX-Engine|CoD1-GSC|General] "
-                     "[--spec 7] [--no-think] [--self-test | --unit-only]\n");
+                     "       helix_agent_cli --model <path.basalt|path.strata> [--workspace <dir>] [--profile HELIX-Engine|CoD1-GSC|General] "
+                     "[--spec 7] [--no-think] [--cpu-ranker] [--self-test | --unit-only]\n");
         return 2;
     }
-    if (delegate) return delegate_read(model_path, ws);
+    if (delegate) return delegate_read(model_path, ws, ranker);
     if (self_test) {
         return run_1a_self_test(model_path, ws, spec);
     }
-    return run_interactive(model_path, ws, profile, spec, enable_thinking);
+    return run_interactive(model_path, ws, profile, spec, enable_thinking, ranker);
 }

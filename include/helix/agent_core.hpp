@@ -25,6 +25,7 @@ struct ExecutionBudget {
     bool local_read_only = false;
     double max_wall_seconds = 120.0;
     int64_t max_total_tokens = 24000;
+    bool cpu_ranker = false;
 };
 
 struct AgentCallbacks {
@@ -39,6 +40,7 @@ struct AgentCallbacks {
     std::function<void(const std::string& reason)> on_loop_detected;
     /// Invoked when PermissionManager returns RequireApproval; return true to approve.
     std::function<bool(const ParsedToolCall&, const PermissionResult&)> on_approval_request;
+    std::function<void(const std::string&)> on_ranking;
 };
 
 struct AgentTurnResult {

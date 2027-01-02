@@ -14,6 +14,8 @@ parser.add_argument("--workspace", type=Path, required=True)
 parser.add_argument("--cli", type=Path, default=Path(__file__).resolve().parents[2] /
                     "build/Release/helix_agent_cli.exe")
 parser.add_argument("--config", choices=["codex", "cursor", "antigravity", "opencode"])
+parser.add_argument("--cpu-ranker", choices=["en", "multi"],
+                    help="Expose the optional offline CPU reranker alongside helix_review")
 args = parser.parse_args()
 workspace, cli = (p.resolve(strict=True) for p in (args.workspace, args.cli))
 lm = args.model.startswith("lmstudio:")
@@ -23,6 +25,8 @@ if not workspace.is_dir() or workspace.parent == workspace or not cli.is_file() 
     parser.error("Expected a project folder, HELIX CLI and a Basalt model file")
 command = [sys.executable, "-I", str(Path(__file__).resolve()), "--workspace", str(workspace),
            "--model", str(model), "--cli", str(cli)]
+if args.cpu_ranker:
+    command.extend(["--cpu-ranker", args.cpu_ranker])
 if args.config:
     entry = {"command": command[0], "args": command[1:]}
     if args.config == "codex":
@@ -39,6 +43,21 @@ if args.config:
 
 server = MCPServer("helix")
 lock = asyncio.Lock()
+
+if args.cpu_ranker:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cpu_agent"))
+    from client import Ranker
+
+    ranker = Ranker(args.cpu_ranker)
+
+    @server.tool()
+    async def helix_rank(question: str, snippets: list[str]) -> str:
+        """Rank up to 20 already authorized code snippets for a question on the local CPU.
+        Send only relevant excerpts without secrets. Returns up to five zero-based input indices.
+        If status is not ranked, the original order is retained. No paths or tools are executed."""
+        indices, status = await ranker.rank(question, snippets)
+        return json.dumps({"status": status, "indices": indices[:5]})
+
 
 @server.tool()
 async def helix_review(task: str) -> str:
@@ -66,4 +85,11 @@ async def helix_review(task: str) -> str:
         return marker.decode("utf-8", errors="replace").strip()
 
 if __name__ == "__main__":
-    server.run(transport="stdio")
+    async def serve():
+        try:
+            await server.run_stdio_async()
+        finally:
+            if args.cpu_ranker:
+                await ranker.close()
+
+    asyncio.run(serve())

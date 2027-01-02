@@ -32,6 +32,22 @@ int main() {
         auto imageId=[&]()->uint64_t{
             return a.pictures.empty()||!a.pictures[0].texture ? 0:a.pictures[0].texture->id;
         };
+        {
+            const string sample = "# File\n```json\n{}\n```\nEnd of file\n";
+            const string quoted = "```markdown\n" + sample;
+            a.chatText(quoted, app.root);
+            check(a.blocks.size() == 1 && a.blocks.front().kind == Artifact::Code &&
+                  a.blocks.front().text == sample, "nested JSON while streaming Markdown");
+            a.chatText(quoted + "```\nAfter", app.root);
+            check(a.blocks.size() == 2 && a.blocks.front().text == sample &&
+                  a.blocks.back().text == "After", "chat resumes after quoted Markdown");
+            a.reply(app.root, "````diff\n```\n+one\n````\nAfter");
+            check(a.blocks.size() == 2 && a.blocks.front().text == "```\n+one\n" &&
+                  a.blocks.back().text == "After", "long diff fences keep shorter markers");
+            a.reply(app.root, "~~~md\n~~~cpp\nint x;\n~~~\nTail\n~~~");
+            check(a.blocks.size() == 1 && a.blocks.front().text == "~~~cpp\nint x;\n~~~\nTail\n",
+                  "nested tilde fences in preview");
+        }
         a.open(app.root,app.root/"ui/ARTIFACT.md");
         check(a.error.empty()&&!a.blocks.empty()&&a.blocks.front().kind==Artifact::Heading,"heading");
         check(any_of(a.blocks.begin(),a.blocks.end(),[](auto& b){return b.kind==Artifact::Table;}),"table");

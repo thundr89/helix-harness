@@ -10,6 +10,10 @@ third_party/runtime/**/*.exe
 third_party/runtime/**/include/
 third_party/runtime/**/lib/
 
+# Local Strata engine checkout (third_party/patches/strata-backend-dll.patch
+# patches it in place; the clone itself is not part of this repository)
+/third_party/strata-source/
+
 # Python virtual environments
 /.venv/
 /venv/

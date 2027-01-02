@@ -53,6 +53,7 @@ struct ModelConfig {
     int vram_reserve_mib = 1024;
     int gpu_device = 0;
     bool enable_vision = true;
+    bool reserve_cpu_ranker_ram = false;
 };
 
 struct SamplingParams {

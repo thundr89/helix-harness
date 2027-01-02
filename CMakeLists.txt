@@ -132,6 +132,22 @@ if(MSVC)
     target_compile_options(helix_backend_basalt PRIVATE /W4 /utf-8 /Zc:__cplusplus)
 endif()
 
+# ---- Strata in-process backend (helix_backend_strata.dll) -----------------
+# Opt-in: third_party/strata.cmake only produces the helix_strata_native
+# target when a Strata checkout (third_party/strata-source or the
+# HELIX_STRATA_SOURCE fallback) is present and the backend patch applies.
+# When it is, the adapter joins the basalt static library and the PUBLIC
+# define reaches every target that links basalt - Helix.exe, the CLIs and
+# the tests - through the plain declaration in helix/strata_local_backend.hpp.
+include(third_party/strata.cmake)
+if(TARGET helix_strata_native)
+    target_sources(helix_backend_basalt PRIVATE src/backend/strata_local_backend.cpp)
+    # The adapter parses GGUF metadata and run-config JSON.  The json include
+    # path stays private: no public header of this library exposes json types.
+    target_link_libraries(helix_backend_basalt PRIVATE nlohmann_json::nlohmann_json)
+    target_compile_definitions(helix_backend_basalt PUBLIC HELIX_NATIVE_STRATA)
+endif()
+
 # ---- helix_0b_cli (Phase 0B acceptance & interactive test CLI) --------
 add_executable(helix_0b_cli
     src/cli/helix_0b_cli.cpp
@@ -190,6 +206,24 @@ helix_attach_qwen4(helix_qwen4_test)
 helix_attach_qwen4(helix_agent_cli)
 helix_attach_qwen4(helix_0b_cli)
 helix_attach_qwen4(helix_0c_cli)
+# The in-process Strata backend ships as helix_backend_strata.dll beside the
+# executable (plus cudart, which the DLL links): same targets as the Basalt
+# runtime, so every binary that can reach make_strata_backend() carries it.
+helix_attach_strata_backend(helix_agent_cli)
+helix_attach_strata_backend(helix_0b_cli)
+helix_attach_strata_backend(helix_0c_cli)
+
+# ---- strata_protocol_test (in-process DLL, line protocol end to end) ------
+# EXCLUDE_FROM_ALL: it needs a real Qwen4 model pack on disk, so it is never
+# part of a default build - build it explicitly to exercise the backend.
+if(TARGET helix_strata_native)
+    add_executable(strata_protocol_test EXCLUDE_FROM_ALL tests/strata_protocol_smoke.cpp ui/backend_registry.cpp)
+    target_link_libraries(strata_protocol_test PRIVATE helix_backend_basalt helix_backend_cloud shell32)
+    if(MSVC)
+        target_compile_options(strata_protocol_test PRIVATE /W4 /utf-8)
+    endif()
+    helix_attach_strata_backend(strata_protocol_test)
+endif()
 
 # ---- Native Dear ImGui + Vulkan UI (Helix.exe) -------------------------
 

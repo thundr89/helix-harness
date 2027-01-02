@@ -43,13 +43,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
         };
         try {
             for (const auto &provider : helix::ui_backend::providers()) {
-                if (provider.id!="basalt") continue;
+                if (provider.id != (path.ends_with(".strata") ? "strata" : "basalt")) continue;
                 auto selection=provider.defaults();
                 selection.model=path;
                 auto engine=provider.create(selection);
                 auto result=engine->load_model(provider.configuration(selection));
                 if (!result.ok) {report(result.error+"\n"); return 1;}
-                report("Basalt loaded, context="+std::to_string(engine->get_context_capacity())+"\n");
+                report(provider.name + " loaded, context="+std::to_string(engine->get_context_capacity())+"\n");
                 engine->unload_model();
                 return 0;
             }

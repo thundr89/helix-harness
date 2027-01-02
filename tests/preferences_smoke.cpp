@@ -21,6 +21,8 @@ int main() {
     using helix::i18n::Language;
     using helix::i18n::Key;
     base.uiLanguage = Language::Hungarian;
+    check(!base.cpuRanker, "CPU ranker defaults off");
+    base.cpuRanker = true;
     base.translatePreviews = false;
     base.fontSize = 20;
     base.profile = "General";
@@ -31,6 +33,7 @@ int main() {
     Preferences restarted;
     std::istringstream in(out.str());
     restarted.read(in);
+    check(restarted.cpuRanker, "CPU ranker persists");
     check(restarted.mcp == base.mcp, "MCP configuration round trip");
     check(restarted.models.at("compatible") == base.models.at("compatible"), "compatible endpoint round trip");
     check(!restarted.translatePreviews, "off survives restart");

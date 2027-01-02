@@ -116,6 +116,13 @@ void agentPage(Preferences &p) {
     ui::Checkbox(uiText(UiKey::UiThinking), &p.thinking);
     ui::BeginDisabled(!p.agentMode);
     profileEditor(p);
+#ifdef HELIX_CPU_RANKER
+    const bool hu = p.uiLanguage == helix::i18n::Language::Hungarian;
+    ui::Checkbox(hu ? "Kódkeresési találatok rangsorolása CPU-n" : "Rank code search results on CPU", &p.cpuRanker);
+    if (p.cpuRanker && p.provider().id == "strata")
+        ui::TextWrapped("%s", hu ? "A Strata lapzárolt szakértői gyorsítótára legfeljebb 2 GiB lesz. A modell újratöltődik."
+                               : "Strata will reload with a 2 GiB cap on the page-locked expert cache.");
+#endif
     slider(uiText(UiKey::UiStepsPerTurn), p.steps, 1, 32);
     slider(uiText(UiKey::UiTimePerTurn), p.timeout, 30, 600, uiText(UiKey::UiDS));
     slider(uiText(UiKey::UiTokensPerAgentStep), p.agentTokens, 256, 8192);
@@ -653,7 +660,8 @@ void View::settingsPanel() {
         ui::EndDisabled();
         ui::EndChild();
         rect(x + 201, y + h - 64, w - 201, 1, line);
-        const bool reload = p.providerIndex != providerIndex || p.model() != model();
+        const bool reload = p.providerIndex != providerIndex || p.model() != model() ||
+            (p.provider().id == "strata" && p.cpuRanker != cpuRanker);
         if (llm.busy)
             text(x + 225, y + h - 40, tr(TextKey::Wait), muted, caption);
         else if (reload)

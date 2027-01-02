@@ -1,0 +1,30 @@
+agent_core	AgentCore::restore_chat	restore a previous conversation without private reasoning	előző beszélgetés visszaállítása rejtett gondolatmenet nélkül
+read_tools	is_ignored_dir	directories excluded from recursive searches	mely mappákat hagyja ki a keresés
+edit_tools	compare_text	compute a minimal line diff for two buffers	két szöveg sorkülönbségeinek kiszámítása
+skills	Skills::expand	expand named skills into the user prompt	képességek beillesztése a felhasználó kérésébe
+permission_manager	check_cloud_consent	request consent for sending files to cloud	hozzájárulás kérése fájlok felhőbe küldéséhez
+snapshot_manager	rollback_transaction	restore originals after an editing transaction	eredeti fájlok visszaállítása szerkesztési tranzakció után
+shell_tools	ShellTools::probe_powershell	detect if PowerShell can execute scripts	futtatható-e PowerShell szkript
+trace_logger	TraceLogger::log_turn	append one turn to the trace log	egy beszélgetési kör naplózása
+tool_schema	parse_json_strict	strict parsing of JSON input	szigorú JSON feldolgozás
+web_tools	WebTools::download	save a download to the workspace	letöltés mentése a munkamappába
+agent_core	AgentCore::cancel_active	cancel running generation	folyamatban lévő generálás megszakítása
+read_tools	is_probably_binary	detect binary files by extension	bináris fájlok azonosítása kiterjesztés alapján
+edit_tools	EditTools::execute_edit_block	replace a unique block of text in a file	egyedi szövegblokk cseréje fájlban
+loop_guard	LoopGuard::feed_stream_text	stop repeating streamed output	ismétlődő szövegfolyam leállítása
+permission_manager	resolve_workspace_path	resolve relative paths inside workspace	relatív útvonalak feloldása a munkamappában
+snapshot_manager	hash_file_on_disk	read bytes and calculate file hash	fájl bájtjainak beolvasása és hash kiszámítása
+shell_tools	void snapshot(	copy the workspace into the shell sandbox	munkaterület másolása az elkülönített parancskörnyezetbe
+guardrails	bool writable(	check if writing to the destination is allowed	írható a célmappa
+tool_schema	ToolSpec::to_parameters_json_schema	generate parameter schema for tools	eszközparaméterek sémájának létrehozása
+web_tools	strip_tags	remove HTML tags from text	HTML címkék kiszűrése a szövegből
+agent_core	AgentCore::undo_last_turn	undo edits from last assistant turn	utolsó válasz módosításainak visszavonása
+read_tools	ReadTools::run_search_code	find literal query in source files	pontos szövegrész keresése a forrásfájlokban
+edit_tools	int collect_line(	format added and deleted lines in patch	hozzáadott és törölt sorok formázása
+loop_guard	LoopGuard::record_cmd_error	detect repeated command failures	ismétlődő parancshibák felismerése
+permission_manager	PermissionManager::check_tool	decide whether a tool needs approval	eszközhívás engedélyének ellenőrzése
+snapshot_manager	SnapshotManager::atomic_write_file	atomic write via temporary file	atomikus írás ideiglenes fájllal
+guardrails	bool link(	detect symbolic links and Windows reparse points	szimbolikus linkek felismerése Windowson
+skills	Skills::requested	detect a skill invocation prefix	képességhívás előtagjának felismerése
+tool_schema	build_basalt_tools_grammar_json	build Basalt grammar for tool calls	Basalt eszközhívási nyelvtan összeállítása
+web_tools	WebTools::valid_url	check web address validity	webcím érvényességének vizsgálata

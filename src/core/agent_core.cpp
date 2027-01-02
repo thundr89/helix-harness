@@ -1,6 +1,7 @@
 #include <helix/connectors.hpp>
 #include "helix/guardrails.hpp"
 #include "helix/agent_core.hpp"
+#include "helix/cpu_ranker.hpp"
 #include "helix/skills.hpp"
 #include <algorithm>
 
@@ -54,7 +55,7 @@ void AgentCore::reset() {
     auto system = perm_.profile().system_prompt +
         "\nGuardrails: if available, shell and build each require approval and run in a fresh temporary "
         "copy with no persistent changes.\n" + guardrails::model_policy_text(can_edit);
-    system += can_edit ? "Only edit workspace or temporary files." : "This workspace is read-only.";
+    system += can_edit ? "Only edit workspace or temporary files. After edits, briefly explain what changed and why in your final answer. The host shows the diff." : "This workspace is read-only.";
     const auto path = perm_.workspace_root().generic_u8string();
     system += "\nActive workspace root on Windows: " + std::string(path.begin(), path.end()) +
         "\nUse paths relative to this root. For a requested worktree, pass its directory as path to "
@@ -117,6 +118,15 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
     cancel_requested_.store(false, std::memory_order_release);
     loop_guard_.reset_turn();
     const auto t0 = Clock::now();
+    SearchRanker rank;
+    if (budget.cpu_ranker) {
+        rank = [&](std::vector<std::string>& hits) {
+            const auto deadline = t0 + std::chrono::duration_cast<Clock::duration>(
+                std::chrono::duration<double>(budget.max_wall_seconds));
+            auto status = rank_search_hits(user_text, hits, cancel_requested_, deadline);
+            if (cb.on_ranking) cb.on_ranking(status);
+        };
+    }
     auto turn_tools = tool_schemas_;
     for (auto &t : turn_tools) {
         if (!budget.local_read_only && (t.name=="ssh" || t.name=="ftp" || t.name=="blender" || t.name=="comfyui")) {
@@ -162,7 +172,9 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
     }
     ReadTools delegate_reads(perm_.workspace_root(), {});
     std::vector<std::string> tool_events;
+    std::string edits;
     auto finalize_and_log = [&](AgentTurnResult r) -> AgentTurnResult {
+        if (!edits.empty()) r.final_text = edits + r.final_text;
         TraceRecord tr;
         tr.profile = perm_.profile().name;
         tr.user_prompt = user_text;
@@ -448,7 +460,7 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                         tout = ToolOutput{false, "loop_guard_blocked: " + tlv.reason, false, {}};
                     } else if (call.name == "read_lines" || call.name == "search_code" || call.name == "list_dir") {
                         const int limit = vr.matched_spec ? vr.matched_spec->output_token_limit : 1000;
-                        tout = (budget.local_read_only ? delegate_reads : read_tools_).execute(call, vr.parsed_args, pr.resolved_path, limit);
+                        tout = (budget.local_read_only ? delegate_reads : read_tools_).execute(call, vr.parsed_args, pr.resolved_path, limit, rank);
                         ++result.tool_calls_executed;
                     } else if (call.name=="ssh" || call.name=="ftp" || call.name=="blender" || call.name=="comfyui") {
                         tout = connectors::run(perm_.workspace_root(),call,pr,cancel_requested_,
@@ -517,6 +529,10 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                 }
             }
 
+            if (tout.ok && !tout.edit_report.empty()) {
+                edits += tout.edit_report;
+                if (cb.on_content_delta) cb.on_content_delta(tout.edit_report);
+            }
             if (cb.on_tool_result) cb.on_tool_result(call, tout);
             auto status = tout.ok ? (tout.truncated ? "truncated" : "ok") : "error";
             auto event = call.name + ":" + status;

@@ -1,4 +1,8 @@
 #include "helix/shell_tools.hpp"
+#include "helix/cpu_ranker.hpp"
+#include <nlohmann/json.hpp>
+#include <numeric>
+#include <mutex>
 #include "helix/guardrails.hpp"
 #include <algorithm>
 #include <fstream>
@@ -364,7 +368,8 @@ struct Job {
     }
 };
 void run(const Box &box, const fs::path &exe, const wstring &arguments, const atomic<bool> &cancel,
-         Clock::time_point end, ShellExecResult &result) {
+         Clock::time_point end, ShellExecResult &result, const vector<HANDLE>& mappings = {}) {
+    const bool ranking = !mappings.empty();
     budget(cancel, end, result);
     Job job;
     job.h.value = CreateJobObjectW(nullptr, nullptr);
@@ -372,8 +377,8 @@ void run(const Box &box, const fs::path &exe, const wstring &arguments, const at
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION policy{};
     policy.BasicLimitInformation.LimitFlags =
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_JOB_MEMORY;
-    policy.BasicLimitInformation.ActiveProcessLimit = 64;
-    policy.JobMemoryLimit = 8ull << 30;
+    policy.BasicLimitInformation.ActiveProcessLimit = ranking ? 1 : 64;
+    policy.JobMemoryLimit = (ranking ? 1ull : 8ull) << 30;
     check(SetInformationJobObject(job.h.value, JobObjectExtendedLimitInformation, &policy, sizeof(policy)),
           "Limit job");
     Handle reader, writer, input;
@@ -383,7 +388,8 @@ void run(const Box &box, const fs::path &exe, const wstring &arguments, const at
     input.value =
         CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
     check(input.value != INVALID_HANDLE_VALUE, "Open NUL");
-    HANDLE inherit[] = {input.value, writer.value};
+    vector<HANDLE> inherit{input.value, writer.value};
+    inherit.insert(inherit.end(), mappings.begin(), mappings.end());
     SECURITY_CAPABILITIES caps{};
     caps.AppContainerSid = box.sid.value;
     Attributes attrs;
@@ -396,7 +402,7 @@ void run(const Box &box, const fs::path &exe, const wstring &arguments, const at
     check(UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &caps, sizeof(caps),
                                     nullptr, nullptr),
           "Set AppContainer");
-    check(UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, sizeof(inherit),
+    check(UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit.data(), inherit.size() * sizeof(HANDLE),
                                     nullptr, nullptr),
           "Set inherited handles");
     STARTUPINFOEXW si{};
@@ -411,7 +417,7 @@ void run(const Box &box, const fs::path &exe, const wstring &arguments, const at
     auto cwd = box.path / "src";
     check(CreateProcessW(exe.c_str(), line.data(), nullptr, nullptr, TRUE,
                          EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW |
-                             CREATE_UNICODE_ENVIRONMENT,
+                             CREATE_UNICODE_ENVIRONMENT | (ranking ? BELOW_NORMAL_PRIORITY_CLASS : 0),
                          env.data(), cwd.c_str(), &si.StartupInfo, &pi),
           "Start isolated process");
     Handle proc{pi.hProcess}, thread{pi.hThread}, token;
@@ -445,7 +451,7 @@ void run(const Box &box, const fs::path &exe, const wstring &arguments, const at
             DWORD n = 0;
             check(ReadFile(reader.value, chunk, min<DWORD>(sizeof(chunk), available), &n, nullptr),
                   "Read sandbox output");
-            if (result.raw_output.size() + n > 1024 * 1024)
+            if (result.raw_output.size() + n > (ranking ? 4096u : 1024u * 1024u))
                 throw runtime_error("Sandbox output exceeded 1 MiB.");
             result.raw_output.append(chunk, n);
             continue;
@@ -462,6 +468,91 @@ void run(const Box &box, const fs::path &exe, const wstring &arguments, const at
 }
 #endif
 } // namespace
+
+// Reuse the shell's AppContainer launcher, but without a shell or a workspace
+// snapshot. Only the executable, runtime and read-only sections cross over.
+string rank_search_hits(const string& question, vector<string>& hits, const atomic<bool>& cancel,
+                        chrono::steady_clock::time_point deadline) {
+#ifdef _WIN32
+    static mutex gate;
+    unique_lock lock(gate, try_to_lock);
+    if (!lock) return "busy";
+    if (hits.size() < 2 || question.empty()) return "skipped";
+    const auto started = Clock::now();
+    if (cancel.load() || deadline <= started) return "cancelled";
+    MEMORYSTATUSEX memory{sizeof(memory)};
+    if (!GlobalMemoryStatusEx(&memory) || memory.ullAvailPhys < (6ull << 30)) return "low memory";
+    ShellExecResult result;
+    try {
+        const auto count = min<size_t>(20, hits.size());
+        nlohmann::json request;
+        request["question"] = question.substr(0, 2048);
+        request["hits"] = vector<string>(hits.begin(), hits.begin() + count);
+        const auto bytes = request.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        if (bytes.size() > 262144) return "oversize";
+        wchar_t module[32768];
+        auto len = GetModuleFileNameW(nullptr, module, DWORD(size(module)));
+        if (!len || len >= size(module)) return "missing executable";
+        auto dir = fs::path(module).parent_path();
+        auto model = dir / "ranker";
+        if (!fs::is_regular_file(dir / "helix_cpu_ranker.exe") ||
+            !fs::is_regular_file(model / "model_quint8_avx2.onnx") ||
+            !fs::is_regular_file(model / "sentencepiece.bpe.model")) return "missing model or worker";
+
+        Handle section{CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, DWORD(bytes.size()), nullptr)};
+        check(section.value != nullptr, "Create request");
+        auto data = MapViewOfFile(section.value, FILE_MAP_WRITE, 0, 0, bytes.size());
+        check(data != nullptr, "Map request");
+        memcpy(data, bytes.data(), bytes.size());
+        UnmapViewOfFile(data);
+        Handle input, tokenizer, weights;
+        auto self = GetCurrentProcess();
+        check(DuplicateHandle(self, section.value, self, &input.value, FILE_MAP_READ, TRUE, 0), "Read-only input");
+        auto map = [](const fs::path& file, Handle& out) {
+            Handle h{CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+            check(h.value != INVALID_HANDLE_VALUE, "Model file");
+            SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+            out.value = CreateFileMappingW(h.value, &sa, PAGE_READONLY, 0, 0, nullptr);
+            check(out.value != nullptr, "Map model");
+        };
+        map(model / "sentencepiece.bpe.model", tokenizer);
+        map(model / "model_quint8_avx2.onnx", weights);
+        const vector<HANDLE> handles{input.value, tokenizer.value, weights.value};
+        auto args = to_wstring(bytes.size());
+        for (auto h : handles) args += L" " + to_wstring(reinterpret_cast<uintptr_t>(h));
+        Box box;
+        box.create();
+        for (const auto* name : {"helix_cpu_ranker.exe", "onnxruntime.dll", "msvcp140.dll",
+                                 "msvcp140_1.dll", "msvcp140_atomic_wait.dll", "vcruntime140.dll",
+                                 "vcruntime140_1.dll"}) {
+            if (fs::exists(dir / name)) fs::copy_file(dir / name, box.path / name);
+        }
+        run(box, box.path / "helix_cpu_ranker.exe", args, cancel,
+            min(deadline, started + chrono::seconds(3)), result, handles);
+        if (result.exit_code) return "worker exit " + to_string(result.exit_code);
+        const auto scores = nlohmann::json::parse(result.raw_output);
+        if (!scores.is_array() || scores.size() != count) return "invalid scores";
+        for (auto& score : scores)
+            if (!score.is_number() || !isfinite(score.get<double>())) return "invalid score";
+        vector<size_t> order(count);
+        iota(order.begin(), order.end(), 0);
+        stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return scores[a].get<double>() > scores[b].get<double>();
+        });
+        if (cancel.load()) return "cancelled";
+        vector<string> sorted;
+        for (auto i : order) sorted.push_back(hits[i]);
+        move(sorted.begin(), sorted.end(), hits.begin());
+        return "ranked " + to_string(count) + " in " +
+               to_string(chrono::duration_cast<chrono::milliseconds>(Clock::now() - started).count()) + " ms";
+    } catch (const exception&) {
+        return result.cancelled ? "cancelled" : result.timed_out ? "timeout" : "unavailable";
+    }
+#else
+    return "unsupported";
+#endif
+}
 
 // Only simple leading executable names are cached. Shell builtins, paths,
 // pipelines and script bodies do not prove that a program is missing.

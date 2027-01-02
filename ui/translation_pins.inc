@@ -1,0 +1,51 @@
+// Pinned Xenova OPUS-MT files. Sizes are bytes.
+constexpr Direction directions[] = {
+    {"en-de", "1ca130c44c4c5441ef16d48aae521a424ab644f7", {{
+        {"config.json", "517955ebf66cd6523f9982851dd41771b74fb2d9c00b4933ba2922ac7a63336f", 1411},
+        {"onnx/decoder_model_merged_quantized.onnx", "8b46a825964cdd182fe47cc780f0fb87d357eae1f47cf20aa63c1c09be5b510c", 56652404},
+        {"onnx/encoder_model_quantized.onnx", "15834b45fabd2dfb8c6c029b3ca3e7289aeefd90ece798ce42bcf548d1bd3b8d", 49366942},
+        {"source.spm", "678f2a1177d8389f67b66299762dcc4fc567e89b07e212ba91b0c56daecf47ce", 768489},
+        {"target.spm", "bbd1f495eea99c8e21ae086d9146e0fa7b096c3dfdd9ba07ab8b631889df5c9b", 796845},
+        {"vocab.json", "d5acea957b265a78554999144459c5e391e0df525864edc8287bc090290baa44", 1389436},
+    }}},
+    {"de-en", "399dfd68706739fffd503f876093e455ae268a06", {{
+        {"config.json", "6754743ec4754957d8552dad869d1314f3af6626b67446ec4cebe5e2fbaa0fc4", 1376},
+        {"onnx/decoder_model_merged_quantized.onnx", "4712800584b2d77c2f9e620bf29523e2b20b62f65ade5011ee01780e2b0ea5d3", 56652404},
+        {"onnx/encoder_model_quantized.onnx", "4cedda8f8c89b72a42b3c6cd1e7a27f2de24457093e3bf80cb3e46829641fcd8", 49366942},
+        {"source.spm", "bbd1f495eea99c8e21ae086d9146e0fa7b096c3dfdd9ba07ab8b631889df5c9b", 796845},
+        {"target.spm", "678f2a1177d8389f67b66299762dcc4fc567e89b07e212ba91b0c56daecf47ce", 768489},
+        {"vocab.json", "d5acea957b265a78554999144459c5e391e0df525864edc8287bc090290baa44", 1389436},
+    }}},
+    {"en-fr", "28726206f80896b90035bd99cccd5cc1e151f916", {{
+        {"config.json", "b522b73fcc86f77981349c1df2a2e041eed0dbcbea4acf2635019cf21d51ffc0", 1411},
+        {"onnx/decoder_model_merged_quantized.onnx", "333b244bce16023df04541c8cf9fd60aec9b0569da393c4b831d561897b0bda8", 57381512},
+        {"onnx/encoder_model_quantized.onnx", "0a81bdba62f53223740a8c6c6f58e716eba8ea1f92dfa569caf27ed5e3b6a0f7", 50090398},
+        {"source.spm", "173e9f493a668fe396d599e28d414a201193094e6ffd7a4678e5aab0f6d3d838", 778395},
+        {"target.spm", "78d0e717c77053f1c4b856d8661d9cb87c64f083a35418c087b9146300e4f585", 802397},
+        {"vocab.json", "f2ba9c69ae20f96b8bd821239a9152be422394f980350b77907cffc183db5f2d", 1458196},
+    }}},
+    {"fr-en", "6b166a182780e118c997879d0ad5be4b53671644", {{
+        {"config.json", "6c2851f154d7b88c7767e4fdcf8a5694a36a456bfa6cbcde1b13fdbade3b56f6", 1411},
+        {"onnx/decoder_model_merged_quantized.onnx", "73bc7ac8e29c42e6f212ebcc29a2991d3646a04aabb642c0036aa54b40e4e1a9", 57381512},
+        {"onnx/encoder_model_quantized.onnx", "e727cb26ac6bf816394c49671af69c9ae5798868fed1e40849872415dffc1772", 50090398},
+        {"source.spm", "78d0e717c77053f1c4b856d8661d9cb87c64f083a35418c087b9146300e4f585", 802397},
+        {"target.spm", "173e9f493a668fe396d599e28d414a201193094e6ffd7a4678e5aab0f6d3d838", 778395},
+        {"vocab.json", "f2ba9c69ae20f96b8bd821239a9152be422394f980350b77907cffc183db5f2d", 1458196},
+    }}},
+    {"hu-en", "c9e8a7617fb4cb4fca3785c5bb22cfe457cde00b", {{
+        {"config.json", "5a93f022de4c82b858d12df9dfafeff11142c2861cfe5009c420060f9fdf7eb4", 0},
+        {"onnx/decoder_model_merged_quantized.onnx", "c8d9338328feecf6b21ca74a075a8fa6484c45b2fece2b96d2cf65c4cc7c31dd", 0},
+        {"onnx/encoder_model_quantized.onnx", "f0dce998a12ce35d4880d5f6ac153807be88bb50691244e512e9605b2cabd6fe", 0},
+        {"source.spm", "e53f2bee88be1541f17929195532b2c77e5bbd6dfb69aeb0589d8fe457a2b6b0", 0},
+        {"target.spm", "13cc9fb7021c19589da645e49efe801ac51e9563db22da262156903ddb98cea6", 0},
+        {"vocab.json", "a298c9bcefb63d18f091ef18d674a6b78a424b910aa6c0df1698dfbb3fb79252", 0},
+    }}},
+    {"en-hu", "1b7df958c1bd8f094eff1ce76d536468923ed7e3", {{
+        {"config.json", "83a2546555e427ab63c2afb161d5c4ff2e2ca4bc108c186750f7d2b7f3a4488b", 0},
+        {"onnx/decoder_model_merged_quantized.onnx", "b9d9f644444b8cf89aa24e8c4347d247537a25d8d850919843082ce7f44ea9ee", 0},
+        {"onnx/encoder_model_quantized.onnx", "f78d4af0a91fc534b0d0267e85fc7164d326a7b8fb18f46472e2f70d443230af", 0},
+        {"source.spm", "13cc9fb7021c19589da645e49efe801ac51e9563db22da262156903ddb98cea6", 0},
+        {"target.spm", "e53f2bee88be1541f17929195532b2c77e5bbd6dfb69aeb0589d8fe457a2b6b0", 0},
+        {"vocab.json", "a298c9bcefb63d18f091ef18d674a6b78a424b910aa6c0df1698dfbb3fb79252", 0},
+    }}},
+};

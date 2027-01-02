@@ -9,7 +9,9 @@ namespace helix::ui_backend {
 struct Option {
     std::string key, label;
     std::vector<std::string> choices; // first choice is the default
+    bool checkbox = false;
 };
+
 struct Selection {
     std::string model;
     int context = 32768;

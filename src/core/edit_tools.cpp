@@ -2,7 +2,8 @@
 #include "helix/edit_tools.hpp"
 
 #include <algorithm>
-#include <sstream>
+#include <git2.h>
+
 
 namespace helix {
 
@@ -11,16 +12,59 @@ namespace {
 std::string to_rel_posix(const std::filesystem::path& p, const std::filesystem::path& root) {
     std::error_code ec;
     auto rel = std::filesystem::relative(p, root, ec);
-    return ec ? p.generic_string() : rel.generic_string();
+    const auto text = (ec ? p : rel).generic_u8string();
+    return {reinterpret_cast<const char*>(text.data()), text.size()};
 }
 
-int count_lines(std::string_view s) {
-    if (s.empty()) return 0;
-    int n = 1;
-    for (char c : s) {
-        if (c == '\n') ++n;
+struct EditDiff {
+    int removed = 0, added = 0;
+    bool clipped = false;
+    std::string body;
+    void append(std::string_view text) {
+        if (clipped || body.size() + text.size() > 8192) { clipped = true; return; }
+        body.append(text);
     }
-    return n;
+};
+
+// Compare the full file so inline substitutions, trailing newlines and
+// unchanged context in the matched block get the same treatment as git diff.
+int collect_line(const git_diff_delta*, const git_diff_hunk* hunk, const git_diff_line* line, void* data) {
+    auto& diff = *static_cast<EditDiff*>(data);
+    if (line->origin != '+' && line->origin != '-') return 0;
+    if (line->origin == '+') ++diff.added;
+    else ++diff.removed;
+    if (diff.removed + diff.added > 80) diff.clipped = true;
+    if (diff.clipped) return 0;
+    try {
+        if (diff.body.empty() || (line->origin == '-' && line->old_lineno == hunk->old_start) ||
+            (line->origin == '+' && !hunk->old_lines && line->new_lineno == hunk->new_start)) {
+            diff.append("@@ -" + std::to_string(hunk->old_start) + "," + std::to_string(hunk->old_lines) +
+                        " +" + std::to_string(hunk->new_start) + "," + std::to_string(hunk->new_lines) + " @@\n");
+        }
+        std::string_view value(line->content, line->content_len);
+        if (value.size() > 8192) { diff.clipped = true; return 0; }
+        std::string row(1, line->origin);
+        // The CLI's text-mode stdout expands LF to CRLF itself.
+        if (value.ends_with("\r\n")) {
+            row += value.substr(0, value.size() - 2);
+            row += '\n';
+        } else row += value;
+        if (!row.ends_with('\n')) row += "\n\\ No newline at end of file\n";
+        diff.append(row);
+    } catch (...) { return -1; }
+    return 0;
+}
+
+bool compare_text(const std::string& before, const std::string& after, EditDiff& diff) {
+    if (git_libgit2_init() < 0) return false;
+    git_diff_options options = GIT_DIFF_OPTIONS_INIT;
+    options.context_lines = 0;
+    options.flags = GIT_DIFF_FORCE_TEXT;
+    const int rc = git_diff_buffers(before.data(), before.size(), nullptr,
+                                    after.data(), after.size(), nullptr, &options,
+                                    nullptr, nullptr, nullptr, collect_line, &diff);
+    git_libgit2_shutdown();
+    return rc == 0;
 }
 
 int line_number_at(std::string_view s, size_t offset) {
@@ -81,8 +125,7 @@ ToolOutput EditTools::execute_edit_block(TransactionId tx_id,
     }
 
     const int start_line = line_number_at(content, first_pos);
-    const int old_lines = count_lines(target);
-    const int new_lines = count_lines(replacement);
+    if (target == replacement) return {true, "No changes: identical replacement", false, {}};
 
     std::string updated;
     updated.reserve(content.size() - target.size() + replacement.size());
@@ -90,24 +133,38 @@ ToolOutput EditTools::execute_edit_block(TransactionId tx_id,
     updated.append(replacement);
     updated.append(content, first_pos + target.size(), std::string::npos);
 
+    EditDiff diff;
+    const bool compared = compare_text(content, updated, diff);
     std::string werr;
     if (!snapshots_.record_and_write_atomic(tx_id, resolved_path, updated, pre_hash, werr)) {
         return {false, "error: atomic write failed: " + werr, false, {}};
     }
 
-    std::ostringstream oss;
-    oss << "EDITED " << to_rel_posix(resolved_path, workspace_root_)
-        << " (tx=" << tx_id
-        << ", line=" << start_line
-        << ", -" << old_lines << "/+" << new_lines << " lines)";
-
-    std::string msg = oss.str();
-    const size_t byte_limit = static_cast<size_t>(std::max(128, output_token_limit)) * 7 / 2;
-    if (msg.size() > byte_limit) {
-        msg.resize(byte_limit);
-        return {true, msg, true, {}};
+    const auto path = to_rel_posix(resolved_path, workspace_root_);
+    std::string msg = "EDITED " + path + " (tx=" + std::to_string(tx_id) +
+                      ", line=" + std::to_string(start_line) + ")";
+    std::string report = "\n\n**Edited** " + path;
+    if (compared) {
+        const auto counts = " (-" + std::to_string(diff.removed) + ") (+" + std::to_string(diff.added) + ")";
+        msg += counts;
+        report += counts;
+        // A longer fence protects Markdown even when the edited file contains code blocks.
+        std::string fence = "```";
+        size_t run = 0;
+        for (char c : diff.body) {
+            run = c == '`' ? run + 1 : 0;
+            if (run == fence.size()) fence += '`';
+        }
+        report += "\n\n" + fence + "diff\n" + diff.body;
+        if (diff.clipped) report += "...\n";
+        report += fence + "\n\n";
+    } else {
+        report += " (line " + std::to_string(start_line) + ", diff unavailable)\n\n";
     }
-    return {true, msg, false, {}};
+    const size_t byte_limit = static_cast<size_t>(std::max(128, output_token_limit)) * 7 / 2;
+    const bool truncated = msg.size() > byte_limit;
+    if (truncated) msg.resize(byte_limit);
+    return {true, std::move(msg), truncated, {}, std::move(report)};
 }
 
 }  // namespace helix

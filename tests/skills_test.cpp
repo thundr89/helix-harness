@@ -79,6 +79,27 @@ int main() {
             std::cerr << "FAIL " << name << "\n";
         }
     };
+    {
+        Probe backend;
+        AgentCore agent(backend, ws, get_builtin_profile("General"));
+        std::ofstream(ws / "change.cpp", std::ios::binary) << "before\r\nold\r\nstay\r\nremove\r\nafter\r\n";
+        AgentCallbacks cb;
+        std::string visible;
+        cb.on_content_delta = [&](const std::string& part) { visible += part; };
+        cb.on_approval_request = [](const auto&, const auto&) { return true; };
+        backend.batch = {{"edit", "edit_block",
+            R"({"path":"change.cpp","target":"before\r\nold\r\nstay\r\nremove\r\nafter\r\n","replacement":"before\r\nnew\r\nstay\r\nafter\r\n"})"}};
+        const auto turn = agent.run_user_turn("edit", {}, {}, cb);
+        check(turn.ok && turn.final_text == visible && visible.find("change.cpp (-2) (+1)") != visible.npos &&
+              visible.find("-old\n+new\n") != visible.npos && visible.find("-remove\n") != visible.npos &&
+              visible.find("-stay") == visible.npos && visible.find("@@ -2,1 +2,1 @@") != visible.npos,
+              "successful edits stream and persist the actual changed lines");
+        visible.clear();
+        backend.batch = {{"same", "edit_block", R"({"path":"change.cpp","target":"new","replacement":"new"})"},
+                         {"bad", "edit_block", R"({"path":"change.cpp","target":"missing","replacement":"new"})"}};
+        check(agent.run_user_turn("test", {}, {}, cb).final_text == "OK" && visible == "OK",
+              "no edit report for failed or unchanged writes");
+    }
     Skills skills(ws, home);
     check(skills.list().size() == 3, "unique catalog");
     std::string s = " $hx-test $extra $hx-test task", out, err;

@@ -1,7 +1,44 @@
+#include <helix/agent_core.hpp>
 #include <helix/cpu_ranker.hpp>
 #include <iostream>
 #include <helix/read_tools.hpp>
 #include <fstream>
+
+namespace {
+struct SearchProbe : helix::ILlmBackend {
+    std::vector<helix::ParsedToolCall> batch;
+    std::string last_tool_output;
+    helix::BackendStatus load_model(const helix::ModelConfig&) override { return {}; }
+    void unload_model() override {}
+    bool is_loaded() const override { return true; }
+    void reset_session() override {}
+    helix::BackendCapabilities get_capabilities() const override { return {}; }
+    int64_t get_context_capacity() const override { return 32768; }
+    std::optional<int64_t> count_tokens(const std::vector<helix::Message>&,
+                                        const std::vector<helix::ToolSchema>&, bool) const override {
+        return 100;
+    }
+    helix::BackendStatus generate_stream(helix::RequestId id,
+                                         const std::vector<helix::Message>& messages,
+                                         const std::vector<helix::ToolSchema>&,
+                                         const helix::SamplingParams&,
+                                         helix::StreamCallback emit,
+                                         helix::RequestMetrics*) override {
+        for (const auto& m : messages) {
+            if (m.role == helix::Role::Tool) last_tool_output = m.content;
+        }
+        if (!batch.empty()) {
+            for (const auto& tc : batch) emit({id, helix::StreamEventKind::ToolCallComplete, {}, tc});
+            batch.clear();
+        } else {
+            emit({id, helix::StreamEventKind::ContentDelta, "OK"});
+        }
+        return {};
+    }
+    void cancel(helix::RequestId) override {}
+    std::optional<helix::RequestMetrics> last_metrics() const override { return {}; }
+};
+}  // namespace
 
 int main() {
     using namespace std;
@@ -36,10 +73,43 @@ int main() {
     auto ranked = tools.execute(call, args, root, 500, [&](auto& rows) {
         status = helix::rank_search_hits(query, rows, cancel, chrono::steady_clock::now()+chrono::seconds(5));
     });
-    filesystem::remove(root / "test.cpp");
-    filesystem::remove(root);
     cout << status << " " << ranked.content << endl;
     if (!plain.content.starts_with("test.cpp:1:") || !ranked.content.starts_with("test.cpp:2:") ||
         ranked.content.find("test.cpp:1:") == string::npos) return 6;
+
+    // End-to-end AgentCore integration: cpu_ranker=true vs cpu_ranker=false
+    {
+        SearchProbe backend;
+        helix::AgentCore agent(backend, root, helix::get_builtin_profile("General"));
+        helix::ExecutionBudget budget;
+        budget.cpu_ranker = true;
+        budget.local_read_only = true;
+        helix::AgentCallbacks cb;
+        string rank_status;
+        cb.on_ranking = [&](const string& s) { rank_status = s; };
+        backend.batch = {{"c1", "search_code", R"({"query":"sample_"})"}};
+        auto turn = agent.run_user_turn(query, {}, budget, cb);
+        cout << "agent(on): " << rank_status << " -> " << backend.last_tool_output << endl;
+        if (!turn.ok || !rank_status.starts_with("ranked 2") ||
+            !backend.last_tool_output.starts_with("test.cpp:2:")) {
+            filesystem::remove_all(root);
+            return 7;
+        }
+
+        agent.reset();
+        rank_status.clear();
+        backend.last_tool_output.clear();
+        budget.cpu_ranker = false;
+        backend.batch = {{"c2", "search_code", R"({"query":"sample_"})"}};
+        turn = agent.run_user_turn(query, {}, budget, cb);
+        cout << "agent(off): " << (rank_status.empty() ? "not-called" : rank_status)
+             << " -> " << backend.last_tool_output << endl;
+        if (!turn.ok || !rank_status.empty() ||
+            !backend.last_tool_output.starts_with("test.cpp:1:")) {
+            filesystem::remove_all(root);
+            return 8;
+        }
+    }
+    filesystem::remove_all(root);
     return 0;
 }

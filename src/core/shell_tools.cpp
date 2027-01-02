@@ -481,7 +481,10 @@ string rank_search_hits(const string& question, vector<string>& hits, const atom
     const auto started = Clock::now();
     if (cancel.load() || deadline <= started) return "cancelled";
     MEMORYSTATUSEX memory{sizeof(memory)};
-    if (!GlobalMemoryStatusEx(&memory) || memory.ullAvailPhys < (6ull << 30)) return "low memory";
+    if (!GlobalMemoryStatusEx(&memory) || memory.ullAvailPhys < (2ull << 30)) {
+        const auto free_mib = memory.ullAvailPhys >> 20;
+        return "low memory (" + to_string(free_mib) + " MiB free)";
+    }
     ShellExecResult result;
     try {
         const auto count = min<size_t>(20, hits.size());
@@ -494,10 +497,17 @@ string rank_search_hits(const string& question, vector<string>& hits, const atom
         auto len = GetModuleFileNameW(nullptr, module, DWORD(size(module)));
         if (!len || len >= size(module)) return "missing executable";
         auto dir = fs::path(module).parent_path();
+        auto has_ranker = [](const fs::path& d) {
+            return fs::is_regular_file(d / "helix_cpu_ranker.exe") &&
+                   fs::is_regular_file(d / "ranker" / "model_quint8_avx2.onnx") &&
+                   fs::is_regular_file(d / "ranker" / "sentencepiece.bpe.model");
+        };
+        if (!has_ranker(dir)) {
+            auto ui_dir = dir.parent_path() / "ui" / dir.filename();
+            if (has_ranker(ui_dir)) dir = std::move(ui_dir);
+        }
         auto model = dir / "ranker";
-        if (!fs::is_regular_file(dir / "helix_cpu_ranker.exe") ||
-            !fs::is_regular_file(model / "model_quint8_avx2.onnx") ||
-            !fs::is_regular_file(model / "sentencepiece.bpe.model")) return "missing model or worker";
+        if (!has_ranker(dir)) return "missing model or worker";
 
         Handle section{CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, DWORD(bytes.size()), nullptr)};
         check(section.value != nullptr, "Create request");
@@ -529,7 +539,7 @@ string rank_search_hits(const string& question, vector<string>& hits, const atom
             if (fs::exists(dir / name)) fs::copy_file(dir / name, box.path / name);
         }
         run(box, box.path / "helix_cpu_ranker.exe", args, cancel,
-            min(deadline, started + chrono::seconds(3)), result, handles);
+            min(deadline, started + chrono::seconds(5)), result, handles);
         if (result.exit_code) return "worker exit " + to_string(result.exit_code);
         const auto scores = nlohmann::json::parse(result.raw_output);
         if (!scores.is_array() || scores.size() != count) return "invalid scores";

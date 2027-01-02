@@ -1,4 +1,5 @@
 #include "helix/guardrails.hpp"
+#include "helix/change_review.hpp"
 #include "helix/edit_tools.hpp"
 
 #include <algorithm>
@@ -160,6 +161,9 @@ ToolOutput EditTools::execute_edit_block(TransactionId tx_id,
         report += fence + "\n\n";
     } else {
         report += " (line " + std::to_string(start_line) + ", diff unavailable)\n\n";
+    }
+    if (const auto review = review_edit_change(path, target, replacement, start_line); !review.summary.empty()) {
+        msg += review.summary;
     }
     const size_t byte_limit = static_cast<size_t>(std::max(128, output_token_limit)) * 7 / 2;
     const bool truncated = msg.size() > byte_limit;

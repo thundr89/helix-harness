@@ -30,12 +30,12 @@ if(strata_source)
     # Basalt patch); a failed apply stops the configure with COMMAND_ERROR_IS_FATAL.
     set(strata_patch "${CMAKE_CURRENT_LIST_DIR}/patches/strata-backend-dll.patch")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${strata_patch}")
-    execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${strata_patch}"
+    execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check --ignore-whitespace "${strata_patch}"
         WORKING_DIRECTORY "${strata_source}"
         RESULT_VARIABLE missing ERROR_QUIET)
     if(missing)
         message(STATUS "Applying the HELIX Strata backend patch to ${strata_source}")
-        execute_process(COMMAND "${GIT_EXECUTABLE}" apply "${strata_patch}"
+        execute_process(COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace "${strata_patch}"
             WORKING_DIRECTORY "${strata_source}"
             COMMAND_ERROR_IS_FATAL ANY)
     endif()

@@ -122,7 +122,7 @@ struct Model::Impl {
         start = configInt(cfg, "decoder_start_token_id", -1);
         heads = configInt(cfg, "decoder_attention_heads", -1);
         const int dm = configInt(cfg, "d_model", -1);
-        if (heads != 8 || dm != 512 || eos != 0 || pad != 62521 || start != pad)
+        if (heads != 8 || dm != 512 || eos != 0 || pad <= 0 || configInt(cfg, "vocab_size", 0) != static_cast<long long>(pad) + 1 || start != pad)
             throw runtime_error("Invalid OPUS-MT configuration.");
         headDim = dm / heads;
         parseVocab(slurp(dir / "vocab.json"), vocab, rev);

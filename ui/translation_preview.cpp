@@ -72,7 +72,8 @@ unique_ptr<Model> models[2];
 TranslatorStats stats;
 } // namespace
 
-fs::path translationDir() {
+fs::path translationDir(TranslationPack pack) {
+    const string lang = translationCode(pack);
     error_code ec;
     wchar_t envBuf[32768]{};
     size_t envLen = 0;
@@ -80,7 +81,7 @@ fs::path translationDir() {
         fs::is_directory(envBuf, ec))
         return fs::path(envBuf);
     const auto shared = helix::local_data_dir() / "models" / "translation";
-    if (fs::is_directory(shared / "hu-en", ec) && fs::is_directory(shared / "en-hu", ec))
+    if (fs::is_directory(shared / (lang + "-en"), ec) && fs::is_directory(shared / ("en-" + lang), ec))
         return shared;
     wchar_t buf[32768]{};
     const DWORD n = GetModuleFileNameW(nullptr, buf, 32768);
@@ -88,23 +89,30 @@ fs::path translationDir() {
     // Walk up from the executable (build/ui/Release -> build) looking for translation/.
     fs::path dir = fs::path(buf).parent_path();
     for (int up = 0; up < 4 && !dir.empty(); ++up) {
-        if (fs::is_directory(dir / L"translation" / L"hu-en", ec) &&
-            fs::is_directory(dir / L"translation" / L"en-hu", ec))
+        if (fs::is_directory(dir / L"translation" / (lang + "-en"), ec) &&
+            fs::is_directory(dir / L"translation" / ("en-" + lang), ec))
             return dir / L"translation";
         dir = dir.parent_path();
     }
     return {};
 }
 
-string translateNative(const string &text, bool toHungarian, const atomic_bool *cancel) {
+string translateNative(const string &text, bool toLocal, const atomic_bool *cancel, TranslationPack pack) {
     lock_guard lock(gate);
     if (cancel && cancel->load()) return text;
-    auto &slot = models[toHungarian ? 1 : 0];
+    static auto cachedPack = TranslationPack::Hungarian;
+    if (pack != cachedPack) {
+        for (auto &model : models) model.reset();
+        cachedPack = pack;
+    }
+    auto &slot = models[toLocal ? 1 : 0];
     const auto t0 = chrono::steady_clock::now();
     if (!slot) {
-        const auto root = translationDir();
+        const auto root = translationDir(pack);
         if (root.empty()) throw runtime_error("Local translation models not found. See dev/translation/README.md.");
-        slot = make_unique<Model>(root / (toHungarian ? "en-hu" : "hu-en"), toHungarian);
+        const string lang = translationCode(pack);
+        slot = make_unique<Model>(root / (toLocal ? "en-" + lang : lang + "-en"),
+                                  toLocal && pack == TranslationPack::Hungarian);
         stats.lastLoadMs = chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count();
     }
     const auto t1 = chrono::steady_clock::now();

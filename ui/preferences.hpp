@@ -1,4 +1,5 @@
 #pragma once
+#include "translator.hpp"
 #include "backend_registry.hpp"
 #include "i18n/catalog.hpp"
 #include <algorithm>
@@ -47,6 +48,7 @@ struct Preferences {
     bool cpuRanker = false;
     bool buildTriage = true;
     bool changeReview = true;
+    local::TranslationPack activeTranslation = local::TranslationPack::Hungarian;
     bool translatePreviews = true; // LANG-01: persistent switch for all HU<->EN previews
     int fontSize = 18, tabSize = 4;
     int steps = 8, timeout = 180, agentTokens = 2048, chatTokens = 4096;
@@ -131,7 +133,7 @@ struct Preferences {
             << whitespace << ' ' << syntax << ' ' << fontSize << ' ' << tabSize << ' ' << steps << ' '
             << timeout << ' ' << agentTokens << ' ' << chatTokens << ' ' << temperature << ' ' << profile
             << ' ' << provider().id << ' ' << showMonitor << ' ' << externalGit << ' ' << powershell
-            << ' ' << translatePreviews << ' ' << helix::i18n::code(uiLanguage) << '\n';
+            << ' ' << translatePreviews << ' ' << helix::i18n::code(uiLanguage) << ' ' << local::translationCode(activeTranslation) << '\n';
         out << "cpu-ranker " << cpuRanker << '\n';
         out << "build-triage " << buildTriage << '\n';
         out << "change-review " << changeReview << '\n';
@@ -180,6 +182,9 @@ struct Preferences {
         std::string locale;
         ui >> locale;
         p.uiLanguage = helix::i18n::parse(locale);
+        std::string pack;
+        ui >> pack;
+        p.activeTranslation = local::translationPack(pack);
         p.fontSize = std::clamp(p.fontSize, 14, 24);
         p.tabSize = std::clamp(p.tabSize, 1, 8);
         p.steps = std::clamp(p.steps, 1, 32);

@@ -5,11 +5,13 @@
 #include <string_view>
 
 namespace helix::i18n {
-enum class Language { English, Hungarian };
+enum class Language { English, Hungarian, German };
 constexpr Language parse(std::string_view code) {
+    if (code == "de") return Language::German;
     return code == "hu" ? Language::Hungarian : Language::English;
 }
 constexpr const char *code(Language language) {
+    if (language == Language::German) return "de";
     return language == Language::Hungarian ? "hu" : "en";
 }
 
@@ -57,6 +59,13 @@ consteval Catalog hungarian() {
     return entries;
 }
 inline constexpr Catalog hu = hungarian();
+inline constexpr Catalog de = []() consteval {
+    Catalog entries{};
+#define HELIX_TEXT(id, text) add(entries, Key::id, text);
+#include "de.inc"
+#undef HELIX_TEXT
+    return entries;
+}();
 
 // ImGui and slider labels also use printf-style fields. Require identical
 // conversion specifications, including their order, size and precision.
@@ -86,6 +95,9 @@ constexpr bool compatible(std::string_view a, std::string_view b) {
         compatible(text, hu[static_cast<size_t>(Key::id)]), "Missing or incompatible Hungarian key " #id);
 #include "en.inc"
 #undef HELIX_TEXT
+#define HELIX_TEXT(id, text) static_assert(de[static_cast<size_t>(Key::id)] && compatible(text, de[static_cast<size_t>(Key::id)]), "Invalid German key " #id);
+#include "en.inc"
+#undef HELIX_TEXT
 } // namespace detail
 
 #ifdef HELIX_LANGUAGE_MODULES
@@ -94,6 +106,7 @@ const char *lookup(Language language, Key key);
 constexpr const char *lookup(Language language, Key key) {
     const auto i = static_cast<size_t>(key);
     if (i >= detail::en.size()) return "";
+    if (language == Language::German) return detail::de[i];
     return language == Language::Hungarian && detail::hu[i] ? detail::hu[i] : detail::en[i];
 }
 #endif
@@ -110,7 +123,7 @@ inline const char *label(Key key) { return lookup(displayLanguage, key); }
 // For existing provider and tool diagnostics only. Never pass arbitrary chat,
 // code, filenames or model output to this lookup.
 inline const char *message(const char *source, Language language = displayLanguage) {
-    if (language == Language::Hungarian) {
+    if (language != Language::English) {
         for (size_t i = 0; i < detail::en.size(); ++i)
             if (std::string_view(source) == lookup(Language::English, Key(i))) return lookup(language, Key(i));
     }

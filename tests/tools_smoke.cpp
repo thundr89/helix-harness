@@ -11,6 +11,20 @@ int main(int argc, char **argv) {
     namespace fs = std::filesystem;
     using namespace local;
     using namespace std;
+#ifdef HELIX_NATIVE_TRANSLATOR
+    if (argc == 3 && string(argv[1]) == "--translation-pack") try {
+        const auto pack = translationPack(argv[2]);
+        if (string(argv[2]) != translationCode(pack)) return 2;
+        atomic_bool cancel{false};
+        downloadTranslation(pack, cancel);
+        if (!translationInstalled(pack)) return 1;
+        const string english = "The program cannot find the file.";
+        const auto result = translate(english, true, nullptr, pack);
+        const auto back = translate(result, false, nullptr, pack);
+        cout << result << "\n" << back << "\n";
+        return !result.empty() && result != english && back != result && !back.empty() ? 0 : 1;
+    } catch (const exception &e) { cerr << e.what() << "\n"; return 1; }
+#endif
     if (argc == 2 && string(argv[1]) == "--translate") try {
         auto result = translate("Please check the file and explain the error.\n```cpp\nint x=42;\n```", true);
         cout << result << "\n";

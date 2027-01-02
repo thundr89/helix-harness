@@ -4,7 +4,7 @@
 #include "../ui/view.hpp"
 #include <iostream>
 
-int main() {
+int main(int argc, char **argv) {
     if (FAILED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED))) return 2;
     HWND hwnd = CreateWindowW(L"STATIC",L"Settings focus test",WS_OVERLAPPEDWINDOW,
         0,0,1280,800,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
@@ -128,6 +128,35 @@ int main() {
             app.ide = ide;
             app.sideChat = true;
             app.focus = true;
+            settle();
+#ifdef HELIX_NATIVE_TRANSLATOR
+            if (argc == 2 && std::string_view(argv[1]) == "--translation-packs") {
+                app.translatePreviews = true;
+                app.activeTranslation = ide ? local::TranslationPack::French : local::TranslationPack::German;
+                auto &composer = app.chats[app.chat];
+                const std::string original = ide ? "Le programme ne peut pas trouver le fichier." :
+                                                   "Das Programm kann die Datei nicht finden.";
+                composer.draft = original;
+                app.startDraftTranslation(composer, false);
+                if (app.draftTask.valid()) app.draftTask.wait();
+                settle();
+                check(composer.draftBeforeEnglish == original && composer.draft.find("file") != std::string::npos,
+                      "inline draft translated with selected pack and original retained");
+                ImGui::ClearActiveID();
+                composer.draftBeforeEnglish.reset();
+                composer.draft.clear();
+                app.stopTranslations();
+                settle();
+            }
+#endif
+            app.showSettings(View::Page::Languages);
+            settle();
+            check(open() && int(View::Page::Languages) == int(View::Page::Editor) + 1, "Languages below IDE");
+            check(std::string_view(helix::i18n::lookup(helix::i18n::Language::German,
+                  helix::i18n::Key::Languages)) == "Sprachen", "German language module");
+            io.AddKeyEvent(ImGuiKey_Escape, true);
+            frame();
+            io.AddKeyEvent(ImGuiKey_Escape, false);
             settle();
             app.showSettings(View::Page::Mcp);
             settle();

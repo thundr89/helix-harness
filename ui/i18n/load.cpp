@@ -19,9 +19,11 @@ const char *const *load(const wchar_t *file) {
 }
 const char *lookup(Language language, Key key) {
     static const auto en = load(L"en.dll");
+    static const auto de = load(L"de.dll");
     static const auto hu = load(L"hu.dll");
     auto i = static_cast<size_t>(key);
     if (i >= detail::en.size()) return "";
+    if (language == Language::German && de) return de[i];
     if (language == Language::Hungarian && hu) return hu[i];
     return en ? en[i] : detail::en[i];
 }

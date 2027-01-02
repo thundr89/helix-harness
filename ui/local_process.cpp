@@ -160,9 +160,9 @@ string mcpConfig(const fs::path &python, const fs::path &server, const fs::path 
         L"--config",client},65536);
 }
 
-string translate(const string &text, bool toHungarian, const atomic_bool *cancel) {
+string translate(const string &text, bool toLocal, const atomic_bool *cancel, TranslationPack pack) {
 #ifdef HELIX_NATIVE_TRANSLATOR
-    return translateNative(text, toHungarian, cancel);
+    return translateNative(text, toLocal, cancel, pack);
 #else
     throw runtime_error("Install the native translation dependencies and the local translation models (see dev/translation/README.md).");
 #endif

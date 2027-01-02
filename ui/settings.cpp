@@ -477,8 +477,8 @@ void View::settingsPanel() {
     }
     if (!ui::IsPopupOpen(popup))
         return;
-    const char *pages[] = {tr(TextKey::Agent), tr(TextKey::Editor), tr(TextKey::Backends), tr(TextKey::Skills), tr(TextKey::Guardrails), tr(TextKey::General), tr(TextKey::Mcp), tr(TextKey::About)};
-    constexpr const char *glyphs[] = {"\uE8BD", "\uE943", "\uE968", "\uE82D", "\uEA18", "\uE713", "\uE708", "\uE946"};
+    const char *pages[] = {tr(TextKey::Agent), tr(TextKey::Editor), tr(TextKey::Languages), tr(TextKey::Backends), tr(TextKey::Skills), tr(TextKey::Guardrails), tr(TextKey::General), tr(TextKey::Mcp), tr(TextKey::About)};
+    constexpr const char *glyphs[] = {"\uE8BD", "\uE943", "\uE8C1", "\uE968", "\uE82D", "\uEA18", "\uE713", "\uE708", "\uE946"};
     static_assert(IM_ARRAYSIZE(pages) == IM_ARRAYSIZE(glyphs));
     auto &p = draftSettings;
     const float w = clamp(W * .58f, 728.f, 1040.f);
@@ -587,27 +587,76 @@ void View::settingsPanel() {
             ui::TextWrapped("%s", tr(TextKey::AboutFiles));
             break;
         }
-        case Page::General: {
-            const char *languages[] = {"English", "Magyar"};
-            int selected = p.uiLanguage == helix::i18n::Language::Hungarian ? 1 : 0;
+        case Page::Languages: {
+            const char *languages[] = {"English", "Magyar", "Deutsch"};
+            int selected = int(p.uiLanguage);
             ui::TextUnformatted(tr(TextKey::Language));
-            ui::SetNextItemWidth(210.f);
+            ui::SetNextItemWidth(240.f);
             if (ui::Combo("##uiLanguage", &selected, languages, IM_ARRAYSIZE(languages)))
-                p.uiLanguage = selected ? helix::i18n::Language::Hungarian : helix::i18n::Language::English;
+                p.uiLanguage = static_cast<i18n::Language>(selected);
             ui::TextDisabled("%s", tr(TextKey::LanguageHint));
-            ui::Separator();
+            ui::SeparatorText(tr(TextKey::OnnxTranslation));
+#ifdef HELIX_NATIVE_TRANSLATOR
+            if (packDownload.valid() && packDownload.wait_for(chrono::seconds(0)) == future_status::ready) {
+                try {
+                    packDownload.get();
+                    packDownloaded = true;
+                } catch (const exception &error) {
+                    if (!downloadCancel.load()) packError = error.what();
+                }
+            }
+            ui::Checkbox(tr(TextKey::Previews), &p.translatePreviews);
+            const char *names[] = {"Magyar ↔ English", "Deutsch ↔ English", "Français ↔ English"};
+            bool installed[IM_ARRAYSIZE(names)]{};
+            for (int i = 0; i < IM_ARRAYSIZE(names); ++i)
+                installed[i] = local::translationInstalled(static_cast<local::TranslationPack>(i));
+            ui::TextUnformatted(tr(TextKey::ActiveTranslationPack));
+            ui::SetNextItemWidth(240.f);
+            if (ui::BeginCombo("##activeTranslation", names[int(p.activeTranslation)])) {
+                for (int i = 0; i < IM_ARRAYSIZE(names); ++i) {
+                    ui::BeginDisabled(!installed[i]);
+                    if (ui::Selectable(names[i], int(p.activeTranslation) == i))
+                        p.activeTranslation = static_cast<local::TranslationPack>(i);
+                    ui::EndDisabled();
+                }
+                ui::EndCombo();
+            }
+            ui::SeparatorText(tr(TextKey::TranslationPacks));
+            for (int i = 0; i < IM_ARRAYSIZE(names); ++i) {
+                ui::PushID(i);
+                ui::TextUnformatted(names[i]);
+                ui::SameLine(230.f);
+                if (installed[i]) ui::TextDisabled("%s", tr(TextKey::TranslationInstalled));
+                else {
+                    ui::BeginDisabled(packDownload.valid());
+                    if (ui::Button(tr(TextKey::DownloadTranslationPack))) {
+                        packDownloaded = false;
+                        packError.clear();
+                        downloadCancel.store(false);
+                        packDownload = std::async(std::launch::async, local::downloadTranslation,
+                                                  static_cast<local::TranslationPack>(i), std::cref(downloadCancel));
+                    }
+                    ui::EndDisabled();
+                }
+                ui::PopID();
+            }
+            if (packDownload.valid()) {
+                ui::TextDisabled("%s", tr(TextKey::TranslationDownloading));
+                if (ui::Button(tr(TextKey::CancelTranslationDownload))) downloadCancel.store(true);
+            }
+            if (packDownloaded) ui::TextDisabled("%s", tr(TextKey::TranslationDownloadComplete));
+            if (!packError.empty()) ui::TextWrapped("%s", packError.c_str());
+#else
+            ui::TextDisabled("%s", tr(TextKey::PreviewMissing));
+#endif
+            break;
+        }
+        case Page::General: {
             ui::Checkbox(tr(TextKey::DarkTheme), &p.dark);
             ui::Checkbox(tr(TextKey::Sidebar), &p.sidebar);
             ui::Checkbox(tr(TextKey::Metrics), &p.showMetrics);
             ui::Checkbox(tr(TextKey::Monitor), &p.showMonitor);
-#ifdef HELIX_NATIVE_TRANSLATOR
-            ui::Checkbox(tr(TextKey::Previews), &p.translatePreviews);
-            ui::TextDisabled("%s", p.translatePreviews
-                                 ? tr(TextKey::PreviewOn)
-                                 : tr(TextKey::PreviewOff));
-#else
-            ui::TextDisabled("%s", tr(TextKey::PreviewMissing));
-#endif
+
             ui::Spacing();
             overlayMenu();
             refreshOverlay = false;
@@ -691,9 +740,9 @@ void View::settingsPanel() {
                     llm.setProfile(p.profile);
                 // LANG-01: switch turned off -> cancel in-flight previews, drop late
                 // results and release translation sessions (the coding model stays).
-                const bool translateOff = translatePreviews && !p.translatePreviews;
+                const bool translationChanged = (translatePreviews && !p.translatePreviews) || activeTranslation != p.activeTranslation;
                 static_cast<Preferences &>(*this) = p;
-                if (translateOff)
+                if (translationChanged)
                     stopTranslations();
                 if (skillsChanged) {
                     string prefix;

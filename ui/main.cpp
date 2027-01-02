@@ -170,6 +170,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
                                                  : 32,
                                   QS_ALLINPUT);
     }
+    app.downloadCancel.store(true);
     app.finishTranslations();
     app.chatMarkdown.clear();
     app.artifact.clear();

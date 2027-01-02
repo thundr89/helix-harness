@@ -21,6 +21,7 @@ int main() {
     using helix::i18n::Language;
     using helix::i18n::Key;
     base.uiLanguage = Language::Hungarian;
+    base.activeTranslation = local::TranslationPack::French;
     check(!base.cpuRanker, "CPU ranker defaults off");
     check(base.buildTriage && base.changeReview, "build triage and change review default on");
     base.cpuRanker = true;
@@ -50,7 +51,7 @@ int main() {
     check(helix::i18n::format(restarted.uiLanguage, Key::Range, 10, 15, 20) ==
           "10–15. sor, összesen 20", "format numbered fields");
     std::string unknown = out.str();
-    unknown.replace(unknown.find(" hu\n"), 3, " zz");
+    unknown.replace(unknown.find(" hu fr\n"), 3, " zz");
     std::istringstream unsupported(unknown);
     Preferences fallback = restarted;
     fallback.read(unsupported);
@@ -63,6 +64,8 @@ int main() {
     Preferences again;
     std::istringstream in2(out2.str());
     again.read(in2);
+    check(again.activeTranslation == local::TranslationPack::French, "Independent translator choice");
+    check(helix::i18n::parse("de") == Language::German, "German locale");
     check(again.translatePreviews, "on survives restart");
 
     check(again.uiLanguage == Language::Hungarian, "preview switch independent of language");

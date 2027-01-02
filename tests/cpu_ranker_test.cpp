@@ -1,4 +1,5 @@
 #include <helix/agent_core.hpp>
+#include <helix/build_triage.hpp>
 #include <helix/cpu_ranker.hpp>
 #include <iostream>
 #include <helix/read_tools.hpp>
@@ -110,6 +111,33 @@ int main() {
             !backend.last_tool_output.starts_with("test.cpp:1:")) {
             filesystem::remove_all(root);
             return 8;
+        }
+    }
+
+    // Uncertain build/script failure log ranking via AppContainer CPU ranker
+    {
+        string noisy_log;
+        for (int i = 1; i <= 14; ++i) {
+            noisy_log += "INFO step " + to_string(i) + ": checking workspace cache entry\n";
+        }
+        noisy_log += "INFO loading environment settings from local profile\n";
+        noisy_log += "RuntimeError: database connection refused on port 5432\n";
+        noisy_log += "INFO flushing telemetry buffer before exit\n";
+        auto cands = helix::extract_uncertain_error_candidates(noisy_log, 20);
+        if (cands.size() < 5) return 9;
+        auto rstat = helix::rank_search_hits(
+            "Which log line shows the root cause error, exception, or failure?",
+            cands, cancel, chrono::steady_clock::now() + chrono::seconds(5));
+        auto formatted = helix::format_ranked_log_triage(cands, cands.size(), 5);
+        cout << "triage_rank: " << rstat << " -> " << cands.front() << endl;
+        bool in_top3 = false;
+        for (size_t i = 0; i < min<size_t>(3, cands.size()); ++i) {
+            if (cands[i].find("RuntimeError: database connection refused") != string::npos) in_top3 = true;
+        }
+        if (!rstat.starts_with("ranked ") || !in_top3 ||
+            formatted.find("[Build error triage (CPU ranked):") == string::npos) {
+            filesystem::remove_all(root);
+            return 10;
         }
     }
     filesystem::remove_all(root);

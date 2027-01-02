@@ -25,7 +25,7 @@ class ShellTools {
     ShellExecResult execute(const std::string &tool, const JsonValue &args, int token_limit,
                             const std::atomic<bool> &cancel,
                             Clock::time_point deadline = Clock::time_point::max(), bool powershell = false,
-                            bool enable_triage = true) const;
+                            bool enable_triage = true, bool enable_cpu_ranker = false) const;
 
   private:
     std::filesystem::path root_;

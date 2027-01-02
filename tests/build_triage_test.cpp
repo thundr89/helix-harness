@@ -93,6 +93,38 @@ int main() {
             "No compiler diagnostics here.\n";
         auto res = triage_build_output(log, ws);
         check(res.groups.empty() && res.summary.empty() && res.signature.empty(), "no false positives on plain output");
+        check(extract_uncertain_error_candidates(log).empty(), "short log skips CPU ranker candidate extraction");
+    }
+
+    // 5. Uncertain unstructured failure log candidate extraction & formatting
+    {
+        std::string log;
+        for (int i = 1; i <= 15; ++i) {
+            log += "INFO step " + std::to_string(i) + ": preparing build step artifact\n";
+        }
+        log += "----------------------------------------\n";
+        log += "Traceback (most recent call last):\n";
+        log += "  File \"scripts/gen.py\", line 44, in main\n";
+        log += "RuntimeError: schema validation failed for widget_v2\n";
+        log += "RuntimeError: schema validation failed for widget_v2\n";  // duplicate
+        log += "Cleanup finished with status 1\n";
+
+        auto res = triage_build_output(log, ws);
+        check(res.groups.empty(), "unstructured Python log yields 0 rule-based build groups");
+        auto cands = extract_uncertain_error_candidates(log, 20);
+        check(cands.size() >= 3 && cands.size() <= 20, "extracted bounded deduplicated candidates");
+        bool has_runtime_err = false;
+        int runtime_err_count = 0;
+        for (const auto& c : cands) {
+            if (c.find("RuntimeError: schema validation failed") != std::string::npos) {
+                has_runtime_err = true;
+                ++runtime_err_count;
+            }
+        }
+        check(has_runtime_err && runtime_err_count == 1, "root cause line extracted once without duplicates");
+        auto formatted = format_ranked_log_triage(cands, cands.size(), 5);
+        check(formatted.find("[Build error triage (CPU ranked): top 5 of ") != std::string::npos,
+              "ranked triage summary header formatted");
     }
 
     if (failed == 0) {

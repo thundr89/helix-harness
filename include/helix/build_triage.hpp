@@ -33,4 +33,15 @@ BuildTriageResult triage_build_output(const std::string& raw_output,
                                       const std::filesystem::path& workspace_root = {},
                                       size_t max_groups = 12);
 
+/// Extracts up to `max_candidates` (default 20) deduplicated, line-numbered candidate
+/// log lines from an unrecognized failure log for optional CPU-ranker scoring.
+/// Returns empty if the log is too short to benefit from ranking.
+std::vector<std::string> extract_uncertain_error_candidates(const std::string& raw_output,
+                                                            size_t max_candidates = 20);
+
+/// Formats the top `max_shown` (default 5) CPU-ranked candidate log lines into a compact summary.
+std::string format_ranked_log_triage(const std::vector<std::string>& ranked_candidates,
+                                     size_t total_candidates,
+                                     size_t max_shown = 5);
+
 }  // namespace helix

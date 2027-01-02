@@ -496,7 +496,7 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                             std::chrono::duration<double>(budget.max_wall_seconds));
                         auto run = ShellTools(perm_.workspace_root()).execute(call.name, vr.parsed_args,
                             vr.matched_spec->output_token_limit, cancel_requested_, end, ps_active_,
-                            budget.build_triage);
+                            budget.build_triage, budget.cpu_ranker);
                         if (!run.triage_status.empty() && cb.on_subagent) {
                             cb.on_subagent("Build triage", run.triage_status);
                         }

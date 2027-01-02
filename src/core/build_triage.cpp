@@ -482,4 +482,98 @@ BuildTriageResult triage_build_output(const std::string& raw_output,
     return res;
 }
 
+std::vector<std::string> extract_uncertain_error_candidates(const std::string& raw_output,
+                                                            size_t max_candidates) {
+    std::vector<std::string> out;
+    if (raw_output.empty() || max_candidates == 0) return out;
+
+    struct RawLine {
+        int lineno = 0;
+        std::string text;
+        std::string low;
+    };
+    std::vector<RawLine> non_empty;
+    {
+        std::istringstream iss(raw_output);
+        std::string line;
+        int lineno = 0;
+        while (std::getline(iss, line)) {
+            ++lineno;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            std::string t = trim(line);
+            if (t.size() < 4) continue;
+            // Skip pure separator lines like "-----" or "====="
+            bool all_punct = true;
+            for (unsigned char c : t) {
+                if (std::isalnum(c)) {
+                    all_punct = false;
+                    break;
+                }
+            }
+            if (all_punct) continue;
+            std::string low = to_lower_ascii(t);
+            if (is_note_line(low)) continue;
+            non_empty.push_back({lineno, std::move(t), std::move(low)});
+        }
+    }
+
+    // Short logs already fit completely in the tool output; skip CPU ranking overhead.
+    if (non_empty.size() < 8 && raw_output.size() < 1200) return out;
+
+    auto looks_suspicious = [](const std::string& low) {
+        static constexpr std::string_view kSignals[] = {
+            "error", "fail", "exception", "traceback", "panic", "abort", "assert",
+            "denied", "missing", "not found", "cannot", "unable", "undefined",
+            "invalid", "timeout", "timed out", "segfault", "killed", "fatal",
+            "refused", "corrupt", "mismatch", "unresolved", "no such file",
+        };
+        for (const auto kw : kSignals) {
+            if (low.find(kw) != std::string::npos) return true;
+        }
+        return false;
+    };
+
+    std::unordered_map<std::string, bool> seen;
+    auto push_line = [&](const RawLine& rl) {
+        if (out.size() >= max_candidates) return;
+        if (seen.contains(rl.low)) return;
+        seen.emplace(rl.low, true);
+        out.push_back("L" + std::to_string(rl.lineno) + ": " + clip(rl.text, 200));
+    };
+
+    // Pass 1: suspicious lines (scan from the end first so trailing failures win if > max_candidates).
+    std::vector<size_t> suspicious_idx;
+    for (size_t i = 0; i < non_empty.size(); ++i) {
+        if (looks_suspicious(non_empty[i].low)) suspicious_idx.push_back(i);
+    }
+    if (suspicious_idx.size() > max_candidates) {
+        const size_t start = suspicious_idx.size() - max_candidates;
+        for (size_t i = start; i < suspicious_idx.size(); ++i) push_line(non_empty[suspicious_idx[i]]);
+    } else {
+        for (size_t idx : suspicious_idx) push_line(non_empty[idx]);
+    }
+
+    // Pass 2: fill remaining slots with tail lines (root causes in unstructured logs often sit near the end).
+    for (size_t i = non_empty.size(); i > 0 && out.size() < max_candidates; --i) {
+        push_line(non_empty[i - 1]);
+    }
+
+    if (out.size() < 2) out.clear();
+    return out;
+}
+
+std::string format_ranked_log_triage(const std::vector<std::string>& ranked_candidates,
+                                     size_t total_candidates,
+                                     size_t max_shown) {
+    if (ranked_candidates.empty() || max_shown == 0) return {};
+    const size_t shown = std::min(ranked_candidates.size(), max_shown);
+    std::ostringstream oss;
+    oss << "[Build error triage (CPU ranked): top " << shown << " of " << total_candidates
+        << " candidate lines]\n";
+    for (size_t i = 0; i < shown; ++i) {
+        oss << (i + 1) << ". " << ranked_candidates[i] << "\n";
+    }
+    return oss.str();
+}
+
 }  // namespace helix

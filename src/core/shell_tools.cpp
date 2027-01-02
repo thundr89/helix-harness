@@ -714,7 +714,7 @@ bool ShellTools::probe_powershell(const atomic<bool>& cancel) {
 
 ShellExecResult ShellTools::execute(const string &tool, const JsonValue &args, int token_limit,
                                     const atomic<bool> &cancel, Clock::time_point deadline, bool powershell,
-                                    bool enable_triage) const {
+                                    bool enable_triage, bool enable_cpu_ranker) const {
     ShellExecResult result;
     string error;
     try {
@@ -802,6 +802,20 @@ ShellExecResult ShellTools::execute(const string &tool, const JsonValue &args, i
         if (!triage.groups.empty()) {
             result.triage_status = to_string(triage.groups.size()) + " unique (" +
                                    to_string(triage.total_errors) + " total)";
+        } else if (enable_cpu_ranker && !cancel.load() && Clock::now() < deadline) {
+            auto candidates = extract_uncertain_error_candidates(result.raw_output, 20);
+            if (!candidates.empty()) {
+                const auto total = candidates.size();
+                const auto rstatus = rank_search_hits(
+                    "Which log line shows the root cause error, exception, or failure?",
+                    candidates, cancel, deadline);
+                if (rstatus.starts_with("ranked ")) {
+                    triage.summary = format_ranked_log_triage(candidates, total, 5);
+                    triage.signature = candidates.front().substr(0, 120);
+                    result.triage_status = "CPU ranked top " + to_string(min<size_t>(5, candidates.size())) +
+                                           " (" + rstatus + ")";
+                }
+            }
         }
     }
     string summary = triage.summary;

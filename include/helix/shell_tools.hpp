@@ -9,7 +9,7 @@ namespace helix {
 struct ShellExecResult {
     bool launched = false, timed_out = false, cancelled = false;
     int exit_code = -1;
-    std::string raw_output, error_signature, missing_program;
+    std::string raw_output, error_signature, missing_program, triage_status;
     ToolOutput tool_output;
 };
 
@@ -24,7 +24,8 @@ class ShellTools {
     static std::string invalid(const std::string &tool, const JsonValue &args);
     ShellExecResult execute(const std::string &tool, const JsonValue &args, int token_limit,
                             const std::atomic<bool> &cancel,
-                            Clock::time_point deadline = Clock::time_point::max(), bool powershell = false) const;
+                            Clock::time_point deadline = Clock::time_point::max(), bool powershell = false,
+                            bool enable_triage = true) const;
 
   private:
     std::filesystem::path root_;

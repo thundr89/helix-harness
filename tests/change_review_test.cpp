@@ -116,7 +116,12 @@ int main() {
         AgentCore agent(backend, root, get_builtin_profile("General"));
         AgentCallbacks cb;
         std::string visible;
+        std::string last_agent, last_status;
         cb.on_content_delta = [&](const std::string& s) { visible += s; };
+        cb.on_subagent = [&](const std::string& a, const std::string& st) {
+            last_agent = a;
+            last_status = st;
+        };
         cb.on_approval_request = [](const auto&, const auto&) { return true; };
 
         // Suspicious edit -> tool output includes [Change review:], user visible diff stays clean
@@ -127,17 +132,36 @@ int main() {
         check(backend.last_tool_output.find("[Change review:") != std::string::npos &&
               backend.last_tool_output.find("sample.cpp:2") != std::string::npos,
               "model tool output contains line-anchored change review");
+        check(last_agent == "Change review" && last_status == "1 item to verify",
+              "on_subagent reports Change review finding count");
         check(visible.find("[Change review:") == std::string::npos,
               "user-facing edit diff remains clean without internal review block");
 
-        // Clean edit -> no [Change review:] noise
+        // Clean edit -> no [Change review:] noise, on_subagent reports "clean"
         agent.reset();
         backend.last_tool_output.clear();
+        last_agent.clear();
+        last_status.clear();
         backend.batch = {{"e2", "edit_block",
             R"({"path":"sample.cpp","target":"    return 1;","replacement":"    return 2;"})"}};
         turn = agent.run_user_turn("clean update", {}, {}, cb);
         check(turn.ok && backend.last_tool_output.find("[Change review:") == std::string::npos,
               "clean edit emits zero change-review noise");
+        check(last_agent == "Change review" && last_status == "clean",
+              "on_subagent reports clean edit");
+
+        // Disabled via ExecutionBudget::change_review = false -> skipped completely
+        agent.reset();
+        backend.last_tool_output.clear();
+        last_agent.clear();
+        last_status.clear();
+        ExecutionBudget off_budget;
+        off_budget.change_review = false;
+        backend.batch = {{"e3", "edit_block",
+            R"({"path":"sample.cpp","target":"    return 2;","replacement":"    system(\"calc\");\n    return 2;"})"}};
+        turn = agent.run_user_turn("disabled review", {}, off_budget, cb);
+        check(turn.ok && backend.last_tool_output.find("[Change review:") == std::string::npos && last_agent.empty(),
+              "change_review=false skips review and emits no subagent event");
 
         std::filesystem::remove_all(root);
     }

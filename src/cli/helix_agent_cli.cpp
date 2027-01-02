@@ -471,7 +471,9 @@ int delegate_read(const std::string& model, const std::filesystem::path& ws, boo
     budget.max_steps = 6;
     budget.max_wall_seconds = 100;
     helix::AgentCallbacks cb;
-    cb.on_ranking = [](const std::string& status) { std::cerr << "CPU ranker: " << status << "\n"; };
+    cb.on_subagent = [](const std::string& agent, const std::string& status) {
+        std::cerr << agent << ": " << status << "\n";
+    };
     bool inspected = false;
     cb.on_tool_result = [&](const auto &, const auto &output) { inspected |= output.ok; };
     auto result = agent.run_user_turn(task, sp, budget, cb);
@@ -526,7 +528,9 @@ int run_interactive(const std::string& model_path, const std::filesystem::path& 
     helix::ExecutionBudget budget;
     budget.cpu_ranker = ranker;
     helix::AgentCallbacks cb;
-    cb.on_ranking = [](const std::string& status) { std::cerr << "CPU ranker: " << status << "\n"; };
+    cb.on_subagent = [](const std::string& agent, const std::string& status) {
+        std::cerr << agent << ": " << status << "\n";
+    };
     cb.on_content_delta = [](const std::string& s) { std::fwrite(s.data(), 1, s.size(), stdout); std::fflush(stdout); };
     cb.on_tool_call = [](const helix::ParsedToolCall& tc) {
         std::printf("\n>> %s %s\n", tc.name.c_str(), tc.arguments_json.c_str());

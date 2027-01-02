@@ -713,7 +713,8 @@ bool ShellTools::probe_powershell(const atomic<bool>& cancel) {
 }
 
 ShellExecResult ShellTools::execute(const string &tool, const JsonValue &args, int token_limit,
-                                    const atomic<bool> &cancel, Clock::time_point deadline, bool powershell) const {
+                                    const atomic<bool> &cancel, Clock::time_point deadline, bool powershell,
+                                    bool enable_triage) const {
     ShellExecResult result;
     string error;
     try {
@@ -796,8 +797,12 @@ ShellExecResult ShellTools::execute(const string &tool, const JsonValue &args, i
     string status = error.empty() ? "exit=" + to_string(result.exit_code) : "error: " + error;
     const auto limit = size_t(clamp(token_limit, 128, 10000)) * 3;
     BuildTriageResult triage;
-    if (!ok && !result.raw_output.empty()) {
+    if (enable_triage && !ok && !result.raw_output.empty()) {
         triage = triage_build_output(result.raw_output, root_);
+        if (!triage.groups.empty()) {
+            result.triage_status = to_string(triage.groups.size()) + " unique (" +
+                                   to_string(triage.total_errors) + " total)";
+        }
     }
     string summary = triage.summary;
     auto data = result.raw_output;

@@ -26,6 +26,8 @@ struct ExecutionBudget {
     double max_wall_seconds = 120.0;
     int64_t max_total_tokens = 24000;
     bool cpu_ranker = false;
+    bool build_triage = true;
+    bool change_review = true;
 };
 
 struct AgentCallbacks {
@@ -41,6 +43,8 @@ struct AgentCallbacks {
     /// Invoked when PermissionManager returns RequireApproval; return true to approve.
     std::function<bool(const ParsedToolCall&, const PermissionResult&)> on_approval_request;
     std::function<void(const std::string&)> on_ranking;
+    /// Unified status callback for local subagents (e.g. "CPU ranker", "Build triage", "Change review").
+    std::function<void(const std::string& agent, const std::string& status)> on_subagent;
 };
 
 struct AgentTurnResult {

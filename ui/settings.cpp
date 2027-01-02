@@ -116,13 +116,18 @@ void agentPage(Preferences &p) {
     ui::Checkbox(uiText(UiKey::UiThinking), &p.thinking);
     ui::BeginDisabled(!p.agentMode);
     profileEditor(p);
-#ifdef HELIX_CPU_RANKER
     const bool hu = p.uiLanguage == helix::i18n::Language::Hungarian;
+    ui::Spacing();
+    ui::SeparatorText(hu ? "Segédagentek" : "Subagents");
+#ifdef HELIX_CPU_RANKER
     ui::Checkbox(hu ? "Kódkeresési találatok rangsorolása CPU-n" : "Rank code search results on CPU", &p.cpuRanker);
     if (p.cpuRanker && p.provider().id == "strata")
         ui::TextWrapped("%s", hu ? "A Strata lapzárolt szakértői gyorsítótára legfeljebb 2 GiB lesz. A modell újratöltődik."
                                : "Strata will reload with a 2 GiB cap on the page-locked expert cache.");
 #endif
+    ui::Checkbox(hu ? "Fordítási hibák csoportosítása (Build triage)" : "Group compiler and build errors (Build triage)", &p.buildTriage);
+    ui::Checkbox(hu ? "Szerkesztések automatikus ellenőrzése (Change review)" : "Review edits for risks (Change review)", &p.changeReview);
+    ui::Spacing();
     slider(uiText(UiKey::UiStepsPerTurn), p.steps, 1, 32);
     slider(uiText(UiKey::UiTimePerTurn), p.timeout, 30, 600, uiText(UiKey::UiDS));
     slider(uiText(UiKey::UiTokensPerAgentStep), p.agentTokens, 256, 8192);

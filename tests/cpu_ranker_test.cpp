@@ -85,12 +85,14 @@ int main() {
         budget.cpu_ranker = true;
         budget.local_read_only = true;
         helix::AgentCallbacks cb;
-        string rank_status;
+        string rank_status, sub_agent, sub_status;
         cb.on_ranking = [&](const string& s) { rank_status = s; };
+        cb.on_subagent = [&](const string& a, const string& s) { sub_agent = a; sub_status = s; };
         backend.batch = {{"c1", "search_code", R"({"query":"sample_"})"}};
         auto turn = agent.run_user_turn(query, {}, budget, cb);
         cout << "agent(on): " << rank_status << " -> " << backend.last_tool_output << endl;
         if (!turn.ok || !rank_status.starts_with("ranked 2") ||
+            sub_agent != "CPU ranker" || sub_status != rank_status ||
             !backend.last_tool_output.starts_with("test.cpp:2:")) {
             filesystem::remove_all(root);
             return 7;

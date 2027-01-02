@@ -22,7 +22,10 @@ int main() {
     using helix::i18n::Key;
     base.uiLanguage = Language::Hungarian;
     check(!base.cpuRanker, "CPU ranker defaults off");
+    check(base.buildTriage && base.changeReview, "build triage and change review default on");
     base.cpuRanker = true;
+    base.buildTriage = false;
+    base.changeReview = false;
     base.translatePreviews = false;
     base.fontSize = 20;
     base.profile = "General";
@@ -34,6 +37,7 @@ int main() {
     std::istringstream in(out.str());
     restarted.read(in);
     check(restarted.cpuRanker, "CPU ranker persists");
+    check(!restarted.buildTriage && !restarted.changeReview, "subagent switches persist off");
     check(restarted.mcp == base.mcp, "MCP configuration round trip");
     check(restarted.models.at("compatible") == base.models.at("compatible"), "compatible endpoint round trip");
     check(!restarted.translatePreviews, "off survives restart");
@@ -67,6 +71,7 @@ int main() {
     std::istringstream legacyIn("ui-v1 1 1 1 1 0 1 18 4 8 180 2048 4096 0.20 HELIX-Engine basalt 0 0\n");
     legacy.read(legacyIn);
     check(legacy.translatePreviews, "legacy file defaults on");
+    check(legacy.buildTriage && legacy.changeReview && !legacy.cpuRanker, "legacy subagent defaults");
 
     check(legacy.uiLanguage == Language::English, "legacy UI language defaults to English");
     // A corrupt first line leaves the current values untouched.

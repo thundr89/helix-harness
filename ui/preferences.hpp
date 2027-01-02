@@ -45,6 +45,8 @@ struct Preferences {
     bool agentMode = true, thinking = false, whitespace = false, syntax = true;
     bool externalGit = false, powershell = false;
     bool cpuRanker = false;
+    bool buildTriage = true;
+    bool changeReview = true;
     bool translatePreviews = true; // LANG-01: persistent switch for all HU<->EN previews
     int fontSize = 18, tabSize = 4;
     int steps = 8, timeout = 180, agentTokens = 2048, chatTokens = 4096;
@@ -131,6 +133,8 @@ struct Preferences {
             << ' ' << provider().id << ' ' << showMonitor << ' ' << externalGit << ' ' << powershell
             << ' ' << translatePreviews << ' ' << helix::i18n::code(uiLanguage) << '\n';
         out << "cpu-ranker " << cpuRanker << '\n';
+        out << "build-triage " << buildTriage << '\n';
+        out << "change-review " << changeReview << '\n';
         out << "mcp " << mcp.client << ' ' << std::quoted(mcp.model) << ' ' << std::quoted(mcp.workspace)
             << ' ' << std::quoted(mcp.cli) << ' ' << std::quoted(mcp.python) << '\n';
         for (const auto &[id, m] : models) {
@@ -158,6 +162,8 @@ struct Preferences {
         std::istringstream ui(row);
         Preferences p = *this;
         p.cpuRanker = false;
+        p.buildTriage = true;
+        p.changeReview = true;
         if (!(ui >> version >> p.sidebar >> p.sideChat >> p.showMetrics >> p.agentMode >> p.whitespace >>
               p.syntax >> p.fontSize >> p.tabSize >> p.steps >> p.timeout >> p.agentTokens >> p.chatTokens >>
               p.temperature >> p.profile >> id) ||
@@ -189,6 +195,14 @@ struct Preferences {
             std::istringstream line(row);
             if (row.starts_with("cpu-ranker ")) {
                 p.cpuRanker = row == "cpu-ranker 1";
+                continue;
+            }
+            if (row.starts_with("build-triage ")) {
+                p.buildTriage = row == "build-triage 1";
+                continue;
+            }
+            if (row.starts_with("change-review ")) {
+                p.changeReview = row == "change-review 1";
                 continue;
             }
             if (row.starts_with("mcp ")) {

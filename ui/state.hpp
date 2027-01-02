@@ -665,6 +665,8 @@ struct Runtime {
 #ifdef HELIX_CPU_RANKER
                     budget.cpu_ranker = request.cpuRanker;
 #endif
+                    budget.build_triage = request.buildTriage;
+                    budget.change_review = request.changeReview;
                     budget.max_wall_seconds = request.timeout;
 
                     AgentCallbacks cb;
@@ -680,10 +682,10 @@ struct Runtime {
                         lock_guard lock(gate);
                         pending += s;
                     };
-                    cb.on_ranking = [this](const string& status) {
-                        pushLog("CPU ranker: " + status);
+                    cb.on_subagent = [this](const string& agent, const string& status) {
+                        pushLog(agent + ": " + status);
                         lock_guard lock(gate);
-                        detail.event("CPU ranker", status);
+                        detail.event(agent, status);
                     };
                     cb.on_tool_call = [this](const ParsedToolCall &tc) {
                         recording.event("tool_call",tc.arguments_json,"requested",tc.name,tc.call_id);

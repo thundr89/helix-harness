@@ -17,7 +17,8 @@ public:
     ToolOutput execute_edit_block(TransactionId tx_id,
                                   const JsonValue& parsed_args,
                                   const std::filesystem::path& resolved_path,
-                                  int output_token_limit) const;
+                                  int output_token_limit,
+                                  bool enable_review = true) const;
 
 private:
     std::filesystem::path workspace_root_;

@@ -85,7 +85,8 @@ EditTools::EditTools(std::filesystem::path workspace_root, SnapshotManager& snap
 ToolOutput EditTools::execute_edit_block(TransactionId tx_id,
                                          const JsonValue& parsed_args,
                                          const std::filesystem::path& resolved_path,
-                                         int output_token_limit) const {
+                                         int output_token_limit,
+                                         bool enable_review) const {
     if (!guardrails::writable(workspace_root_, resolved_path))
         return {false, "Guardrails: read-only path", false, {}};
     const JsonValue* tv = parsed_args.get("target");
@@ -162,13 +163,21 @@ ToolOutput EditTools::execute_edit_block(TransactionId tx_id,
     } else {
         report += " (line " + std::to_string(start_line) + ", diff unavailable)\n\n";
     }
-    if (const auto review = review_edit_change(path, target, replacement, start_line); !review.summary.empty()) {
-        msg += review.summary;
+    std::string review_status;
+    if (enable_review) {
+        const auto review = review_edit_change(path, target, replacement, start_line);
+        if (!review.summary.empty()) {
+            msg += review.summary;
+            review_status = std::to_string(review.findings.size()) +
+                            (review.findings.size() == 1 ? " item to verify" : " items to verify");
+        } else {
+            review_status = "clean";
+        }
     }
     const size_t byte_limit = static_cast<size_t>(std::max(128, output_token_limit)) * 7 / 2;
     const bool truncated = msg.size() > byte_limit;
     if (truncated) msg.resize(byte_limit);
-    return {true, std::move(msg), truncated, {}, std::move(report)};
+    return {true, std::move(msg), truncated, {}, std::move(report), std::move(review_status)};
 }
 
 }  // namespace helix

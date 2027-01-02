@@ -16,6 +16,7 @@ struct ToolOutput {
     bool truncated = false;
     std::string full_log_path;  // populated when truncated
     std::string edit_report{};  // user-facing diff, never inserted into model tool context
+    std::string review_status{}; // subagent status for UI/log, never inserted into model tool context
 };
 
 using SearchRanker = std::function<void(std::vector<std::string>&)>;

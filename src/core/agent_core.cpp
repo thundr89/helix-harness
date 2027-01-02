@@ -125,6 +125,7 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                 std::chrono::duration<double>(budget.max_wall_seconds));
             auto status = rank_search_hits(user_text, hits, cancel_requested_, deadline);
             if (cb.on_ranking) cb.on_ranking(status);
+            if (cb.on_subagent) cb.on_subagent("CPU ranker", status);
         };
     }
     auto turn_tools = tool_schemas_;
@@ -494,7 +495,11 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                         const auto end = t0 + std::chrono::duration_cast<Clock::duration>(
                             std::chrono::duration<double>(budget.max_wall_seconds));
                         auto run = ShellTools(perm_.workspace_root()).execute(call.name, vr.parsed_args,
-                            vr.matched_spec->output_token_limit, cancel_requested_, end, ps_active_);
+                            vr.matched_spec->output_token_limit, cancel_requested_, end, ps_active_,
+                            budget.build_triage);
+                        if (!run.triage_status.empty() && cb.on_subagent) {
+                            cb.on_subagent("Build triage", run.triage_status);
+                        }
                         tout = std::move(run.tool_output);
                         if (!run.missing_program.empty() && missing_programs_.insert(run.missing_program).second) {
                             const auto note = "\nUnavailable in the sandbox: " + run.missing_program +
@@ -513,7 +518,11 @@ AgentTurnResult AgentCore::run_user_turn(const std::string& user_text,
                             result.tx_id = snapshots_.begin_transaction("turn_" + std::to_string(req_id));
                         }
                         const int limit = vr.matched_spec ? vr.matched_spec->output_token_limit : 500;
-                        tout = edit_tools_.execute_edit_block(result.tx_id, vr.parsed_args, pr.resolved_path, limit);
+                        tout = edit_tools_.execute_edit_block(result.tx_id, vr.parsed_args, pr.resolved_path, limit,
+                                                               budget.change_review);
+                        if (tout.ok && !tout.review_status.empty() && cb.on_subagent) {
+                            cb.on_subagent("Change review", tout.review_status);
+                        }
                         if (tout.ok) {
                             ++result.tool_calls_executed;
                             std::string post_hash, post_bytes;

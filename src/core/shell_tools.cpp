@@ -1,4 +1,5 @@
 #include "helix/shell_tools.hpp"
+#include "helix/build_triage.hpp"
 #include "helix/cpu_ranker.hpp"
 #include <nlohmann/json.hpp>
 #include <numeric>
@@ -791,22 +792,48 @@ ShellExecResult ShellTools::execute(const string &tool, const JsonValue &args, i
     for (auto &c : result.raw_output)
         if (static_cast<unsigned char>(c) < 32 && c != '\n' && c != '\t' && c != '\r')
             c = ' ';
+    bool ok = error.empty() && result.exit_code == 0;
+    string status = error.empty() ? "exit=" + to_string(result.exit_code) : "error: " + error;
     const auto limit = size_t(clamp(token_limit, 128, 10000)) * 3;
+    BuildTriageResult triage;
+    if (!ok && !result.raw_output.empty()) {
+        triage = triage_build_output(result.raw_output, root_);
+    }
+    string summary = triage.summary;
     auto data = result.raw_output;
-    bool truncated = data.size() > limit;
-    if (truncated)
-        data = data.substr(0, limit / 4) + "\n[...truncated...]\n" + data.substr(data.size() - limit * 3 / 4);
+    bool truncated = false;
+    if (!summary.empty()) {
+        const size_t raw_budget = summary.size() + 64 < limit ? limit - summary.size() - 64 : 0;
+        if (raw_budget == 0) {
+            truncated = !data.empty();
+            data.clear();
+            if (summary.size() > limit) {
+                summary.resize(limit);
+                truncated = true;
+            }
+        } else if (data.size() > raw_budget) {
+            truncated = true;
+            data = "[...raw log tail...]\n" + data.substr(data.size() - raw_budget);
+        }
+    } else {
+        truncated = data.size() > limit;
+        if (truncated)
+            data = data.substr(0, limit / 4) + "\n[...truncated...]\n" + data.substr(data.size() - limit * 3 / 4);
+    }
 #ifdef _WIN32
+    summary = displayText(summary);
     data = displayText(data);
     error = displayText(error);
 #endif
+    for (size_t p = 0; (p = summary.find("<|", p)) != string::npos; p += 3)
+        summary.insert(p + 1, " ");
     for (size_t p = 0; (p = data.find("<|", p)) != string::npos; p += 3)
         data.insert(p + 1, " ");
-    bool ok = error.empty() && result.exit_code == 0;
-    string status = error.empty() ? "exit=" + to_string(result.exit_code) : "error: " + error;
     if (!ok)
-        result.error_signature = status + " " + data.substr(0, 160);
-    result.tool_output = {ok, "[Isolated operation: " + status + "]\n" + data, truncated, {}};
+        result.error_signature = !triage.signature.empty() ? (status + " " + triage.signature)
+                                                           : (status + " " + data.substr(0, 160));
+    string body = summary.empty() ? data : (data.empty() ? summary : (summary + "\n" + data));
+    result.tool_output = {ok, "[Isolated operation: " + status + "]\n" + body, truncated, {}};
     return result;
 }
 } // namespace helix

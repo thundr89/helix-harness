@@ -1,7 +1,40 @@
 #include <imgui_window.hpp>
 #include "view.hpp"
+#include <cstdio>
 
 static View app;
+
+static LONG WINAPI helixCrashFilter(EXCEPTION_POINTERS *info) {
+    try {
+        fs::path dir = helix::local_data_dir() / "logs";
+        error_code ec;
+        fs::create_directories(dir, ec);
+        FILE *f = nullptr;
+        if (_wfopen_s(&f, (dir / "crash.log").c_str(), L"a") == 0 && f) {
+            const DWORD code = info && info->ExceptionRecord ? info->ExceptionRecord->ExceptionCode : 0;
+            void *addr = info && info->ExceptionRecord ? info->ExceptionRecord->ExceptionAddress : nullptr;
+            wchar_t modPath[MAX_PATH] = L"<unknown>";
+            HMODULE mod = nullptr;
+            uintptr_t offset = 0;
+            if (addr && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                           reinterpret_cast<LPCWSTR>(addr), &mod) && mod) {
+                GetModuleFileNameW(mod, modPath, MAX_PATH);
+                offset = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(mod);
+            }
+            SYSTEMTIME st{};
+            GetLocalTime(&st);
+            std::fprintf(f, "[%04u-%02u-%02u %02u:%02u:%02u] CRASH code=0x%08lX addr=%p module=%ls+0x%llX\n",
+                         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                         static_cast<unsigned long>(code), addr, modPath,
+                         static_cast<unsigned long long>(offset));
+            std::fflush(f);
+            std::fclose(f);
+        }
+    } catch (...) {
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 
 static LRESULT WINAPI windowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (imgui_window::handle_message(hWnd, msg, wParam, lParam))
@@ -30,6 +63,7 @@ static LRESULT WINAPI windowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPar
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
+    SetUnhandledExceptionFilter(helixCrashFilter);
     // Exercise this executable's actual linked backend without touching user settings.
     if (std::wstring_view(args).starts_with(L"--check-model ")) {
         int count=0;

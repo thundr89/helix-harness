@@ -37,11 +37,11 @@ Assert-PackagePath $dst
 if($Compare){New-Item -ItemType Directory -Force $test | Out-Null}
 $cudaMajor=(Get-Content -LiteralPath 'build/helix-cuda-major.txt' -Raw).Trim()
 if($cudaMajor -notmatch '^[0-9]+$'){throw 'Invalid CUDA version'}
-$files=@('msvcp140.dll','msvcp140_1.dll','vcruntime140.dll','vcruntime140_1.dll','helix_agent_cli.exe','helix_backend_basalt.dll',"cublas64_$cudaMajor.dll","cublasLt64_$cudaMajor.dll",'syntax/languages.dll','languages/en.dll','languages/hu.dll','Helix.exe','HelixOverlay.exe','qwen4exp-40x256.prof','onnxruntime.dll','7zip/7z.dll','ffmpeg/aom.dll','ffmpeg/avcodec-62.dll','ffmpeg/avformat-62.dll','ffmpeg/avutil-60.dll','ffmpeg/swresample-6.dll','ffmpeg/swscale-9.dll')
+$files=@('msvcp140.dll','msvcp140_1.dll','vcruntime140.dll','vcruntime140_1.dll','helix_agent_cli.exe','helix_backend_basalt.dll',"cudart64_$cudaMajor.dll","cublas64_$cudaMajor.dll","cublasLt64_$cudaMajor.dll",'syntax/languages.dll','languages/en.dll','languages/hu.dll','Helix.exe','HelixOverlay.exe','qwen4exp-40x256.prof','onnxruntime.dll','7zip/7z.dll','ffmpeg/aom.dll','ffmpeg/avcodec-62.dll','ffmpeg/avformat-62.dll','ffmpeg/avutil-60.dll','ffmpeg/swresample-6.dll','ffmpeg/swscale-9.dll')
 # The in-process Strata backend (helix_backend_strata.dll) ships only when the
 # build staged it beside Helix.exe; its CUDA runtime goes with it.
 if((Get-Content -LiteralPath 'build/helix-strata-enabled.txt' -Raw).Trim() -eq '1'){
- $files+='helix_backend_strata.dll','msvcp140_atomic_wait.dll',"cudart64_$cudaMajor.dll"
+ $files+='helix_backend_strata.dll','msvcp140_atomic_wait.dll'
 }
 $ranker=(Get-Content -LiteralPath 'build/helix-ranker-enabled.txt' -Raw).Trim() -eq '1'
 if($ranker){$files+='helix_cpu_ranker.exe','ranker/model_quint8_avx2.onnx','ranker/sentencepiece.bpe.model'}

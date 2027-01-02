@@ -448,9 +448,24 @@ struct Runtime {
 
     void pushLog(const string &msg) {
         lock_guard lk(monitorMu);
-        logLines.push_back("[" + nowClock() + "] " + msg);
+        const string line = "[" + nowClock() + "] " + msg;
+        logLines.push_back(line);
         while (logLines.size() > 128)
             logLines.pop_front();
+        try {
+            static const fs::path logDir = [] {
+                fs::path d = helix::local_data_dir() / "logs";
+                error_code ec;
+                fs::create_directories(d, ec);
+                return d;
+            }();
+            static ofstream logFile(logDir / "session.log", ios::app);
+            if (logFile.is_open()) {
+                logFile << line << '\n';
+                logFile.flush();
+            }
+        } catch (...) {
+        }
     }
 
     void recordRequest(const string &mode, const RequestMetrics &m) {

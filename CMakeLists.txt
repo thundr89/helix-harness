@@ -151,7 +151,7 @@ target_link_libraries(helix_backend_basalt_dll
         core
         platform
         CUDA::cuda_driver
-        CUDA::cudart_static
+        CUDA::cudart
 )
 add_library(helix_backend_privacy STATIC src/backend/cloud_privacy.cpp)
 target_include_directories(helix_backend_privacy PUBLIC include)

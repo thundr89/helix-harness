@@ -829,6 +829,15 @@ BackendStatus BasaltLocalBackend::generate_locked(RequestId request_id,
                 break;
             }
             if (!r.ok()) {
+                const cudaError_t ce = cudaPeekAtLastError();
+                std::string detail = "prefill_chunk failed: " + r.message;
+                if (ce != cudaSuccess) {
+                    detail += " [CUDA: ";
+                    detail += cudaGetErrorName(ce);
+                    detail += " - ";
+                    detail += cudaGetErrorString(ce);
+                    detail += "]";
+                }
                 sess.end_prompt();
                 sess.between_requests();
                 impl_->session_tokens.clear();
@@ -836,8 +845,8 @@ BackendStatus BasaltLocalBackend::generate_locked(RequestId request_id,
                     std::lock_guard<std::mutex> tlk(impl_->telem_mu);
                     impl_->telem.is_prefilling = false;
                 }
-                emit_terminal(StreamEventKind::Error, "error", "prefill_chunk failed: " + r.message);
-                return BackendStatus::fail("prefill_chunk failed: " + r.message);
+                emit_terminal(StreamEventKind::Error, "error", detail);
+                return BackendStatus::fail(detail);
             }
             done += slice_n;
             pos += static_cast<int64_t>(slice_n);
